@@ -1,8 +1,249 @@
-// `orca plugin check` renders the panel once per scenario, each with the worker on a fresh
-// host. Seed what the worker reads so check shows more than the first state.
+// Named panel check scenarios for `orca plugin check`.
 import { defineCheck } from 'orca/testing'
+import type { BridgeSnapshot } from './types'
+
+const NOW = 1_765_000_000_000
+
+const BASE_SNAPSHOT: BridgeSnapshot = {
+  bots: [],
+  settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true },
+  registration: { state: 'idle' },
+  setup: {
+    pluginDir: '/Users/demo/orca-feishu-bots',
+    mcpBridgePath: '/Users/demo/orca-feishu-bots/scripts/mcp-bridge.ts',
+    pluginDirSource: 'module',
+    callbackUrl: 'http://127.0.0.1:41234',
+    mcpLastSeenAt: NOW - 60_000
+  },
+  recentRequests: [],
+  stats: {
+    totalRequests: 0,
+    inFlight: 0,
+    completed: 0,
+    failedOrTimeout: 0,
+    notifications: 0,
+    connectedBots: 0,
+    totalBots: 0,
+    dedupedMessages: 0,
+    bindingsCount: 0
+  }
+}
+
+const ONLINE_BOTS: BridgeSnapshot['bots'] = [
+  {
+    id: 'bot_coder',
+    name: 'Coder',
+    appId: 'cli_a1b2c3d4',
+    domain: 'https://open.feishu.cn',
+    targetBot: 'CoderBot',
+    hasAppSecret: true,
+    webhookConfigured: true,
+    webhookUrlPreview: 'https://hooks.orca.local/…',
+    routes: [{ name: 'CoderBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.local/…', isDefault: true }],
+    allowedChatIds: ['oc_group_alpha'],
+    allowGroupPrefixWithoutMention: false,
+    groupReplyMode: 'in-place',
+    autoConnect: true,
+    connection: {
+      state: 'connected',
+      since: NOW - 300_000,
+      lastEventAt: NOW - 15_000,
+      botOpenId: 'ou_ab…90ef',
+      botName: 'Coder',
+      botInfoStatus: 'ok',
+      botInfoRetryCount: 0
+    },
+    ownerStatus: 'paired',
+    ownerPairing: {
+      ownerOpenId: 'ou_12…7890',
+      ownerUnionId: 'on_aa…bbcc',
+      ownerName: 'Yak',
+      pairedAt: NOW - 86_400_000
+    },
+    stats: { totalRequests: 12, inFlight: 1, completed: 11, failedOrTimeout: 0, notifications: 2 },
+    createdAt: NOW - 86_400_000,
+    updatedAt: NOW - 15_000
+  },
+  {
+    id: 'bot_reviewer',
+    name: 'Reviewer',
+    appId: 'cli_e5f6g7h8',
+    domain: 'https://open.larksuite.com',
+    targetBot: 'ReviewBot',
+    hasAppSecret: true,
+    webhookConfigured: true,
+    webhookUrlPreview: 'https://hooks.orca.local/…',
+    routes: [{ name: 'ReviewBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.local/…', isDefault: true }],
+    allowedChatIds: ['oc_group_alpha', 'oc_group_beta'],
+    allowGroupPrefixWithoutMention: true,
+    groupReplyMode: 'owner-dm',
+    autoConnect: true,
+    connection: {
+      state: 'connected',
+      since: NOW - 120_000,
+      botOpenId: 'ou_cd…1234',
+      botName: 'Reviewer',
+      botInfoStatus: 'ok',
+      botInfoRetryCount: 0
+    },
+    ownerStatus: 'awaiting_first_dm',
+    ownerPairing: {
+      expectedOwnerUnionId: 'on_aa…bbcc',
+      copiedFromBotId: 'bot_coder',
+      expectedOwnerAppId: 'cli_e5f6g7h8',
+      expectedOwnerSetAt: NOW - 60_000
+    },
+    stats: { totalRequests: 3, inFlight: 0, completed: 3, failedOrTimeout: 0, notifications: 0 },
+    createdAt: NOW - 3_600_000,
+    updatedAt: NOW - 60_000
+  }
+]
+
+const SAMPLE_REQUESTS: BridgeSnapshot['recentRequests'] = [
+  {
+    requestId: 'req_1',
+    botId: 'bot_coder',
+    botName: 'Coder',
+    kind: 'request',
+    messageId: 'om_1',
+    chatId: 'oc_12…5678',
+    chatType: 'p2p',
+    conversationKey: 'conv_abc123',
+    targetBot: 'CoderBot',
+    senderName: 'Yak',
+    status: 'dispatched',
+    promptSummary: '帮我检查当前分支的类型错误',
+    createdAt: NOW - 20_000,
+    updatedAt: NOW - 10_000
+  },
+  {
+    requestId: 'req_2',
+    botId: 'bot_reviewer',
+    botName: 'Reviewer',
+    kind: 'request',
+    messageId: 'om_2',
+    chatId: 'oc_group_alpha',
+    chatType: 'group',
+    conversationKey: 'conv_def456',
+    targetBot: 'ReviewBot',
+    senderName: 'Yak',
+    status: 'posted',
+    outcome: 'completed',
+    repliedToOwnerDm: true,
+    promptSummary: 'review PR #12',
+    answerPreview: '整体结构清晰，发现 1 处边界条件可优化。',
+    createdAt: NOW - 180_000,
+    updatedAt: NOW - 120_000
+  },
+  {
+    requestId: 'ntf_3',
+    botId: 'bot_coder',
+    botName: 'Coder',
+    kind: 'notify',
+    messageId: 'om_1',
+    chatId: 'oc_12…5678',
+    chatType: 'p2p',
+    conversationKey: 'conv_abc123',
+    targetBot: 'CoderBot',
+    senderName: 'CoderBot',
+    status: 'posted',
+    outcome: 'completed',
+    promptSummary: 'CI 全部通过，测试耗时 18s。',
+    createdAt: NOW - 300_000,
+    updatedAt: NOW - 300_000
+  }
+]
 
 export default defineCheck({
-  fresh: {},
-  counted: { storage: { total: 41 } }
+  empty: {
+    requests: {
+      'bridge.getSnapshot': () => BASE_SNAPSHOT
+    }
+  },
+  multiOnline: {
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: ONLINE_BOTS,
+        recentRequests: SAMPLE_REQUESTS,
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          totalRequests: 15,
+          inFlight: 1,
+          completed: 14,
+          notifications: 2,
+          connectedBots: 2,
+          totalBots: 2
+        }
+      })
+    }
+  },
+  ownerPairing: {
+    persisted: { plugin: { selectedBotId: 'bot_reviewer', activeTab: 'bots' } },
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: [
+          ONLINE_BOTS[0],
+          {
+            ...ONLINE_BOTS[1],
+            ownerStatus: 'unpaired',
+            ownerPairing: {
+              pendingCode: {
+                code: '482910',
+                createdAt: NOW - 10_000,
+                expiresAt: NOW + 590_000,
+                attempts: 0,
+                maxAttempts: 5
+              }
+            }
+          }
+        ],
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          connectedBots: 2,
+          totalBots: 2
+        }
+      })
+    }
+  },
+  oneClickRegistration: {
+    persisted: { plugin: { activeTab: 'add' } },
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: ONLINE_BOTS,
+        registration: {
+          state: 'waiting',
+          verificationUrl: 'https://open.feishu.cn/page/launcher?user_code=DEMO',
+          expiresAt: NOW + 500_000,
+          brand: 'feishu'
+        },
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          connectedBots: 2,
+          totalBots: 2
+        }
+      })
+    }
+  },
+  recentRequests: {
+    persisted: { plugin: { activeTab: 'requests' } },
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: ONLINE_BOTS,
+        recentRequests: SAMPLE_REQUESTS,
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          totalRequests: 15,
+          inFlight: 1,
+          completed: 14,
+          notifications: 2,
+          connectedBots: 2,
+          totalBots: 2
+        }
+      })
+    }
+  }
 })

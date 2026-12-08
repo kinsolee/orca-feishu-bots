@@ -1,0 +1,17 @@
+{
+  "name": "orca-feishu-bots",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "types": "orca plugin types .",
+    "typecheck": "bunx tsc -p .",
+    "validate": "orca plugin validate . --json",
+    "check": "orca plugin check . --json",
+    "test": "orca plugin test . --json"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

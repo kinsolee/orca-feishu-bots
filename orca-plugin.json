@@ -3,9 +3,11 @@
   "id": "feishu-bots",
   "name": "Feishu Bots",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "Bridge multiple Feishu/Lark self-built bots over persistent WebSocket to your local Orca Bots.",
+  "repository": "https://github.com/yakwu/orca-feishu-bots",
+  "license": "MIT",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.248"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -15,15 +17,78 @@
       {
         "id": "feishu-bots",
         "title": "Feishu Bots",
-        "icon": "blocks",
+        "icon": "bot",
         "entry": "src/panel.tsx",
         "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "feishu-bots-status",
+        "text": "Feishu: Offline",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Feishu Bots status (click to reconnect)",
+        "command": "feishu-bots.reconnect"
+      }
+    ],
+    "commands": [
+      {
+        "id": "feishu-bots.reconnect",
+        "title": "Feishu Bots: Reconnect",
+        "when": "global"
+      },
+      {
+        "id": "feishu-bots.generate-pairing-code",
+        "title": "Feishu Bots: Generate Owner Pairing Code",
+        "when": "global"
+      },
+      {
+        "id": "feishu-bots.status",
+        "title": "Feishu Bots: Show Status",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "callbackPort",
+        "title": "Local Callback Port",
+        "description": "Loopback port on 127.0.0.1 for Bot MCP callbacks (0 picks an ephemeral port automatically).",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 65535
+      },
+      {
+        "key": "requestTimeoutSec",
+        "title": "Request Timeout (seconds)",
+        "description": "Seconds before marking an unanswered Bot request as timed out and updating the Feishu card (default 600).",
+        "type": "integer",
+        "default": 600,
+        "minimum": 5,
+        "maximum": 3600
+      },
+      {
+        "key": "autoConnect",
+        "title": "Auto Connect on Startup",
+        "description": "Automatically connect enabled Feishu bots when the plugin starts.",
+        "type": "boolean",
+        "default": true
       }
     ]
   },
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
     }
   ]
 }
