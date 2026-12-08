@@ -327,7 +327,7 @@ export class LocalCallbackServer {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'orca-feishu-bots', version: '0.1.2' }
+          serverInfo: { name: 'orca-feishu-bots', version: '0.1.3' }
         }
       }
     }
