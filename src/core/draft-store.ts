@@ -5,6 +5,7 @@ import {
   FEISHU_OPEN_DOMAIN,
   type AddBotDraft,
   type AddMode,
+  type AddRouteDraft,
   type DraftClearScope,
   type EditBotDraft,
   type GroupReplyMode,
@@ -34,7 +35,8 @@ function normalizeAddDraft(raw: unknown): AddBotDraft | undefined {
     appId: clampString(raw.appId, '', 256),
     appSecret: clampString(raw.appSecret, '', 512),
     domain: clampString(raw.domain, FEISHU_OPEN_DOMAIN, 256) || FEISHU_OPEN_DOMAIN,
-    targetBot: clampString(raw.targetBot, 'MyBot', 256),
+    targetBot: clampString(raw.targetBot, '', 256),
+    ...(raw.targetBotCustom ? { targetBotCustom: true } : {}),
     webhookUrl: clampString(raw.webhookUrl, '', 4096),
     copyOwnerFromBotId: clampString(raw.copyOwnerFromBotId, '', 128)
   }
@@ -48,7 +50,8 @@ function normalizeEditDraft(raw: unknown): EditBotDraft | undefined {
     appId: clampString(raw.appId, '', 256),
     appSecret: clampString(raw.appSecret, '', 512),
     domain: clampString(raw.domain, FEISHU_OPEN_DOMAIN, 256) || FEISHU_OPEN_DOMAIN,
-    targetBot: clampString(raw.targetBot, 'MyBot', 256),
+    targetBot: clampString(raw.targetBot, '', 256),
+    ...(raw.targetBotCustom ? { targetBotCustom: true } : {}),
     webhookUrl: clampString(raw.webhookUrl, '', 4096),
     clearWebhook: Boolean(raw.clearWebhook),
     botRoutes: clampString(raw.botRoutes),
@@ -57,6 +60,21 @@ function normalizeEditDraft(raw: unknown): EditBotDraft | undefined {
     allowGroupPrefixWithoutMention: Boolean(raw.allowGroupPrefixWithoutMention),
     groupReplyMode,
     autoConnect: raw.autoConnect !== false
+  }
+}
+
+function normalizeRouteDraft(raw: unknown): AddRouteDraft | undefined {
+  if (!isPlainObject(raw)) return undefined
+  const botId = clampString(raw.botId, '', 128).trim()
+  const routeName = clampString(raw.routeName, '', 256)
+  const routeNameCustom = Boolean(raw.routeNameCustom)
+  const webhookUrl = clampString(raw.webhookUrl, '', 4096)
+  if (!botId || (!routeName && !routeNameCustom && !webhookUrl)) return undefined
+  return {
+    botId,
+    routeName,
+    ...(routeNameCustom ? { routeNameCustom: true } : {}),
+    webhookUrl
   }
 }
 
@@ -84,6 +102,7 @@ export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftS
         ? raw.editingBotId.trim().slice(0, 128)
         : undefined
   const editDraft = normalizeEditDraft(raw.editDraft)
+  const routeDraft = normalizeRouteDraft(raw.routeDraft)
   const ownerNameDraft = typeof raw.ownerNameDraft === 'string' ? clampString(raw.ownerNameDraft, '', 128) : undefined
   const copyOwnerSource =
     typeof raw.copyOwnerSource === 'string' ? clampString(raw.copyOwnerSource, '', 128) : undefined
@@ -101,6 +120,7 @@ export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftS
     ...(addDraft !== undefined ? { addDraft } : {}),
     ...(editingBotId !== undefined ? { editingBotId } : {}),
     ...(editDraft !== undefined ? { editDraft } : {}),
+    ...(routeDraft !== undefined ? { routeDraft } : {}),
     ...(ownerNameDraft !== undefined ? { ownerNameDraft } : {}),
     ...(copyOwnerSource !== undefined ? { copyOwnerSource } : {}),
     ...(importJsonDraft !== undefined ? { importJsonDraft } : {}),
@@ -128,6 +148,7 @@ function hasAnyDraftFields(draft: PanelDraftState): boolean {
       draft.addDraft !== undefined ||
       draft.editingBotId !== undefined ||
       draft.editDraft !== undefined ||
+      draft.routeDraft !== undefined ||
       draft.ownerNameDraft ||
       draft.copyOwnerSource ||
       draft.importJsonDraft
@@ -195,6 +216,8 @@ export class PanelDraftStore {
     } else if (scope === 'owner') {
       delete next.ownerNameDraft
       delete next.copyOwnerSource
+    } else if (scope === 'route') {
+      delete next.routeDraft
     }
 
     this.memoryDraft = hasAnyDraftFields(next) ? next : null

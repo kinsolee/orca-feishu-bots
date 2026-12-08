@@ -9,6 +9,7 @@ import {
   type BridgeRequestRecord,
   type BridgeSnapshot,
   type GlobalSettings,
+  type LocalOrcaBot,
   type OwnerPairingState,
   type RegistrationSnapshot,
   type RequestSummary,
@@ -16,7 +17,7 @@ import {
 } from '../types'
 import { parseAllowedChatIds } from './guard'
 import { summarizeText } from './request-flow'
-import { maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
+import { buildKnownWebhookBots, maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
 import type { BridgeStore } from './store'
 
 export function offlineStatus(since: number): BotConnectionSnapshot {
@@ -68,13 +69,14 @@ function maskOwnerState(rawOwner: OwnerPairingState): OwnerPairingState {
 export function buildBridgeSnapshot(params: {
   store: BridgeStore
   bots: readonly BotProfile[]
+  localOrcaBots?: readonly LocalOrcaBot[]
   getConnectionStatus: (bot: BotProfile) => BotConnectionSnapshot
   hasAppSecret: (botId: string) => boolean
   settings: GlobalSettings
   registration: RegistrationSnapshot
   setup: SetupSnapshot
 }): BridgeSnapshot {
-  const { store, bots, getConnectionStatus, hasAppSecret, settings, registration, setup } = params
+  const { store, bots, localOrcaBots = [], getConnectionStatus, hasAppSecret, settings, registration, setup } = params
   const requests = store.listRequests(50)
   const botNameById = new Map(bots.map((b) => [b.id, b.name]))
 
@@ -134,6 +136,8 @@ export function buildBridgeSnapshot(params: {
   const connectedBots = botSnapshots.filter((b) => b.connection.state === 'connected').length
   const snapshot: BridgeSnapshot = {
     bots: botSnapshots,
+    localOrcaBots: [...localOrcaBots],
+    knownWebhookBots: buildKnownWebhookBots(bots),
     settings,
     registration,
     setup: { ...setup, mcpLastSeenAt: store.getSetupState().mcpLastSeenAt },

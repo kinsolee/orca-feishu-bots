@@ -5,6 +5,7 @@ import {
   Callout,
   Card,
   Checkbox,
+  Collapsible,
   IconButton,
   Input,
   KeyValue,
@@ -19,9 +20,19 @@ import {
   Textarea,
   type KeyValueItem
 } from 'orca'
-import { FEISHU_OPEN_DOMAIN, LARK_OPEN_DOMAIN, type BotProfileSnapshot, type GroupReplyMode } from '../types'
-import { connectionBadge } from './bot-list'
+import { lookupKnownWebhookBot } from '../core/routes'
 import {
+  FEISHU_OPEN_DOMAIN,
+  LARK_OPEN_DOMAIN,
+  type BotProfileSnapshot,
+  type GroupReplyMode,
+  type KnownWebhookBotInfo,
+  type LocalOrcaBot
+} from '../types'
+import { connectionBadge } from './bot-list'
+import { OrcaBotPicker, WebhookReuseHint } from './orca-bot-picker'
+import {
+  addRouteDraftAtom,
   busyAtom,
   cancelEditMode,
   confirmDeleteBotIdAtom,
@@ -29,13 +40,19 @@ import {
   disconnectBot,
   editDraftAtom,
   editingBotIdAtom,
+  EMPTY_ROUTE_DRAFT,
   enterEditMode,
   reconnectBot,
   refreshBotInfo,
+  refreshingOrcaBotsAtom,
+  refreshOrcaBots,
+  removeSecondaryRoute,
   resetEditDraft,
   restoredDraftScopesAtom,
+  submitAddSecondaryRoute,
   submitUpdateBot,
-  updateEditDraft
+  updateEditDraft,
+  updateRouteDraft
 } from './state'
 
 const DOMAIN_OPTIONS = [
@@ -48,9 +65,14 @@ const GROUP_REPLY_OPTIONS = [
   { value: 'owner-dm', label: 'Owner 私聊回复（群内不留痕）' }
 ] as const
 
-export function BotDetail(props: { bot: BotProfileSnapshot }) {
-  const { bot } = props
+export function BotDetail(props: {
+  bot: BotProfileSnapshot
+  localOrcaBots: readonly LocalOrcaBot[]
+  knownWebhookBots: Record<string, KnownWebhookBotInfo>
+}) {
+  const { bot, localOrcaBots, knownWebhookBots } = props
   const busy = read(busyAtom)
+  const refreshingBots = read(refreshingOrcaBotsAtom)
   const isEditing = read(editingBotIdAtom) === bot.id
   const confirmingDelete = read(confirmDeleteBotIdAtom) === bot.id
   const restoredEdit = read(restoredDraftScopesAtom).edit
@@ -58,8 +80,23 @@ export function BotDetail(props: { bot: BotProfileSnapshot }) {
     ? connectionBadge(bot.connection.state)
     : { label: '待补填 App Secret', tone: 'warning' as const }
 
+  const primaryRouteConfigured = Boolean(bot.webhookUrlPreview)
+
   if (isEditing) {
     const draft = read(editDraftAtom)
+    const targetBotChanged =
+      Boolean(draft.targetBot.trim()) && draft.targetBot.trim().toLowerCase() !== bot.targetBot.trim().toLowerCase()
+    const knownWebhook = lookupKnownWebhookBot(knownWebhookBots, draft.targetBot)
+    const willReuseWebhook = Boolean(
+      knownWebhook && !draft.clearWebhook && !draft.webhookUrl.trim() && (targetBotChanged || !primaryRouteConfigured)
+    )
+    const webhookPlaceholder =
+      willReuseWebhook && knownWebhook
+        ? `将自动复用 (${knownWebhook.maskedUrl})`
+        : primaryRouteConfigured
+          ? `当前: ${bot.webhookUrlPreview}`
+          : 'https://...'
+
     return (
       <Card title={`编辑 · ${bot.name}`}>
         <Stack gap="sm">
@@ -92,21 +129,27 @@ export function BotDetail(props: { bot: BotProfileSnapshot }) {
             options={DOMAIN_OPTIONS}
             onChange={(v) => updateEditDraft((d) => ({ ...d, domain: v }))}
           />
-          <Input
+          <OrcaBotPicker
             label="绑定 Orca Bot"
             value={draft.targetBot}
-            placeholder="MyBot"
-            onChange={(v) => updateEditDraft((d) => ({ ...d, targetBot: v }))}
+            customMode={Boolean(draft.targetBotCustom)}
+            localOrcaBots={localOrcaBots}
+            refreshing={refreshingBots}
+            onChange={(name, custom) => updateEditDraft((d) => ({ ...d, targetBot: name, targetBotCustom: custom }))}
+            onRefresh={refreshOrcaBots}
           />
-          <Input
-            label="Orca Webhook URL（留空保持不变）"
-            type="password"
-            value={draft.webhookUrl}
-            placeholder={bot.webhookConfigured ? `当前: ${bot.webhookUrlPreview}` : 'https://...'}
-            disabled={draft.clearWebhook}
-            onChange={(v) => updateEditDraft((d) => ({ ...d, webhookUrl: v }))}
-          />
-          {bot.webhookConfigured ? (
+          <Stack gap="xs">
+            <Input
+              label="Orca Webhook URL（留空保持不变）"
+              type="password"
+              value={draft.webhookUrl}
+              placeholder={webhookPlaceholder}
+              disabled={draft.clearWebhook}
+              onChange={(v) => updateEditDraft((d) => ({ ...d, webhookUrl: v }))}
+            />
+            {willReuseWebhook && knownWebhook ? <WebhookReuseHint info={knownWebhook} /> : null}
+          </Stack>
+          {primaryRouteConfigured ? (
             <Checkbox
               label="清空已保存的 Webhook URL"
               checked={draft.clearWebhook}
@@ -176,9 +219,9 @@ export function BotDetail(props: { bot: BotProfileSnapshot }) {
     { label: 'Orca Bot', value: bot.targetBot, code: true },
     {
       label: 'Webhook',
-      value: bot.webhookConfigured ? bot.webhookUrlPreview : '未配置',
-      tone: bot.webhookConfigured ? 'success' : 'warning',
-      code: bot.webhookConfigured
+      value: primaryRouteConfigured ? bot.webhookUrlPreview : '未配置',
+      tone: primaryRouteConfigured ? 'success' : 'warning',
+      code: primaryRouteConfigured
     },
     {
       label: '群回复模式',
@@ -209,104 +252,193 @@ export function BotDetail(props: { bot: BotProfileSnapshot }) {
     kvItems.push({ label: '群免 @ 触发', value: '已开启（仅 Owner）' })
   }
 
+  const secondaryRoutes = bot.routes.filter((r) => !r.isDefault)
+  const storedRouteDraft = read(addRouteDraftAtom)
+  const routeDraft =
+    storedRouteDraft.botId === bot.id ? storedRouteDraft : { ...EMPTY_ROUTE_DRAFT, botId: bot.id }
+  const hasActiveRouteDraft = Boolean(
+    routeDraft.routeName.trim() || routeDraft.routeNameCustom || routeDraft.webhookUrl.trim()
+  )
+  const knownRouteWebhook = lookupKnownWebhookBot(knownWebhookBots, routeDraft.routeName)
+  const willReuseRouteWebhook = Boolean(knownRouteWebhook && !routeDraft.webhookUrl.trim())
+  const canSubmitRoute = Boolean(
+    routeDraft.routeName.trim() && (routeDraft.webhookUrl.trim() || willReuseRouteWebhook)
+  )
+
   return (
-    <Card>
-      <Stack gap="sm">
-        <Row justify="between" align="center" wrap>
-          <Row gap="xs" align="center">
-            <Text weight="semibold">{bot.name}</Text>
-            <Badge tone={conn.tone}>{conn.label}</Badge>
-            {bot.connection.lastEventAt ? (
-              <Text size="xs" muted>
-                最近事件 <RelativeTime at={bot.connection.lastEventAt} format="short" />
-              </Text>
-            ) : null}
-          </Row>
-          <Row gap="xs">
-            <Button size="xs" variant="outline" icon="edit" disabled={busy} onPress={() => enterEditMode(bot)}>
-              编辑
-            </Button>
-            {bot.connection.state === 'connected' || bot.connection.state === 'connecting' ? (
-              <Button size="xs" variant="ghost" icon="stop" disabled={busy} onPress={() => disconnectBot(bot.id)}>
-                断开
+    <Stack gap="sm">
+      <Card>
+        <Stack gap="sm">
+          <Row justify="between" align="center" wrap>
+            <Row gap="xs" align="center">
+              <Text weight="semibold">{bot.name}</Text>
+              <Badge tone={conn.tone}>{conn.label}</Badge>
+              {bot.connection.lastEventAt ? (
+                <Text size="xs" muted>
+                  最近事件 <RelativeTime at={bot.connection.lastEventAt} format="short" />
+                </Text>
+              ) : null}
+            </Row>
+            <Row gap="xs">
+              <Button size="xs" variant="outline" icon="edit" disabled={busy} onPress={() => enterEditMode(bot)}>
+                编辑
               </Button>
-            ) : (
-              <Button
-                size="xs"
-                variant="outline"
-                icon="play"
-                disabled={busy || !bot.hasAppSecret}
-                tooltip={!bot.hasAppSecret ? '请先编辑补填 App Secret' : undefined}
-                onPress={() => reconnectBot(bot.id)}
-              >
-                连接
-              </Button>
-            )}
-            <IconButton
-              icon="refresh"
-              label="刷新 Bot Open ID"
-              tooltip="刷新 Bot Open ID"
-              size="xs"
-              variant="ghost"
-              disabled={busy || bot.connection.state !== 'connected'}
-              onPress={() => refreshBotInfo(bot.id)}
-            />
-            {!confirmingDelete ? (
+              {bot.connection.state === 'connected' || bot.connection.state === 'connecting' ? (
+                <Button size="xs" variant="ghost" icon="stop" disabled={busy} onPress={() => disconnectBot(bot.id)}>
+                  断开
+                </Button>
+              ) : (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  icon="play"
+                  disabled={busy || !bot.hasAppSecret}
+                  tooltip={!bot.hasAppSecret ? '请先编辑补填 App Secret' : undefined}
+                  onPress={() => reconnectBot(bot.id)}
+                >
+                  连接
+                </Button>
+              )}
               <IconButton
-                icon="delete"
-                label="删除机器人"
-                tooltip="删除机器人"
+                icon="refresh"
+                label="刷新 Bot Open ID"
+                tooltip="刷新 Bot Open ID"
                 size="xs"
                 variant="ghost"
-                tone="danger"
-                disabled={busy}
-                onPress={() => set(confirmDeleteBotIdAtom, bot.id)}
+                disabled={busy || bot.connection.state !== 'connected'}
+                onPress={() => refreshBotInfo(bot.id)}
               />
-            ) : null}
-          </Row>
-        </Row>
-
-        {confirmingDelete ? (
-          <Row justify="between" align="center" gap="xs">
-            <Text size="xs" tone="danger">
-              确认删除「{bot.name}」及其密钥？
-            </Text>
-            <Row gap="xs">
-              <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(confirmDeleteBotIdAtom, null)}>
-                取消
-              </Button>
-              <Button size="xs" variant="solid" tone="danger" disabled={busy} onPress={() => deleteBot(bot.id)}>
-                确认删除
-              </Button>
+              {!confirmingDelete ? (
+                <IconButton
+                  icon="delete"
+                  label="删除机器人"
+                  tooltip="删除机器人"
+                  size="xs"
+                  variant="ghost"
+                  tone="danger"
+                  disabled={busy}
+                  onPress={() => set(confirmDeleteBotIdAtom, bot.id)}
+                />
+              ) : null}
             </Row>
           </Row>
-        ) : null}
 
-        {!bot.hasAppSecret ? (
-          <Callout tone="warning" icon="warning">
-            <Row justify="between" align="center" gap="xs" wrap>
-              <Text size="xs">待补填 App Secret 后方可建立飞书长连接。</Text>
-              <Button size="xs" variant="outline" icon="edit" disabled={busy} onPress={() => enterEditMode(bot)}>
-                补填 Secret
-              </Button>
+          {confirmingDelete ? (
+            <Row justify="between" align="center" gap="xs">
+              <Text size="xs" tone="danger">
+                确认删除「{bot.name}」及其密钥？
+              </Text>
+              <Row gap="xs">
+                <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(confirmDeleteBotIdAtom, null)}>
+                  取消
+                </Button>
+                <Button size="xs" variant="solid" tone="danger" disabled={busy} onPress={() => deleteBot(bot.id)}>
+                  确认删除
+                </Button>
+              </Row>
             </Row>
-          </Callout>
-        ) : null}
+          ) : null}
 
-        {bot.connection.error ? (
-          <Callout tone="danger" icon="error">
-            <Text size="xs">{bot.connection.error}</Text>
-          </Callout>
-        ) : null}
+          {!bot.hasAppSecret ? (
+            <Callout tone="warning" icon="warning">
+              <Row justify="between" align="center" gap="xs" wrap>
+                <Text size="xs">待补填 App Secret 后方可建立飞书长连接。</Text>
+                <Button size="xs" variant="outline" icon="edit" disabled={busy} onPress={() => enterEditMode(bot)}>
+                  补填 Secret
+                </Button>
+              </Row>
+            </Callout>
+          ) : null}
 
-        {bot.connection.botInfoError && !bot.connection.botOpenId ? (
-          <Callout tone="warning" icon="warning">
-            <Text size="xs">Bot Open ID 获取失败：{bot.connection.botInfoError}</Text>
-          </Callout>
-        ) : null}
+          {bot.connection.error ? (
+            <Callout tone="danger" icon="error">
+              <Text size="xs">{bot.connection.error}</Text>
+            </Callout>
+          ) : null}
 
-        <KeyValue label="机器人配置" items={kvItems} />
-      </Stack>
-    </Card>
+          {bot.connection.botInfoError && !bot.connection.botOpenId ? (
+            <Callout tone="warning" icon="warning">
+              <Text size="xs">Bot Open ID 获取失败：{bot.connection.botInfoError}</Text>
+            </Callout>
+          ) : null}
+
+          <KeyValue label="机器人配置" items={kvItems} />
+        </Stack>
+      </Card>
+
+      <Collapsible
+        title={secondaryRoutes.length > 0 ? `次要 /<BotName> 路由 (${secondaryRoutes.length})` : '次要 /<BotName> 路由'}
+        defaultOpen={secondaryRoutes.length > 0 || hasActiveRouteDraft}
+      >
+        <Stack gap="sm">
+          {secondaryRoutes.length > 0 ? (
+            <Stack gap="xs">
+              {secondaryRoutes.map((route) => (
+                <Row key={route.name} justify="between" align="center" gap="xs">
+                  <Row gap="xs" align="center">
+                    <Text size="xs" weight="medium">{`/${route.name}`}</Text>
+                    <Text size="xs" muted>
+                      {route.webhookUrlPreview || '未配置'}
+                    </Text>
+                  </Row>
+                  <IconButton
+                    icon="delete"
+                    label={`删除次要路由 ${route.name}`}
+                    tooltip="删除该次要路由"
+                    size="xs"
+                    variant="ghost"
+                    tone="danger"
+                    disabled={busy}
+                    onPress={() => removeSecondaryRoute(bot.id, route.name)}
+                  />
+                </Row>
+              ))}
+            </Stack>
+          ) : null}
+
+          <OrcaBotPicker
+            label="次要路由 Orca Bot"
+            customLabel="自定义次要路由 Bot 名称"
+            refreshLabel="刷新次要路由本地 Orca Bot 列表"
+            value={routeDraft.routeName}
+            customMode={Boolean(routeDraft.routeNameCustom)}
+            localOrcaBots={localOrcaBots}
+            placeholder="例如：ReviewBot"
+            disabled={busy}
+            refreshing={refreshingBots}
+            onChange={(name, custom) =>
+              updateRouteDraft(bot.id, (d) => ({ ...d, routeName: name, routeNameCustom: custom }))
+            }
+            onRefresh={refreshOrcaBots}
+          />
+          <Stack gap="xs">
+            <Input
+              label="次要路由 Webhook URL"
+              type="password"
+              value={routeDraft.webhookUrl}
+              placeholder={
+                willReuseRouteWebhook && knownRouteWebhook
+                  ? `将自动复用 (${knownRouteWebhook.maskedUrl})`
+                  : 'https://...'
+              }
+              disabled={busy}
+              onChange={(v) => updateRouteDraft(bot.id, (d) => ({ ...d, webhookUrl: v }))}
+            />
+            {willReuseRouteWebhook && knownRouteWebhook ? <WebhookReuseHint info={knownRouteWebhook} /> : null}
+          </Stack>
+          <Row justify="end" gap="xs">
+            <Button
+              size="xs"
+              variant="outline"
+              icon="add"
+              disabled={busy || !canSubmitRoute}
+              onPress={() => submitAddSecondaryRoute(bot.id)}
+            >
+              添加路由
+            </Button>
+          </Row>
+        </Stack>
+      </Collapsible>
+    </Stack>
   )
 }

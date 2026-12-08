@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from '../bridge/callback-server'
 import type { FeishuClient, FeishuIncomingMessage } from '../feishu/types'
 import { FeishuWsClient } from '../feishu/ws-client'
-import type { CreateBotInput, UpdateBotInput } from '../protocol'
+import type { AddBotRouteInput, CreateBotInput, RemoveBotRouteInput, UpdateBotInput } from '../protocol'
 import {
   FEISHU_OPEN_DOMAIN,
   secretKeyForBot,
@@ -14,13 +14,21 @@ import {
   type ConfigExportResult,
   type ConfigImportResult,
   type GlobalSettings,
+  type LocalOrcaBot,
   type RegistrationSnapshot,
   type SetupSnapshot
 } from '../types'
 import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup } from './config-backup'
 import { generatePairingCode } from './guard'
+import { discoverLocalOrcaBots } from './orca-bots'
 import { RequestEngine, type IncomingResult } from './request-engine'
 import { errText } from './request-flow'
+import {
+  findSavedWebhookUrlForOrcaBot,
+  isValidBotName,
+  parseExtraBotRoutes,
+  serializeExtraBotRoutes
+} from './routes'
 import { buildBridgeSnapshot, offlineStatus } from './snapshot'
 import type { BridgeStore } from './store'
 import type { BotDispatcher } from './webhook'
@@ -44,6 +52,7 @@ export interface BotManagerOptions {
   dispatcher: BotDispatcher
   getSettings: () => GlobalSettings
   clientFactory?: FeishuClientFactory
+  discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>
   getRegistrationSnapshot?: () => RegistrationSnapshot
   getSetupSnapshot?: () => SetupSnapshot
   onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
@@ -62,6 +71,7 @@ export class BotManager {
   private readonly secrets: SecretStore
   private readonly getSettings: () => GlobalSettings
   private readonly clientFactory: FeishuClientFactory
+  private readonly discoverOrcaBotsImpl: () => Promise<LocalOrcaBot[]>
   private readonly getRegistrationSnapshot: () => RegistrationSnapshot
   private readonly getSetupSnapshot: () => SetupSnapshot
   private readonly onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
@@ -70,6 +80,7 @@ export class BotManager {
 
   private readonly runtimes = new Map<string, BotRuntime>()
   private readonly secretPresence = new Map<string, boolean>()
+  private localOrcaBots: LocalOrcaBot[] = []
   private readonly engine: RequestEngine
   private guardChain: Promise<unknown> = Promise.resolve()
 
@@ -77,6 +88,7 @@ export class BotManager {
     this.store = options.store
     this.secrets = options.secrets
     this.getSettings = options.getSettings
+    this.discoverOrcaBotsImpl = options.discoverLocalOrcaBots ?? (() => discoverLocalOrcaBots())
     this.getRegistrationSnapshot = options.getRegistrationSnapshot ?? (() => IDLE_REGISTRATION)
     this.getSetupSnapshot = options.getSetupSnapshot ?? (() => UNRESOLVED_SETUP)
     this.onSnapshotChanged = options.onSnapshotChanged
@@ -115,6 +127,7 @@ export class BotManager {
     )
 
     await this.engine.reconcileTimers()
+    await this.refreshLocalOrcaBots({ emit: false })
 
     if (this.getSettings().autoConnect) {
       await Promise.allSettled(
@@ -133,6 +146,18 @@ export class BotManager {
     await Promise.allSettled(stops)
   }
 
+  async refreshLocalOrcaBots(options?: { emit?: boolean }): Promise<LocalOrcaBot[]> {
+    try {
+      this.localOrcaBots = await this.discoverOrcaBotsImpl()
+    } catch (err) {
+      this.log(`local Orca bots discovery skipped: ${errText(err)}`)
+    }
+    if (options?.emit !== false) {
+      this.emitSnapshot()
+    }
+    return [...this.localOrcaBots]
+  }
+
   // --- Bot Profile CRUD & Connection Lifecycle ---
 
   async createBot(input: CreateBotInput, options?: { deferConnect?: boolean }): Promise<BotProfile> {
@@ -144,6 +169,15 @@ export class BotManager {
     if (!name) throw new Error('机器人名称不能为空')
     if (!appId) throw new Error('Feishu App ID 不能为空')
     if (!appSecret) throw new Error('Feishu App Secret 不能为空')
+    if (targetBot.length > 80 || !isValidBotName(targetBot)) {
+      throw new Error('绑定 Orca Bot 名称格式无效（不能为空、不能以 # 开头、不能包含 = 或换行符）')
+    }
+
+    const explicitWebhookUrl = input.webhookUrl?.trim() ?? ''
+    const reuseFrom = input.reuseWebhookFromBot?.trim() ?? ''
+    const resolvedWebhookUrl =
+      explicitWebhookUrl ||
+      (reuseFrom ? (findSavedWebhookUrlForOrcaBot(this.store.listBots(), reuseFrom) ?? '') : '')
 
     const now = this.now()
     const profile: BotProfile = {
@@ -152,7 +186,7 @@ export class BotManager {
       appId,
       domain: (input.domain?.trim() || FEISHU_OPEN_DOMAIN).replace(/\/+$/, ''),
       targetBot,
-      webhookUrl: input.webhookUrl?.trim() ?? '',
+      webhookUrl: resolvedWebhookUrl,
       botRoutes: input.botRoutes?.trim() ?? '',
       allowedChatIds: input.allowedChatIds?.trim() ?? '',
       allowGroupPrefixWithoutMention: Boolean(input.allowGroupPrefixWithoutMention),
@@ -190,13 +224,36 @@ export class BotManager {
     const nextSecret = input.appSecret?.trim()
     const credentialsChanged = nextAppId !== existing.appId || nextDomain !== existing.domain || Boolean(nextSecret)
 
+    let nextWebhookUrl = existing.webhookUrl
+    if (input.webhookUrl !== undefined) {
+      nextWebhookUrl = input.webhookUrl.trim()
+    } else if (input.reuseWebhookFromBot?.trim()) {
+      const reuseName = input.reuseWebhookFromBot.trim()
+      const savedUrl = findSavedWebhookUrlForOrcaBot(this.store.listBots(), reuseName)
+      if (!savedUrl) {
+        throw new Error(`未找到「${reuseName}」已保存的 Webhook URL，请手动填写`)
+      }
+      nextWebhookUrl = savedUrl
+    }
+
+    let nextTargetBot = existing.targetBot
+    if (input.targetBot !== undefined) {
+      const trimmedTargetBot = input.targetBot.trim()
+      if (trimmedTargetBot) {
+        if (trimmedTargetBot.length > 80 || !isValidBotName(trimmedTargetBot)) {
+          throw new Error('绑定 Orca Bot 名称格式无效（不能为空、不能以 # 开头、不能包含 = 或换行符）')
+        }
+        nextTargetBot = trimmedTargetBot
+      }
+    }
+
     const updated: BotProfile = {
       ...existing,
       name: input.name !== undefined ? input.name.trim() || existing.name : existing.name,
       appId: nextAppId || existing.appId,
       domain: nextDomain,
-      targetBot: input.targetBot !== undefined ? input.targetBot.trim() || existing.targetBot : existing.targetBot,
-      webhookUrl: input.webhookUrl !== undefined ? input.webhookUrl.trim() : existing.webhookUrl,
+      targetBot: nextTargetBot,
+      webhookUrl: nextWebhookUrl,
       botRoutes: input.botRoutes !== undefined ? input.botRoutes.trim() : existing.botRoutes,
       allowedChatIds: input.allowedChatIds !== undefined ? input.allowedChatIds.trim() : existing.allowedChatIds,
       allowGroupPrefixWithoutMention:
@@ -233,6 +290,73 @@ export class BotManager {
       await this.connectBot(updated.id)
     }
 
+    this.emitSnapshot()
+    return updated
+  }
+
+  async addBotRoute(input: AddBotRouteInput): Promise<BotProfile> {
+    await this.store.load()
+    const existing = this.store.getBot(input.botId)
+    if (!existing) throw new Error(`机器人不存在: ${input.botId}`)
+
+    const routeName = input.routeName.trim()
+    if (!routeName || routeName.length > 80 || !isValidBotName(routeName)) {
+      throw new Error('次要路由的 Orca Bot 名称格式无效')
+    }
+    if (routeName.toLowerCase() === existing.targetBot.trim().toLowerCase()) {
+      throw new Error(`「${routeName}」已是当前机器人的默认主 Bot，无需重复添加为次要路由`)
+    }
+
+    const explicitUrl = input.webhookUrl?.trim() ?? ''
+    let resolvedUrl = explicitUrl
+    if (explicitUrl) {
+      if (/[\r\n]/.test(explicitUrl)) {
+        throw new Error('Webhook URL 不能包含换行符')
+      }
+    } else if (input.reuseWebhookFromBot?.trim()) {
+      const reuseName = input.reuseWebhookFromBot.trim()
+      const savedUrl = findSavedWebhookUrlForOrcaBot(this.store.listBots(), reuseName)
+      if (!savedUrl) {
+        throw new Error(`未找到「${reuseName}」已保存的 Webhook URL，请手动填写`)
+      }
+      resolvedUrl = savedUrl
+    } else {
+      throw new Error('请填写次要路由的 Webhook URL')
+    }
+
+    const currentRoutes = parseExtraBotRoutes(existing.botRoutes)
+    const lower = routeName.toLowerCase()
+    const nextRoutes = currentRoutes.filter((r) => r.name.toLowerCase() !== lower)
+    nextRoutes.push({ name: routeName, webhookUrl: resolvedUrl })
+
+    const updated: BotProfile = {
+      ...existing,
+      botRoutes: serializeExtraBotRoutes(nextRoutes),
+      updatedAt: this.now()
+    }
+    await this.store.saveBot(updated)
+    this.emitSnapshot()
+    return updated
+  }
+
+  async removeBotRoute(input: RemoveBotRouteInput): Promise<BotProfile> {
+    await this.store.load()
+    const existing = this.store.getBot(input.botId)
+    if (!existing) throw new Error(`机器人不存在: ${input.botId}`)
+
+    const targetLower = input.routeName.trim().toLowerCase()
+    const currentRoutes = parseExtraBotRoutes(existing.botRoutes)
+    const nextRoutes = currentRoutes.filter((r) => r.name.toLowerCase() !== targetLower)
+    if (nextRoutes.length === currentRoutes.length) {
+      return existing
+    }
+
+    const updated: BotProfile = {
+      ...existing,
+      botRoutes: serializeExtraBotRoutes(nextRoutes),
+      updatedAt: this.now()
+    }
+    await this.store.saveBot(updated)
     this.emitSnapshot()
     return updated
   }
@@ -566,6 +690,7 @@ export class BotManager {
     return buildBridgeSnapshot({
       store: this.store,
       bots: this.store.listBots(),
+      localOrcaBots: this.localOrcaBots,
       getConnectionStatus: (bot) => this.runtimes.get(bot.id)?.status ?? offlineStatus(bot.updatedAt),
       hasAppSecret: (botId) => Boolean(this.secretPresence.get(botId)),
       settings: this.getSettings(),

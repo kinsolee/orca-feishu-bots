@@ -1,10 +1,12 @@
 // Panel state atoms, lightweight Worker draft sync, and Worker RPC actions. Zero Node built-ins.
 import { atom, files, plugin, read, set, shell, update, type PanelContext } from 'orca'
+import { lookupKnownWebhookBot } from '../core/routes'
 import '../protocol'
 import {
   FEISHU_OPEN_DOMAIN,
   type AddBotDraft,
   type AddMode,
+  type AddRouteDraft,
   type BotProfileSnapshot,
   type BridgeSnapshot,
   type ConfigImportResult,
@@ -14,7 +16,7 @@ import {
   type PanelTab
 } from '../types'
 
-export type { AddBotDraft, AddMode, EditBotDraft, PanelTab }
+export type { AddBotDraft, AddMode, AddRouteDraft, EditBotDraft, PanelTab }
 
 export interface PanelNotice {
   tone: 'success' | 'danger' | 'warning'
@@ -32,7 +34,8 @@ export const EMPTY_ADD_DRAFT: AddBotDraft = {
   appId: '',
   appSecret: '',
   domain: FEISHU_OPEN_DOMAIN,
-  targetBot: 'MyBot',
+  targetBot: '',
+  targetBotCustom: false,
   webhookUrl: '',
   copyOwnerFromBotId: ''
 }
@@ -42,7 +45,8 @@ export const EMPTY_EDIT_DRAFT: EditBotDraft = {
   appId: '',
   appSecret: '',
   domain: FEISHU_OPEN_DOMAIN,
-  targetBot: 'MyBot',
+  targetBot: '',
+  targetBotCustom: false,
   webhookUrl: '',
   clearWebhook: false,
   botRoutes: '',
@@ -51,6 +55,13 @@ export const EMPTY_EDIT_DRAFT: EditBotDraft = {
   allowGroupPrefixWithoutMention: false,
   groupReplyMode: 'in-place',
   autoConnect: true
+}
+
+export const EMPTY_ROUTE_DRAFT: AddRouteDraft = {
+  botId: '',
+  routeName: '',
+  routeNameCustom: false,
+  webhookUrl: ''
 }
 
 const EMPTY_RESTORED_SCOPES: RestoredDraftScopes = { add: false, edit: false, import: false }
@@ -62,6 +73,7 @@ export const addModeAtom = atom<AddMode>('addMode', 'one-click')
 export const editingBotIdAtom = atom<string | null>(null)
 export const editDraftAtom = atom<EditBotDraft>({ ...EMPTY_EDIT_DRAFT })
 export const addDraftAtom = atom<AddBotDraft>({ ...EMPTY_ADD_DRAFT })
+export const addRouteDraftAtom = atom<AddRouteDraft>({ ...EMPTY_ROUTE_DRAFT })
 export const ownerNameDraftAtom = atom<string>('')
 export const copyOwnerSourceAtom = atom<string>('')
 export const importJsonDraftAtom = atom<string>('')
@@ -70,6 +82,7 @@ export const importResultAtom = atom<ConfigImportResult | null>(null)
 export const importErrorAtom = atom<string | null>(null)
 export const restoredDraftScopesAtom = atom<RestoredDraftScopes>({ ...EMPTY_RESTORED_SCOPES })
 export const confirmDeleteBotIdAtom = atom<string | null>(null)
+export const refreshingOrcaBotsAtom = atom<boolean>(false)
 export const busyAtom = atom<boolean>(false)
 export const noticeAtom = atom<PanelNotice | null>(null)
 
@@ -91,10 +104,15 @@ export function isAddDraftEmpty(draft: AddBotDraft): boolean {
     !draft.appId.trim() &&
     !draft.appSecret.trim() &&
     draft.domain === FEISHU_OPEN_DOMAIN &&
-    (draft.targetBot === '' || draft.targetBot === 'MyBot') &&
+    !draft.targetBot.trim() &&
+    !draft.targetBotCustom &&
     !draft.webhookUrl.trim() &&
     !draft.copyOwnerFromBotId
   )
+}
+
+export function isRouteDraftEmpty(draft: AddRouteDraft): boolean {
+  return !draft.botId || (!draft.routeName.trim() && !draft.routeNameCustom && !draft.webhookUrl.trim())
 }
 
 export function formatImportSummary(result: ConfigImportResult): string {
@@ -113,6 +131,7 @@ function buildEditDraftFromBot(bot: BotProfileSnapshot): EditBotDraft {
     appSecret: '',
     domain: bot.domain,
     targetBot: bot.targetBot,
+    targetBotCustom: false,
     webhookUrl: '',
     clearWebhook: false,
     botRoutes: '',
@@ -128,6 +147,7 @@ function buildCurrentDraftPayload(): PanelDraftState {
   const editingBotId = read(editingBotIdAtom)
   const addDraft = read(addDraftAtom)
   const editDraft = read(editDraftAtom)
+  const routeDraft = read(addRouteDraftAtom)
   const ownerNameDraft = read(ownerNameDraftAtom)
   const copyOwnerSource = read(copyOwnerSourceAtom)
   const importJsonDraft = read(importJsonDraftAtom)
@@ -137,6 +157,7 @@ function buildCurrentDraftPayload(): PanelDraftState {
     addMode: read(addModeAtom),
     ...(!isAddDraftEmpty(addDraft) ? { addDraft } : {}),
     ...(editingBotId ? { editingBotId, editDraft } : {}),
+    ...(!isRouteDraftEmpty(routeDraft) ? { routeDraft } : {}),
     ...(ownerNameDraft ? { ownerNameDraft } : {}),
     ...(copyOwnerSource ? { copyOwnerSource } : {}),
     ...(importJsonDraft ? { importJsonDraft } : {}),
@@ -218,6 +239,9 @@ function applyDraftHydration(draft: PanelDraftState, snap: BridgeSnapshot): void
     set(editDraftAtom, { ...EMPTY_EDIT_DRAFT, ...draft.editDraft })
     set(editingBotIdAtom, draft.editingBotId)
   }
+  if (draft.routeDraft && snap.bots.some((b) => b.id === draft.routeDraft!.botId)) {
+    set(addRouteDraftAtom, { ...EMPTY_ROUTE_DRAFT, ...draft.routeDraft })
+  }
   if (draft.ownerNameDraft !== undefined) {
     set(ownerNameDraftAtom, draft.ownerNameDraft)
   }
@@ -246,6 +270,10 @@ export function applySnapshot(snap: BridgeSnapshot): void {
   if (editing && !snap.bots.some((b) => b.id === editing)) {
     set(editingBotIdAtom, null)
     update(restoredDraftScopesAtom, (prev) => ({ ...prev, edit: false }))
+  }
+  const routeDraft = read(addRouteDraftAtom)
+  if (routeDraft.botId && !snap.bots.some((b) => b.id === routeDraft.botId)) {
+    set(addRouteDraftAtom, { ...EMPTY_ROUTE_DRAFT })
   }
 }
 
@@ -305,6 +333,19 @@ export async function refreshSnapshot(): Promise<void> {
     applySnapshot(snap)
   } catch (err) {
     set(noticeAtom, { tone: 'danger', text: errText(err) })
+  }
+}
+
+export async function refreshOrcaBots(): Promise<void> {
+  if (read(refreshingOrcaBotsAtom)) return
+  set(refreshingOrcaBotsAtom, true)
+  try {
+    const snap = await plugin.request('orcaBots.refresh')
+    applySnapshot(snap)
+  } catch (err) {
+    set(noticeAtom, { tone: 'danger', text: errText(err) })
+  } finally {
+    set(refreshingOrcaBotsAtom, false)
   }
 }
 
@@ -368,6 +409,19 @@ export function resetEditDraft(bot: BotProfileSnapshot): void {
   scheduleDraftSync()
 }
 
+export function updateRouteDraft(botId: string, updater: (prev: AddRouteDraft) => AddRouteDraft): void {
+  update(addRouteDraftAtom, (prev) => {
+    const base = prev.botId === botId ? prev : { ...EMPTY_ROUTE_DRAFT, botId }
+    return { ...updater(base), botId }
+  })
+  scheduleDraftSync()
+}
+
+export function resetRouteDraft(): void {
+  set(addRouteDraftAtom, { ...EMPTY_ROUTE_DRAFT })
+  void clearDraftScope('route')
+}
+
 export function updateOwnerNameDraft(value: string): void {
   set(ownerNameDraftAtom, value)
   scheduleDraftSync()
@@ -412,7 +466,8 @@ export function selectBot(botId: string): void {
   if (botChanged) {
     set(ownerNameDraftAtom, '')
     set(copyOwnerSourceAtom, '')
-    clears.push(clearDraftScope('owner'))
+    set(addRouteDraftAtom, { ...EMPTY_ROUTE_DRAFT })
+    clears.push(clearDraftScope('owner'), clearDraftScope('route'))
   }
 
   if (clears.length > 0) {
@@ -442,6 +497,19 @@ export function cancelEditMode(): void {
 
 export async function submitUpdateBot(botId: string): Promise<void> {
   const draft = read(editDraftAtom)
+  const currentSnap = read(snapshotAtom)
+  const existingBot = currentSnap?.bots.find((b) => b.id === botId)
+  const typedUrl = draft.webhookUrl.trim()
+  const targetBot = draft.targetBot.trim()
+  const primaryRouteConfigured = Boolean(existingBot?.webhookUrlPreview)
+  const targetBotChanged = Boolean(
+    existingBot && targetBot && targetBot.toLowerCase() !== existingBot.targetBot.trim().toLowerCase()
+  )
+  const knownWebhook =
+    !draft.clearWebhook && !typedUrl && (targetBotChanged || !primaryRouteConfigured)
+      ? lookupKnownWebhookBot(currentSnap?.knownWebhookBots, targetBot)
+      : undefined
+
   await runAction(async () => {
     const snap = await plugin.request('bot.update', {
       botId,
@@ -449,12 +517,14 @@ export async function submitUpdateBot(botId: string): Promise<void> {
       appId: draft.appId.trim(),
       ...(draft.appSecret.trim() ? { appSecret: draft.appSecret.trim() } : {}),
       domain: draft.domain,
-      targetBot: draft.targetBot.trim(),
+      targetBot,
       ...(draft.clearWebhook
         ? { webhookUrl: '' }
-        : draft.webhookUrl.trim()
-          ? { webhookUrl: draft.webhookUrl.trim() }
-          : {}),
+        : typedUrl
+          ? { webhookUrl: typedUrl }
+          : knownWebhook
+            ? { reuseWebhookFromBot: knownWebhook.botName }
+            : {}),
       ...(draft.clearBotRoutes
         ? { botRoutes: '' }
         : draft.botRoutes.trim()
@@ -474,14 +544,24 @@ export async function submitUpdateBot(botId: string): Promise<void> {
 
 export async function submitCreateBot(): Promise<void> {
   const draft = read(addDraftAtom)
+  const currentSnap = read(snapshotAtom)
+  const explicitTargetBot = draft.targetBot.trim()
+  const targetBot = explicitTargetBot || draft.name.trim() || 'MyBot'
+  const typedUrl = draft.webhookUrl.trim()
+  const knownWebhook =
+    !typedUrl && explicitTargetBot
+      ? lookupKnownWebhookBot(currentSnap?.knownWebhookBots, explicitTargetBot)
+      : undefined
+
   await runAction(async () => {
     const snap = await plugin.request('bot.create', {
       name: draft.name.trim() || draft.targetBot.trim(),
       appId: draft.appId.trim(),
       appSecret: draft.appSecret.trim(),
       domain: draft.domain,
-      targetBot: draft.targetBot.trim() || draft.name.trim() || 'MyBot',
-      webhookUrl: draft.webhookUrl.trim(),
+      targetBot,
+      ...(typedUrl ? { webhookUrl: typedUrl } : {}),
+      ...(knownWebhook ? { reuseWebhookFromBot: knownWebhook.botName } : {}),
       ...(draft.copyOwnerFromBotId ? { copyOwnerFromBotId: draft.copyOwnerFromBotId } : {})
     })
     applySnapshot(snap)
@@ -492,6 +572,34 @@ export async function submitCreateBot(): Promise<void> {
     await clearDraftScope('add')
     scheduleDraftSync()
   }, '已创建机器人')
+}
+
+export async function submitAddSecondaryRoute(botId: string): Promise<void> {
+  const draft = read(addRouteDraftAtom)
+  if (draft.botId !== botId) return
+  const currentSnap = read(snapshotAtom)
+  const routeName = draft.routeName.trim()
+  const typedUrl = draft.webhookUrl.trim()
+  const knownWebhook = !typedUrl ? lookupKnownWebhookBot(currentSnap?.knownWebhookBots, routeName) : undefined
+
+  await runAction(async () => {
+    const snap = await plugin.request('bot.addRoute', {
+      botId,
+      routeName,
+      ...(typedUrl ? { webhookUrl: typedUrl } : {}),
+      ...(knownWebhook ? { reuseWebhookFromBot: knownWebhook.botName } : {})
+    })
+    applySnapshot(snap)
+    set(addRouteDraftAtom, { ...EMPTY_ROUTE_DRAFT })
+    await clearDraftScope('route')
+  }, `已添加次要路由 /${routeName}`)
+}
+
+export async function removeSecondaryRoute(botId: string, routeName: string): Promise<void> {
+  await runAction(async () => {
+    const snap = await plugin.request('bot.removeRoute', { botId, routeName })
+    applySnapshot(snap)
+  }, `已删除次要路由 /${routeName}`)
 }
 
 export async function deleteBot(botId: string): Promise<void> {
@@ -562,13 +670,20 @@ export async function saveOwnerName(botId: string): Promise<void> {
 
 export async function startOneClickRegistration(targetBotId?: string): Promise<void> {
   const draft = read(addDraftAtom)
+  const currentSnap = read(snapshotAtom)
+  const targetBot = draft.targetBot.trim()
+  const typedUrl = draft.webhookUrl.trim()
+  const knownWebhook =
+    !typedUrl && targetBot ? lookupKnownWebhookBot(currentSnap?.knownWebhookBots, targetBot) : undefined
+
   await runAction(async () => {
     await plugin.request('registration.start', {
       ...(targetBotId ? { botId: targetBotId } : {}),
-      name: draft.name.trim() || undefined,
-      targetBot: draft.targetBot.trim() || undefined,
-      webhookUrl: draft.webhookUrl.trim() || undefined,
-      copyOwnerFromBotId: draft.copyOwnerFromBotId || undefined
+      ...(draft.name.trim() ? { name: draft.name.trim() } : {}),
+      ...(targetBot ? { targetBot } : {}),
+      ...(typedUrl ? { webhookUrl: typedUrl } : {}),
+      ...(knownWebhook ? { reuseWebhookFromBot: knownWebhook.botName } : {}),
+      ...(draft.copyOwnerFromBotId ? { copyOwnerFromBotId: draft.copyOwnerFromBotId } : {})
     })
     await refreshSnapshot()
   })

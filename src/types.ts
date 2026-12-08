@@ -240,8 +240,26 @@ export interface RequestSummary {
   updatedAt: number
 }
 
+export interface LocalOrcaBot {
+  id: string
+  name: string
+  dirName: string
+  agent?: string
+}
+
+export interface KnownWebhookBotInfo {
+  /** Canonical Orca Bot name as saved in an existing Feishu bot or secondary route. */
+  botName: string
+  /** Human-readable Feishu bot name holding the saved Webhook URL. */
+  sourceLabel: string
+  /** Redacted preview (`protocol//host/…`); never a raw Webhook URL. */
+  maskedUrl: string
+}
+
 export interface BridgeSnapshot {
   bots: BotProfileSnapshot[]
+  localOrcaBots: LocalOrcaBot[]
+  knownWebhookBots: Record<string, KnownWebhookBotInfo>
   settings: GlobalSettings
   registration: RegistrationSnapshot
   setup: SetupSnapshot
@@ -333,7 +351,7 @@ export interface ConfigImportResult {
 
 export type PanelTab = 'bots' | 'add' | 'requests' | 'backup'
 export type AddMode = 'one-click' | 'manual'
-export type DraftClearScope = 'all' | 'add' | 'edit' | 'import' | 'owner'
+export type DraftClearScope = 'all' | 'add' | 'edit' | 'import' | 'owner' | 'route'
 
 export interface EditBotDraft {
   name: string
@@ -341,6 +359,7 @@ export interface EditBotDraft {
   appSecret: string
   domain: string
   targetBot: string
+  targetBotCustom?: boolean
   webhookUrl: string
   clearWebhook: boolean
   botRoutes: string
@@ -357,8 +376,16 @@ export interface AddBotDraft {
   appSecret: string
   domain: string
   targetBot: string
+  targetBotCustom?: boolean
   webhookUrl: string
   copyOwnerFromBotId: string
+}
+
+export interface AddRouteDraft {
+  botId: string
+  routeName: string
+  routeNameCustom?: boolean
+  webhookUrl: string
 }
 
 export interface PanelDraftState {
@@ -368,6 +395,7 @@ export interface PanelDraftState {
   addDraft?: AddBotDraft
   editingBotId?: string | null
   editDraft?: EditBotDraft
+  routeDraft?: AddRouteDraft
   ownerNameDraft?: string
   copyOwnerSource?: string
   importJsonDraft?: string

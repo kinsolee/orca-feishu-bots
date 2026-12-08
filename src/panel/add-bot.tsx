@@ -13,7 +13,16 @@ import {
   Stack,
   Text
 } from 'orca'
-import { FEISHU_OPEN_DOMAIN, LARK_OPEN_DOMAIN, type BotProfileSnapshot, type RegistrationSnapshot } from '../types'
+import { lookupKnownWebhookBot } from '../core/routes'
+import {
+  FEISHU_OPEN_DOMAIN,
+  LARK_OPEN_DOMAIN,
+  type BotProfileSnapshot,
+  type KnownWebhookBotInfo,
+  type LocalOrcaBot,
+  type RegistrationSnapshot
+} from '../types'
+import { OrcaBotPicker, WebhookReuseHint } from './orca-bot-picker'
 import {
   addDraftAtom,
   addModeAtom,
@@ -22,6 +31,8 @@ import {
   cancelOneClickRegistration,
   isAddDraftEmpty,
   openExternalUrl,
+  refreshingOrcaBotsAtom,
+  refreshOrcaBots,
   resetAddDraft,
   restoredDraftScopesAtom,
   selectBot,
@@ -41,14 +52,23 @@ const DOMAIN_OPTIONS = [
 
 export function AddBotForm(props: {
   bots: readonly BotProfileSnapshot[]
+  localOrcaBots: readonly LocalOrcaBot[]
+  knownWebhookBots: Record<string, KnownWebhookBotInfo>
   registration: RegistrationSnapshot
 }) {
   const mode = read(addModeAtom)
   const draft = read(addDraftAtom)
   const busy = read(busyAtom)
+  const refreshingBots = read(refreshingOrcaBotsAtom)
   const restored = read(restoredDraftScopesAtom).add
   const hasDraftInput = !isAddDraftEmpty(draft)
   const reg = props.registration
+  const regLocked = reg.state === 'waiting' || reg.state === 'starting'
+
+  const knownWebhook = lookupKnownWebhookBot(props.knownWebhookBots, draft.targetBot)
+  const willReuseWebhook = Boolean(knownWebhook && !draft.webhookUrl.trim())
+  const webhookPlaceholder =
+    willReuseWebhook && knownWebhook ? `将自动复用 (${knownWebhook.maskedUrl})` : 'https://...'
 
   const pairedSources = props.bots.filter((b) => b.ownerStatus === 'paired' && Boolean(b.ownerPairing.ownerUnionId))
   const copyOptions = [
@@ -96,30 +116,36 @@ export function AddBotForm(props: {
               label="机器人名称"
               value={draft.name}
               placeholder="例如：Coder Bot"
-              disabled={reg.state === 'waiting' || reg.state === 'starting'}
+              disabled={regLocked}
               onChange={(v) => updateAddDraft((d) => ({ ...d, name: v }))}
             />
-            <Input
+            <OrcaBotPicker
               label="绑定 Orca Bot"
               value={draft.targetBot}
-              placeholder="MyBot"
-              disabled={reg.state === 'waiting' || reg.state === 'starting'}
-              onChange={(v) => updateAddDraft((d) => ({ ...d, targetBot: v }))}
+              customMode={Boolean(draft.targetBotCustom)}
+              localOrcaBots={props.localOrcaBots}
+              disabled={regLocked}
+              refreshing={refreshingBots}
+              onChange={(name, custom) => updateAddDraft((d) => ({ ...d, targetBot: name, targetBotCustom: custom }))}
+              onRefresh={refreshOrcaBots}
             />
-            <Input
-              label="Orca Webhook URL（可选，稍后可补填）"
-              type="password"
-              value={draft.webhookUrl}
-              placeholder="https://..."
-              disabled={reg.state === 'waiting' || reg.state === 'starting'}
-              onChange={(v) => updateAddDraft((d) => ({ ...d, webhookUrl: v }))}
-            />
+            <Stack gap="xs">
+              <Input
+                label="Orca Webhook URL（可选，稍后可补填）"
+                type="password"
+                value={draft.webhookUrl}
+                placeholder={webhookPlaceholder}
+                disabled={regLocked}
+                onChange={(v) => updateAddDraft((d) => ({ ...d, webhookUrl: v }))}
+              />
+              {willReuseWebhook && knownWebhook ? <WebhookReuseHint info={knownWebhook} /> : null}
+            </Stack>
             {pairedSources.length > 0 ? (
               <Select
                 label="Owner 复用"
                 value={copyValue}
                 options={copyOptions}
-                disabled={reg.state === 'waiting' || reg.state === 'starting'}
+                disabled={regLocked}
                 onChange={onCopyChange}
               />
             ) : null}
@@ -229,19 +255,25 @@ export function AddBotForm(props: {
               options={DOMAIN_OPTIONS}
               onChange={(v) => updateAddDraft((d) => ({ ...d, domain: v }))}
             />
-            <Input
+            <OrcaBotPicker
               label="绑定 Orca Bot"
               value={draft.targetBot}
-              placeholder="MyBot"
-              onChange={(v) => updateAddDraft((d) => ({ ...d, targetBot: v }))}
+              customMode={Boolean(draft.targetBotCustom)}
+              localOrcaBots={props.localOrcaBots}
+              refreshing={refreshingBots}
+              onChange={(name, custom) => updateAddDraft((d) => ({ ...d, targetBot: name, targetBotCustom: custom }))}
+              onRefresh={refreshOrcaBots}
             />
-            <Input
-              label="Orca Webhook URL（可选）"
-              type="password"
-              value={draft.webhookUrl}
-              placeholder="https://..."
-              onChange={(v) => updateAddDraft((d) => ({ ...d, webhookUrl: v }))}
-            />
+            <Stack gap="xs">
+              <Input
+                label="Orca Webhook URL（可选）"
+                type="password"
+                value={draft.webhookUrl}
+                placeholder={webhookPlaceholder}
+                onChange={(v) => updateAddDraft((d) => ({ ...d, webhookUrl: v }))}
+              />
+              {willReuseWebhook && knownWebhook ? <WebhookReuseHint info={knownWebhook} /> : null}
+            </Stack>
             {pairedSources.length > 0 ? (
               <Select
                 label="Owner 复用"

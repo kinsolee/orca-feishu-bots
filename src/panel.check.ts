@@ -4,8 +4,22 @@ import type { BridgeSnapshot } from './types'
 
 const NOW = 1_765_000_000_000
 
+const SAMPLE_LOCAL_ORCA_BOTS: BridgeSnapshot['localOrcaBots'] = [
+  { id: 'orca-dev', name: '开发专家', dirName: 'bot-8', agent: 'antigravity' },
+  { id: 'orca-prod', name: '产品专家', dirName: 'bot-3', agent: 'claude' },
+  { id: 'orca-coder', name: 'CoderBot', dirName: 'coder', agent: 'claude' },
+  { id: 'orca-review', name: 'ReviewBot', dirName: 'reviewer', agent: 'antigravity' }
+]
+
+const SAMPLE_KNOWN_WEBHOOKS: BridgeSnapshot['knownWebhookBots'] = {
+  CoderBot: { botName: 'CoderBot', sourceLabel: 'Coder', maskedUrl: 'https://hooks.orca.local/…' },
+  ReviewBot: { botName: 'ReviewBot', sourceLabel: 'Reviewer', maskedUrl: 'https://hooks.orca.local/…' }
+}
+
 const BASE_SNAPSHOT: BridgeSnapshot = {
   bots: [],
+  localOrcaBots: [],
+  knownWebhookBots: {},
   settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true },
   registration: { state: 'idle' },
   setup: {
@@ -314,6 +328,69 @@ export default defineCheck({
           allowGroupPrefixWithoutMention: false,
           groupReplyMode: 'owner-dm',
           autoConnect: true
+        },
+        updatedAt: NOW
+      })
+    }
+  },
+  localBotPickerAdd: {
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: ONLINE_BOTS,
+        localOrcaBots: SAMPLE_LOCAL_ORCA_BOTS,
+        knownWebhookBots: SAMPLE_KNOWN_WEBHOOKS,
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          connectedBots: 2,
+          totalBots: 2
+        }
+      }),
+      'draft.get': () => ({
+        activeTab: 'add',
+        addMode: 'manual',
+        addDraft: {
+          name: 'Coder Helper',
+          appId: 'cli_helper',
+          appSecret: '',
+          domain: 'https://open.feishu.cn',
+          targetBot: 'CoderBot',
+          webhookUrl: '',
+          copyOwnerFromBotId: ''
+        },
+        updatedAt: NOW
+      })
+    }
+  },
+  secondaryRoutes: {
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: [
+          {
+            ...ONLINE_BOTS[0],
+            routes: [
+              { name: 'CoderBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.local/…', isDefault: true },
+              { name: 'ReviewBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.local/…', isDefault: false }
+            ]
+          },
+          ONLINE_BOTS[1]
+        ],
+        localOrcaBots: SAMPLE_LOCAL_ORCA_BOTS,
+        knownWebhookBots: SAMPLE_KNOWN_WEBHOOKS,
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          connectedBots: 2,
+          totalBots: 2
+        }
+      }),
+      'draft.get': () => ({
+        activeTab: 'bots',
+        selectedBotId: 'bot_coder',
+        routeDraft: {
+          botId: 'bot_coder',
+          routeName: 'ReviewBot',
+          webhookUrl: ''
         },
         updatedAt: NOW
       })

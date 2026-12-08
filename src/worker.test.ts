@@ -386,4 +386,126 @@ describe('worker activation, RPCs, commands, and registration', () => {
     assert.equal(afterClear?.addDraft, undefined)
     assert.deepEqual(worker.refusals, [])
   })
+
+  test('supports orcaBots.refresh, bot.addRoute/removeRoute, and webhook auto-reuse across manual and one-click RPCs', async () => {
+    let poll = 0
+    const regClient = new AppRegistrationClient({
+      sleep: async () => undefined,
+      fetchImpl: (async () => {
+        poll++
+        if (poll === 1) {
+          return new Response(
+            JSON.stringify({
+              device_code: 'dev_reuse',
+              user_code: 'REUSE1',
+              verification_uri_complete: 'https://open.feishu.cn/page/launcher?user_code=REUSE1',
+              expire_in: 300,
+              interval: 1
+            })
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            client_id: 'cli_oneclick_reuse',
+            client_secret: 'sec_oneclick_reuse',
+            user_info: { open_id: 'ou_creator_reuse', tenant_brand: 'feishu' }
+          })
+        )
+      }) as typeof fetch
+    })
+
+    let localBots = [{ id: 'orca-dev', name: '开发专家', dirName: 'bot-8', agent: 'antigravity' }]
+    workerModule.setWorkerTestOverrides({
+      runtimeFilePath: null,
+      clientFactory: () => new StubFeishuClient(),
+      dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) },
+      registrationClient: regClient,
+      discoverLocalOrcaBots: async () => localBots
+    })
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+      settings: { callbackPort: 0, requestTimeoutSec: 300, autoConnect: true }
+    })
+    worker = await mountWorker(workerModule, { host })
+
+    // Initial snapshot includes discovered local Orca bots.
+    const snap0 = await worker.request('bridge.getSnapshot')
+    assert.equal(snap0.localOrcaBots.length, 1)
+    assert.equal(snap0.localOrcaBots[0].name, '开发专家')
+
+    // On-demand refresh picks up newly added local bot.
+    localBots = [
+      ...localBots,
+      { id: 'orca-prod', name: '产品专家', dirName: 'bot-3', agent: 'claude' }
+    ]
+    const refreshed = await worker.request('orcaBots.refresh')
+    assert.equal(refreshed.localOrcaBots.length, 2)
+
+    // Create Bot 1 with real webhook URL.
+    const afterBot1 = await worker.request('bot.create', {
+      name: 'DevPrimary',
+      appId: 'cli_dev_primary',
+      appSecret: 'sec_dev_primary',
+      targetBot: '开发专家',
+      webhookUrl: 'https://hooks.orca.local/secret-primary-dev-999'
+    })
+    assert.ok(afterBot1.knownWebhookBots['开发专家'])
+    assert.ok(!JSON.stringify(afterBot1).includes('secret-primary-dev-999'))
+
+    // Create Bot 2 with reuseWebhookFromBot (no raw URL passed by panel).
+    const afterBot2 = await worker.request('bot.create', {
+      name: 'DevSecondary',
+      appId: 'cli_dev_secondary',
+      appSecret: 'sec_dev_secondary',
+      targetBot: '开发专家',
+      reuseWebhookFromBot: '开发专家'
+    })
+    const bot2 = afterBot2.bots.find((b) => b.appId === 'cli_dev_secondary')!
+    assert.equal(bot2.webhookConfigured, true)
+    assert.equal(bot2.webhookUrlPreview, 'https://hooks.orca.local/…')
+    assert.ok(!JSON.stringify(afterBot2).includes('secret-primary-dev-999'))
+
+    // Add secondary route to Bot 1 using explicit URL, then reuse it on Bot 2 via bot.addRoute!
+    const afterRoute1 = await worker.request('bot.addRoute', {
+      botId: afterBot1.bots[0].id,
+      routeName: '产品专家',
+      webhookUrl: 'https://hooks.orca.local/secret-product-888'
+    })
+    assert.ok(afterRoute1.knownWebhookBots['产品专家'])
+    assert.ok(!JSON.stringify(afterRoute1).includes('secret-product-888'))
+
+    const afterRoute2 = await worker.request('bot.addRoute', {
+      botId: bot2.id,
+      routeName: '产品专家',
+      reuseWebhookFromBot: '产品专家'
+    })
+    const bot2WithRoute = afterRoute2.bots.find((b) => b.id === bot2.id)!
+    assert.ok(bot2WithRoute.routes.some((r) => !r.isDefault && r.name === '产品专家' && r.webhookConfigured))
+
+    // Remove secondary route cleanly.
+    const afterRemove = await worker.request('bot.removeRoute', {
+      botId: bot2.id,
+      routeName: '产品专家'
+    })
+    assert.ok(!afterRemove.bots.find((b) => b.id === bot2.id)!.routes.some((r) => r.name === '产品专家'))
+
+    // One-click registration with reuseWebhookFromBot resolves saved URL on completion.
+    await worker.request('registration.start', {
+      name: 'OneClickDev',
+      targetBot: '开发专家',
+      reuseWebhookFromBot: '开发专家'
+    })
+    for (let i = 0; i < 30; i++) {
+      const snap = await worker.request('bridge.getSnapshot')
+      if (snap.registration.state === 'succeeded') break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    const finalSnap = await worker.request('bridge.getSnapshot')
+    const oneClickBot = finalSnap.bots.find((b) => b.appId === 'cli_oneclick_reuse')!
+    assert.equal(oneClickBot.webhookConfigured, true)
+    assert.equal(oneClickBot.webhookUrlPreview, 'https://hooks.orca.local/…')
+    assert.ok(!JSON.stringify(finalSnap).includes('secret-primary-dev-999'))
+    assert.deepEqual(worker.refusals, [])
+  })
 })

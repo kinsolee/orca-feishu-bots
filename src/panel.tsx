@@ -155,14 +155,23 @@ export default function FeishuBotsPanel() {
               <BotList bots={snap.bots} selectedId={selectedBot?.id ?? null} />
               {selectedBot ? (
                 <Stack gap="sm">
-                  <BotDetail bot={selectedBot} />
+                  <BotDetail
+                    bot={selectedBot}
+                    localOrcaBots={snap.localOrcaBots}
+                    knownWebhookBots={snap.knownWebhookBots}
+                  />
                   <OwnerAndSetup bot={selectedBot} allBots={snap.bots} setup={snap.setup} />
                 </Stack>
               ) : null}
             </Stack>
           </Tab>
           <Tab value="add" label="新增" icon="add">
-            <AddBotForm bots={snap.bots} registration={snap.registration} />
+            <AddBotForm
+              bots={snap.bots}
+              localOrcaBots={snap.localOrcaBots}
+              knownWebhookBots={snap.knownWebhookBots}
+              registration={snap.registration}
+            />
           </Tab>
           <Tab value="requests" label={`请求流 (${snap.recentRequests.length})`} icon="activity">
             <RequestFeed requests={snap.recentRequests} />

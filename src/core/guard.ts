@@ -9,7 +9,6 @@ import type {
   OwnerPairingState,
   PendingPairingCode
 } from '../types'
-import { findBotRouteByName } from './routes'
 
 export const PAIRING_TTL_MS = 10 * 60 * 1000
 export const PAIRING_MAX_ATTEMPTS = 5
@@ -61,11 +60,30 @@ export function extractBotRouteCommand(
   options: { stripMentions?: boolean } = {}
 ): { matched: true; route: BotRouteEntry; prompt: string } | { matched: false; prompt: string } {
   const clean = options.stripMentions === false ? text.trim() : stripLeadingMentions(text)
-  const match = /^\/([^\s/:：]+)(?:$|[\s:：])[:：]?\s*([\s\S]*)$/.exec(clean)
-  if (!match) return { matched: false, prompt: clean }
-  const route = findBotRouteByName(routes, match[1])
-  if (!route) return { matched: false, prompt: clean }
-  return { matched: true, route, prompt: match[2].trim() }
+  if (!clean.startsWith('/')) return { matched: false, prompt: clean }
+
+  const body = clean.slice(1)
+  const bodyLower = body.toLowerCase()
+
+  // Match configured route names longest-first (case-insensitive) so multi-word
+  // bot names (e.g. "Issue 管家") win over shorter prefixes (e.g. "Issue").
+  const candidates = routes
+    .map((route) => ({ route, name: route.name.trim() }))
+    .filter((item) => item.name.length > 0)
+    .sort((a, b) => b.name.length - a.name.length)
+
+  for (const { route, name } of candidates) {
+    if (!bodyLower.startsWith(name.toLowerCase())) continue
+    const rest = body.slice(name.length)
+    if (rest.length === 0) {
+      return { matched: true, route, prompt: '' }
+    }
+    const boundary = /^(?:[\s]+[:：]?\s*|[:：]\s*)([\s\S]*)$/.exec(rest)
+    if (!boundary) continue
+    return { matched: true, route, prompt: boundary[1].trim() }
+  }
+
+  return { matched: false, prompt: clean }
 }
 
 export function buildBotScope(domain: string, botId: string, appId: string): string {

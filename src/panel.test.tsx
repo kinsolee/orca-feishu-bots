@@ -1,6 +1,6 @@
 import { afterEach, assert, describe, mockHost, mount, test, type MockRequests, type TestPanel } from 'orca/testing'
 import * as panelModule from './panel'
-import type { CreateBotInput, UpdateBotInput } from './protocol'
+import type { AddBotRouteInput, CreateBotInput, RemoveBotRouteInput, StartRegistrationInput, UpdateBotInput } from './protocol'
 import type { BridgeSnapshot, DraftClearScope, PanelDraftState } from './types'
 
 const NOW = 1_765_000_000_000
@@ -8,6 +8,8 @@ const NOW = 1_765_000_000_000
 function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
   return {
     bots: [],
+    localOrcaBots: [],
+    knownWebhookBots: {},
     settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true },
     registration: { state: 'idle' },
     setup: {
@@ -91,6 +93,8 @@ function createMockDraftHandlers(initial: PanelDraftState | null = null) {
         } else if (scope === 'owner') {
           delete next.ownerNameDraft
           delete next.copyOwnerSource
+        } else if (scope === 'route') {
+          delete next.routeDraft
         }
         state = next
       }
@@ -604,6 +608,243 @@ describe('Feishu Bots declarative panel', () => {
     // Remount fresh panel and confirm trailing edit survived!
     panel = await mount(panelModule, { host: makeHost() })
     assert.equal(panel.valueOf({ label: '机器人名称' }), 'AB')
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('selects local Orca bots via dropdown, auto-reuses known webhook, preserves typed override, and refreshes without clobbering', async () => {
+    const localBots = [
+      { id: 'orca-dev', name: '开发专家', dirName: 'bot-8', agent: 'antigravity' },
+      { id: 'orca-prod', name: '产品专家', dirName: 'bot-3', agent: 'claude' }
+    ]
+    let snap = makeSnapshot({
+      bots: [SAMPLE_BOT],
+      localOrcaBots: localBots,
+      knownWebhookBots: {
+        开发专家: { botName: '开发专家', sourceLabel: 'DevBot', maskedUrl: 'https://hooks.orca.local/…' }
+      },
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
+    })
+    const createdPayloads: CreateBotInput[] = []
+    const regPayloads: StartRegistrationInput[] = []
+    let refreshCount = 0
+    const drafts = createMockDraftHandlers()
+
+    const host = mockHost({
+      requests: {
+        ...drafts.requests,
+        'bridge.getSnapshot': () => snap,
+        'orcaBots.refresh': () => {
+          refreshCount++
+          snap = {
+            ...snap,
+            localOrcaBots: [
+              ...localBots,
+              { id: 'orca-ops', name: '运维小助手', dirName: 'bot-4', agent: 'antigravity' }
+            ]
+          }
+          return snap
+        },
+        'bot.create': (input) => {
+          createdPayloads.push(input)
+          return snap
+        },
+        'registration.start': (input) => {
+          regPayloads.push(input)
+          return { state: 'idle' as const }
+        }
+      }
+    })
+
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'add' } } })
+
+    // One-click mode: pick local bot with known webhook -> shows auto-reuse hint and passes reuseWebhookFromBot.
+    await panel.select({ label: '绑定 Orca Bot' }, '开发专家')
+    assert.ok(panel.find({ text: /将自动复用已保存的「开发专家」Webhook URL/ }))
+    await panel.press({ role: 'button', text: '生成飞书创建链接' })
+    assert.equal(regPayloads.length, 1)
+    assert.equal(regPayloads[0].targetBot, '开发专家')
+    assert.equal(regPayloads[0].reuseWebhookFromBot, '开发专家')
+    assert.equal(regPayloads[0].webhookUrl, undefined)
+
+    // Switch to manual mode: typed URL takes precedence and is NOT overwritten when switching dropdown selection.
+    await panel.press({ role: 'button', text: '手动添加' })
+    await panel.type({ label: '机器人名称' }, 'CustomDev', { replace: true })
+    await panel.type({ label: 'Feishu App ID' }, 'cli_custom_dev', { replace: true })
+    await panel.type({ label: 'Feishu App Secret' }, 'sec_custom_dev', { replace: true })
+    await panel.type({ label: 'Orca Webhook URL（可选）' }, 'https://hooks.orca.local/manual-override', {
+      replace: true
+    })
+    assert.equal(panel.find({ text: /将自动复用已保存的/ }), null)
+
+    // Switching selected bot preserves manually typed URL!
+    await panel.select({ label: '绑定 Orca Bot' }, '产品专家')
+    await panel.select({ label: '绑定 Orca Bot' }, '开发专家')
+    assert.equal(panel.valueOf({ label: 'Orca Webhook URL（可选）' }), 'https://hooks.orca.local/manual-override')
+
+    // Click refresh button -> calls orcaBots.refresh without clobbering form values!
+    await panel.press({ role: 'button', label: '刷新本地 Orca Bot 列表' })
+    assert.equal(refreshCount, 1)
+    assert.equal(panel.valueOf({ label: 'Orca Webhook URL（可选）' }), 'https://hooks.orca.local/manual-override')
+
+    // Submit manual create -> sends explicit webhookUrl and omits reuseWebhookFromBot.
+    await panel.press({ role: 'button', text: '创建机器人' })
+    assert.equal(createdPayloads.length, 1)
+    assert.equal(createdPayloads[0].webhookUrl, 'https://hooks.orca.local/manual-override')
+    assert.equal(createdPayloads[0].reuseWebhookFromBot, undefined)
+
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('supports custom fallback input persistence, edit-bot webhook reuse, and secondary route add/remove with auto-reuse', async () => {
+    const localBots = [
+      { id: 'orca-dev', name: '开发专家', dirName: 'bot-8', agent: 'antigravity' },
+      { id: 'orca-review', name: 'ReviewBot', dirName: 'review', agent: 'claude' }
+    ]
+    let snap = makeSnapshot({
+      bots: [SAMPLE_BOT],
+      localOrcaBots: localBots,
+      knownWebhookBots: {
+        开发专家: { botName: '开发专家', sourceLabel: 'DevFeishu', maskedUrl: 'https://hooks.orca.local/…' },
+        ReviewBot: { botName: 'ReviewBot', sourceLabel: 'ReviewFeishu', maskedUrl: 'https://hooks.orca.local/…' }
+      },
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
+    })
+    const updates: UpdateBotInput[] = []
+    const addedRoutes: AddBotRouteInput[] = []
+    const removedRoutes: RemoveBotRouteInput[] = []
+    const drafts = createMockDraftHandlers()
+
+    const makeHost = () =>
+      mockHost({
+        requests: {
+          ...drafts.requests,
+          'bridge.getSnapshot': () => snap,
+          'bot.update': (input) => {
+            updates.push(input)
+            snap = {
+              ...snap,
+              bots: [{ ...snap.bots[0], targetBot: input.targetBot ?? snap.bots[0].targetBot }]
+            }
+            return snap
+          },
+          'bot.addRoute': (input) => {
+            addedRoutes.push(input)
+            snap = {
+              ...snap,
+              bots: [
+                {
+                  ...snap.bots[0],
+                  routes: [
+                    ...snap.bots[0].routes,
+                    {
+                      name: input.routeName,
+                      webhookConfigured: true,
+                      webhookUrlPreview: 'https://hooks.orca.local/…',
+                      isDefault: false
+                    }
+                  ]
+                }
+              ]
+            }
+            return snap
+          },
+          'bot.removeRoute': (input) => {
+            removedRoutes.push(input)
+            snap = {
+              ...snap,
+              bots: [
+                {
+                  ...snap.bots[0],
+                  routes: snap.bots[0].routes.filter((r) => r.name !== input.routeName)
+                }
+              ]
+            }
+            return snap
+          }
+        }
+      })
+
+    panel = await mount(panelModule, { host: makeHost() })
+
+    // 1. Enter edit mode: SAMPLE_BOT.targetBot ('CoderBot') is NOT in localBots -> auto custom fallback keeps value intact!
+    await panel.press({ role: 'button', text: '编辑' })
+    assert.equal(panel.valueOf({ label: '自定义 Orca Bot 名称' }), 'CoderBot')
+
+    // Switch targetBot to '开发专家' (known webhook) -> auto-reuse hint appears and save sends reuseWebhookFromBot!
+    await panel.select({ label: '绑定 Orca Bot' }, '开发专家')
+    assert.ok(panel.find({ text: /将自动复用已保存的「开发专家」Webhook URL/ }))
+    await panel.press({ role: 'button', text: '保存' })
+    assert.equal(updates.length, 1)
+    assert.equal(updates[0].targetBot, '开发专家')
+    assert.equal(updates[0].reuseWebhookFromBot, '开发专家')
+    assert.equal(updates[0].webhookUrl, undefined)
+
+    // 2. Secondary Bot Routes: open collapsible, pick ReviewBot (known webhook), submit WITHOUT pasting URL!
+    await panel.toggle({ label: '次要 /<BotName> 路由' })
+    await panel.select({ label: '次要路由 Orca Bot' }, 'ReviewBot')
+    assert.ok(panel.find({ text: /将自动复用已保存的「ReviewBot」Webhook URL/ }))
+
+    // Unmount & remount before submitting -> secondary route draft persists!
+    await panel.unmount()
+    panel = await mount(panelModule, { host: makeHost() })
+    assert.ok(panel.find({ text: /将自动复用已保存的「ReviewBot」Webhook URL/ }))
+
+    await panel.press({ role: 'button', text: '添加路由' })
+    assert.equal(addedRoutes.length, 1)
+    assert.equal(addedRoutes[0].routeName, 'ReviewBot')
+    assert.equal(addedRoutes[0].reuseWebhookFromBot, 'ReviewBot')
+    assert.equal(addedRoutes[0].webhookUrl, undefined)
+
+    // Delete the added secondary route cleanly.
+    await panel.press({ role: 'button', label: '删除次要路由 ReviewBot' })
+    assert.equal(removedRoutes.length, 1)
+    assert.equal(removedRoutes[0].routeName, 'ReviewBot')
+
+    // 3. Custom mode persistence in Add Bot across unmount/remount.
+    await panel.select({ label: '主视图' }, 'add')
+    await panel.select({ label: '绑定 Orca Bot' }, '__custom__')
+    await panel.type({ label: '自定义 Orca Bot 名称' }, 'BrandNewBot', { replace: true })
+    await panel.unmount()
+
+    panel = await mount(panelModule, { host: makeHost() })
+    assert.equal(panel.valueOf({ label: '自定义 Orca Bot 名称' }), 'BrandNewBot')
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('checks primaryRouteConfigured instead of overall webhookConfigured when only secondary routes have URLs', async () => {
+    const secondaryOnlyBot: BridgeSnapshot['bots'][number] = {
+      ...SAMPLE_BOT,
+      webhookConfigured: true,
+      webhookUrlPreview: '',
+      routes: [
+        { name: 'CoderBot', webhookConfigured: false, webhookUrlPreview: '', isDefault: true },
+        { name: 'ReviewBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.local/…', isDefault: false }
+      ]
+    }
+    const snap = makeSnapshot({
+      bots: [secondaryOnlyBot],
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
+    })
+    const drafts = createMockDraftHandlers()
+    const host = mockHost({
+      requests: {
+        ...drafts.requests,
+        'bridge.getSnapshot': () => snap
+      }
+    })
+
+    panel = await mount(panelModule, { host })
+    await panel.press({ role: 'button', text: '编辑' })
+    // Primary route has no saved webhook, so the clear-primary-webhook checkbox must NOT be shown.
+    assert.equal(panel.find({ label: '清空已保存的 Webhook URL' }), null)
+    // Secondary route IS configured, so clear-secondary-routes checkbox IS shown.
+    assert.ok(panel.find({ label: '清空已保存的次要路由' }))
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])

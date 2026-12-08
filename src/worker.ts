@@ -18,6 +18,7 @@ import {
   DEFAULT_GLOBAL_SETTINGS,
   type BridgeSnapshot,
   type GlobalSettings,
+  type LocalOrcaBot,
   type RegistrationSnapshot
 } from './types'
 
@@ -25,6 +26,7 @@ export interface WorkerTestOverrides {
   clientFactory?: FeishuClientFactory
   dispatcher?: BotDispatcher
   registrationClient?: AppRegistrationClient
+  discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>
   runtimeFilePath?: string | null
   now?: () => number
 }
@@ -120,6 +122,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     dispatcher,
     getSettings: () => settings,
     clientFactory: testOverrides?.clientFactory,
+    discoverLocalOrcaBots: testOverrides?.discoverLocalOrcaBots,
     getRegistrationSnapshot: () => ({ ...registrationState }),
     getSetupSnapshot: () => ({
       ...pluginDirInfo,
@@ -240,6 +243,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
                 domain,
                 targetBot: targetBotName,
                 webhookUrl: input?.webhookUrl?.trim() ?? '',
+                ...(input?.reuseWebhookFromBot?.trim()
+                  ? { reuseWebhookFromBot: input.reuseWebhookFromBot.trim() }
+                  : {}),
                 autoConnect: true
               },
               { deferConnect: true }
@@ -289,12 +295,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Register panel RPC handlers.
   disposables.push(
     orca.panels.handle('bridge.getSnapshot', () => manager.getSnapshot()),
+    orca.panels.handle('orcaBots.refresh', async () => {
+      await manager.refreshLocalOrcaBots({ emit: true })
+      return manager.getSnapshot()
+    }),
     orca.panels.handle('bot.create', async (input) => {
       await manager.createBot(input)
       return manager.getSnapshot()
     }),
     orca.panels.handle('bot.update', async (input) => {
       await manager.updateBot(input)
+      return manager.getSnapshot()
+    }),
+    orca.panels.handle('bot.addRoute', async (input) => {
+      await manager.addBotRoute(input)
+      return manager.getSnapshot()
+    }),
+    orca.panels.handle('bot.removeRoute', async (input) => {
+      await manager.removeBotRoute(input)
       return manager.getSnapshot()
     }),
     orca.panels.handle('bot.delete', async ({ botId }) => {

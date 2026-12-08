@@ -1,10 +1,15 @@
-// Multi-bot route parsing and webhook URL masking. Pure module (no Node built-ins).
-import type { BotRouteEntry, BotRouteSummary } from '../types'
+// Multi-bot route parsing, known webhook lookup, and webhook URL masking. Pure module (no Node built-ins).
+import type { BotProfile, BotRouteEntry, BotRouteSummary, KnownWebhookBotInfo } from '../types'
 
-export const VALID_BOT_NAME_RE = /^(?!#)[^\s/:：=]+$/
+/**
+ * Valid Orca Bot name: non-empty, does not start with `#`, does not contain `=` or control/newline chars.
+ * Spaces inside names (e.g. "Issue 管家", "Codex 账号池管家") are permitted to match real local Orca Bots.
+ */
+export const VALID_BOT_NAME_RE = /^(?!#)[^\r\n\x00-\x1f=]+$/
 
-export function normalizeBotNameKey(name: string): string {
-  return name.replace(/\s+/g, '').toLowerCase()
+export function isValidBotName(raw: string): boolean {
+  const trimmed = raw.trim()
+  return trimmed.length > 0 && VALID_BOT_NAME_RE.test(trimmed)
 }
 
 /** Masks a webhook URL to protocol + host only so secrets/tokens are never echoed. */
@@ -98,4 +103,107 @@ export function summarizeBotRoutes(routes: readonly BotRouteEntry[]): BotRouteSu
     webhookUrlPreview: maskWebhookUrl(r.webhookUrl),
     isDefault: r.isDefault
   }))
+}
+
+export function serializeExtraBotRoutes(routes: readonly { name: string; webhookUrl: string }[]): string {
+  return routes.map((r) => `${r.name.trim()}=${r.webhookUrl.trim()}`).join('\n')
+}
+
+export interface KnownWebhookEntry extends KnownWebhookBotInfo {
+  webhookUrl: string
+}
+
+/**
+ * Collects saved Webhook URLs indexed by lowercase Orca Bot name across all existing Feishu bots
+ * (primary targetBot/webhookUrl first, then secondary botRoutes; newer updatedAt wins).
+ * Worker-internal: contains raw `webhookUrl` and MUST NOT be sent directly to the panel.
+ */
+export function collectKnownWebhookEntries(bots: readonly BotProfile[]): Map<string, KnownWebhookEntry> {
+  const orderedBots = [...bots].sort(
+    (a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.id.localeCompare(b.id)
+  )
+  const resolved = orderedBots.map((bot) => ({ bot, ...resolveBotRoutes(bot) }))
+  const byLower = new Map<string, KnownWebhookEntry>()
+
+  // Pass 1: primary routes take precedence over secondary routes.
+  for (const { bot, defaultRoute } of resolved) {
+    const name = defaultRoute.name.trim()
+    const url = defaultRoute.webhookUrl.trim()
+    if (!name || !url) continue
+    const key = name.toLowerCase()
+    if (!byLower.has(key)) {
+      byLower.set(key, {
+        botName: name,
+        sourceLabel: bot.name.trim() || bot.appId,
+        webhookUrl: url,
+        maskedUrl: maskWebhookUrl(url)
+      })
+    }
+  }
+
+  // Pass 2: secondary routes fill in any remaining Orca Bots.
+  for (const { bot, routes } of resolved) {
+    for (const route of routes) {
+      if (route.isDefault) continue
+      const name = route.name.trim()
+      const url = route.webhookUrl.trim()
+      if (!name || !url) continue
+      const key = name.toLowerCase()
+      if (!byLower.has(key)) {
+        byLower.set(key, {
+          botName: name,
+          sourceLabel: bot.name.trim() || bot.appId,
+          webhookUrl: url,
+          maskedUrl: maskWebhookUrl(url)
+        })
+      }
+    }
+  }
+
+  return byLower
+}
+
+/** Redacted projection of known Orca Bot webhooks safe for inclusion in BridgeSnapshot. */
+export function buildKnownWebhookBots(bots: readonly BotProfile[]): Record<string, KnownWebhookBotInfo> {
+  const entries = collectKnownWebhookEntries(bots)
+  const sorted = Array.from(entries.values()).sort((a, b) => a.botName.localeCompare(b.botName))
+  const record: Record<string, KnownWebhookBotInfo> = {}
+  for (const entry of sorted) {
+    record[entry.botName] = {
+      botName: entry.botName,
+      sourceLabel: entry.sourceLabel,
+      maskedUrl: entry.maskedUrl
+    }
+  }
+  return record
+}
+
+/** Worker-side lookup of a saved Webhook URL for a given Orca Bot name (case-insensitive). */
+export function findSavedWebhookUrlForOrcaBot(
+  bots: readonly BotProfile[],
+  orcaBotName: string
+): string | undefined {
+  const key = orcaBotName.trim().toLowerCase()
+  if (!key) return undefined
+  return collectKnownWebhookEntries(bots).get(key)?.webhookUrl
+}
+
+/** Pure panel/worker lookup against redacted `knownWebhookBots` metadata (case-insensitive fallback). */
+export function lookupKnownWebhookBot(
+  knownWebhookBots: Record<string, KnownWebhookBotInfo> | undefined,
+  botName: string
+): KnownWebhookBotInfo | undefined {
+  if (!knownWebhookBots) return undefined
+  const clean = botName.trim()
+  if (!clean) return undefined
+  if (Object.prototype.hasOwnProperty.call(knownWebhookBots, clean)) {
+    return knownWebhookBots[clean]
+  }
+  const lower = clean.toLowerCase()
+  for (const [key, info] of Object.entries(knownWebhookBots)) {
+    if (key.toLowerCase() === lower || info.botName.toLowerCase() === lower) {
+      return info
+    }
+  }
+  return undefined
 }
