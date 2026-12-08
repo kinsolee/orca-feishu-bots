@@ -23,9 +23,32 @@
 
 ---
 
-## 快速开始
+## 安装插件
 
-### 1. 本地开发与加载
+### 方式一：一键安装脚本（推荐）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yakwu/orca-feishu-bots/main/scripts/install.sh | bash
+```
+
+脚本会先展示插件请求的 4 项最小权限（`storage:own`、`secrets:own`、`settings:own`、`notifications:show`）与审批指纹，等待确认后再授权安装。如需指定版本：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yakwu/orca-feishu-bots/v0.1.0/scripts/install.sh | bash -s -- --ref v0.1.0
+```
+
+### 方式二：使用 `orca` CLI 直接安装（两步手动命令）
+
+```bash
+# 1) 查看插件权限并获取审批指纹（首次返回 exit 3 approval_required）
+orca plugin install yakwu/orca-feishu-bots --json
+# 如需固定版本：orca plugin install yakwu/orca-feishu-bots@v0.1.0 --json
+
+# 2) 核对权限无误后，执行 Orca 输出的 --approve 命令完成授权安装：
+# orca plugin install yakwu/orca-feishu-bots --approve <fingerprint> --json
+```
+
+### 方式三：本地开发加载
 
 ```bash
 git clone https://github.com/yakwu/orca-feishu-bots.git
@@ -35,11 +58,25 @@ cd orca-feishu-bots
 bun install
 orca plugin types .
 
-# 在 Orca 中加载开发版插件
+# 在 Orca 中加载开发版插件（首次加载同样会提示审批指纹）
 orca plugin dev load .
 ```
 
-### 2. 在侧边栏添加飞书机器人
+### 升级与卸载
+
+```bash
+# 升级插件
+orca plugin update yakwu.feishu-bots --json
+
+# 卸载插件
+orca plugin uninstall yakwu.feishu-bots --json
+```
+
+---
+
+## 快速开始
+
+### 1. 在侧边栏添加飞书机器人
 
 打开 Orca 右侧 **Feishu Bots** 面板：
 
@@ -48,7 +85,7 @@ orca plugin dev load .
 
 > 配置默认以只读摘要展示，点击机器人卡片右上角的 **「编辑」** 按钮即可修改并保存。
 
-### 3. 为目标 Orca Bot 挂载 Bun MCP 工具
+### 2. 为目标 Orca Bot 挂载 Bun MCP 工具
 
 面板的「接入向导」会自动探测插件目录并生成可直接复制的命令（也可手动运行）：
 
@@ -68,7 +105,7 @@ orca bot tools add "bun '<PLUGIN_DIR>/scripts/mcp-bridge.ts'" \
 | `feishu_bots_fail(request_id, error)` | 标记请求失败并回显错误卡片 |
 | `feishu_bots_notify(conversation_key, text)` | 异步主动向已授权会话推送新卡片消息 |
 
-### 4. 创建 Bot 的 Webhook Automation 并粘贴 URL
+### 3. 创建 Bot 的 Webhook Automation 并粘贴 URL
 
 ```bash
 orca automations create \
@@ -82,7 +119,7 @@ orca automations create \
 
 将 Orca 生成的 Webhook URL 粘贴到对应机器人的编辑表单中并保存（持久化存储，界面仅显示脱敏域名摘要）。
 
-### 5. 完成 Owner 认主
+### 4. 完成 Owner 认主
 
 - 一键创建的机器人：创建者首次私聊机器人即可自动核对完成认主。
 - 手动添加的机器人：在面板点击「生成配对码」，私聊机器人发送 `/pair <6位配对码>`；或直接复用同租户其他已认主机器人的 Owner 身份。
