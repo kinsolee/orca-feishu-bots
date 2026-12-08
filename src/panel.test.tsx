@@ -1,5 +1,6 @@
 import { afterEach, assert, describe, mockHost, mount, test, type MockRequests, type TestPanel } from 'orca/testing'
 import * as panelModule from './panel'
+import { OrcaBotPicker } from './panel/orca-bot-picker'
 import type { AddBotRouteInput, CreateBotInput, RemoveBotRouteInput, StartRegistrationInput, UpdateBotInput } from './protocol'
 import type { BridgeSnapshot, DraftClearScope, PanelDraftState } from './types'
 
@@ -659,28 +660,56 @@ describe('Feishu Bots declarative panel', () => {
 
     panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'add' } } })
 
-    // One-click mode: pick local bot with known webhook -> shows auto-reuse hint and passes reuseWebhookFromBot.
+    // One-click mode: dropdown labels show formatted Agent platform + webhook reuse badge; selecting renders icon preview + success reuse hint.
+    const oneClickSelect = panel.find({ type: 'Select', label: '绑定 Orca Bot' })
+    assert.deepEqual(oneClickSelect?.props.options, [
+      { value: '开发专家', label: '开发专家 · Antigravity · 可复用 Webhook' },
+      { value: '产品专家', label: '产品专家 · Claude' },
+      { value: '__custom__', label: '自定义输入…' }
+    ])
+
     await panel.select({ label: '绑定 Orca Bot' }, '开发专家')
-    assert.ok(panel.find({ text: /将自动复用已保存的「开发专家」Webhook URL/ }))
+    const previewImg = panel.find({ type: 'Image' })
+    assert.equal(previewImg?.props.src, 'assets/agents/antigravity.png')
+    assert.equal(previewImg?.props.alt, '')
+    assert.equal(previewImg?.props.size, 'xs')
+    assert.equal(previewImg?.props.rounded, true)
+    assert.ok(panel.find({ type: 'Text', text: 'Antigravity' }))
+
+    const reuseHint = panel.find({
+      type: 'Text',
+      text: '✓ 已匹配「开发专家」保存的 Webhook URL（来自 DevBot · https://hooks.orca.local/…），留空提交即可自动复用；填写新 URL 则覆盖'
+    })
+    assert.ok(reuseHint)
+    assert.equal(reuseHint.props.tone, 'success')
     await panel.press({ role: 'button', text: '生成飞书创建链接' })
     assert.equal(regPayloads.length, 1)
     assert.equal(regPayloads[0].targetBot, '开发专家')
     assert.equal(regPayloads[0].reuseWebhookFromBot, '开发专家')
     assert.equal(regPayloads[0].webhookUrl, undefined)
 
-    // Switch to manual mode: typed URL takes precedence and is NOT overwritten when switching dropdown selection.
+    // Switch to manual mode: dropdown still carries knownWebhookBots and typed URL takes precedence.
     await panel.press({ role: 'button', text: '手动添加' })
+    const manualSelect = panel.find({ type: 'Select', label: '绑定 Orca Bot' })
+    assert.deepEqual(manualSelect?.props.options, [
+      { value: '开发专家', label: '开发专家 · Antigravity · 可复用 Webhook' },
+      { value: '产品专家', label: '产品专家 · Claude' },
+      { value: '__custom__', label: '自定义输入…' }
+    ])
     await panel.type({ label: '机器人名称' }, 'CustomDev', { replace: true })
     await panel.type({ label: 'Feishu App ID' }, 'cli_custom_dev', { replace: true })
     await panel.type({ label: 'Feishu App Secret' }, 'sec_custom_dev', { replace: true })
     await panel.type({ label: 'Orca Webhook URL（可选）' }, 'https://hooks.orca.local/manual-override', {
       replace: true
     })
-    assert.equal(panel.find({ text: /将自动复用已保存的/ }), null)
+    assert.equal(panel.find({ text: /已匹配「.*」保存的 Webhook URL/ }), null)
 
-    // Switching selected bot preserves manually typed URL!
+    // Switching selected bot updates icon preview while preserving manually typed URL!
     await panel.select({ label: '绑定 Orca Bot' }, '产品专家')
+    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/agents/claude.png')
+    assert.ok(panel.find({ type: 'Text', text: 'Claude' }))
     await panel.select({ label: '绑定 Orca Bot' }, '开发专家')
+    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/agents/antigravity.png')
     assert.equal(panel.valueOf({ label: 'Orca Webhook URL（可选）' }), 'https://hooks.orca.local/manual-override')
 
     // Click refresh button -> calls orcaBots.refresh without clobbering form values!
@@ -770,28 +799,45 @@ describe('Feishu Bots declarative panel', () => {
 
     panel = await mount(panelModule, { host: makeHost() })
 
-    // 1. Enter edit mode: SAMPLE_BOT.targetBot ('CoderBot') is NOT in localBots -> auto custom fallback keeps value intact!
+    // 1. Enter edit mode: SAMPLE_BOT.targetBot ('CoderBot') is NOT in localBots -> auto custom fallback keeps value intact and hides icon preview!
     await panel.press({ role: 'button', text: '编辑' })
     assert.equal(panel.valueOf({ label: '自定义 Orca Bot 名称' }), 'CoderBot')
+    assert.equal(panel.find({ type: 'Image' }), null)
+    const editSelect = panel.find({ type: 'Select', label: '绑定 Orca Bot' })
+    assert.deepEqual(editSelect?.props.options, [
+      { value: '开发专家', label: '开发专家 · Antigravity · 可复用 Webhook' },
+      { value: 'ReviewBot', label: 'ReviewBot · Claude · 可复用 Webhook' },
+      { value: '__custom__', label: '自定义输入…' }
+    ])
 
-    // Switch targetBot to '开发专家' (known webhook) -> auto-reuse hint appears and save sends reuseWebhookFromBot!
+    // Switch targetBot to '开发专家' (known webhook) -> icon preview + success reuse hint appear and save sends reuseWebhookFromBot!
     await panel.select({ label: '绑定 Orca Bot' }, '开发专家')
-    assert.ok(panel.find({ text: /将自动复用已保存的「开发专家」Webhook URL/ }))
+    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/agents/antigravity.png')
+    const editReuseHint = panel.find({ type: 'Text', text: /✓ 已匹配「开发专家」保存的 Webhook URL（来自 DevFeishu · https:\/\/hooks\.orca\.local\/…）/ })
+    assert.ok(editReuseHint)
+    assert.equal(editReuseHint.props.tone, 'success')
     await panel.press({ role: 'button', text: '保存' })
     assert.equal(updates.length, 1)
     assert.equal(updates[0].targetBot, '开发专家')
     assert.equal(updates[0].reuseWebhookFromBot, '开发专家')
     assert.equal(updates[0].webhookUrl, undefined)
 
-    // 2. Secondary Bot Routes: open collapsible, pick ReviewBot (known webhook), submit WITHOUT pasting URL!
+    // 2. Secondary Bot Routes: open collapsible, verify dropdown labels, pick ReviewBot (known webhook), submit WITHOUT pasting URL!
     await panel.toggle({ label: '次要 /<BotName> 路由' })
+    const routeSelect = panel.find({ type: 'Select', label: '次要路由 Orca Bot' })
+    assert.deepEqual(routeSelect?.props.options, [
+      { value: '开发专家', label: '开发专家 · Antigravity · 可复用 Webhook' },
+      { value: 'ReviewBot', label: 'ReviewBot · Claude · 可复用 Webhook' },
+      { value: '__custom__', label: '自定义输入…' }
+    ])
     await panel.select({ label: '次要路由 Orca Bot' }, 'ReviewBot')
-    assert.ok(panel.find({ text: /将自动复用已保存的「ReviewBot」Webhook URL/ }))
+    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/agents/claude.png')
+    assert.ok(panel.find({ type: 'Text', text: /✓ 已匹配「ReviewBot」保存的 Webhook URL（来自 ReviewFeishu · https:\/\/hooks\.orca\.local\/…）/ }))
 
     // Unmount & remount before submitting -> secondary route draft persists!
     await panel.unmount()
     panel = await mount(panelModule, { host: makeHost() })
-    assert.ok(panel.find({ text: /将自动复用已保存的「ReviewBot」Webhook URL/ }))
+    assert.ok(panel.find({ type: 'Text', text: /✓ 已匹配「ReviewBot」保存的 Webhook URL（来自 ReviewFeishu · https:\/\/hooks\.orca\.local\/…）/ }))
 
     await panel.press({ role: 'button', text: '添加路由' })
     assert.equal(addedRoutes.length, 1)
@@ -804,14 +850,53 @@ describe('Feishu Bots declarative panel', () => {
     assert.equal(removedRoutes.length, 1)
     assert.equal(removedRoutes[0].routeName, 'ReviewBot')
 
-    // 3. Custom mode persistence in Add Bot across unmount/remount.
+    // 3. Custom mode persistence in Add Bot across unmount/remount (and no selected-bot Image preview in custom mode).
     await panel.select({ label: '主视图' }, 'add')
     await panel.select({ label: '绑定 Orca Bot' }, '__custom__')
+    assert.equal(panel.find({ type: 'Image' }), null)
     await panel.type({ label: '自定义 Orca Bot 名称' }, 'BrandNewBot', { replace: true })
     await panel.unmount()
 
     panel = await mount(panelModule, { host: makeHost() })
     assert.equal(panel.valueOf({ label: '自定义 Orca Bot 名称' }), 'BrandNewBot')
+    assert.equal(panel.find({ type: 'Image' }), null)
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('renders OrcaBotPicker option labels and platform icon fallbacks cleanly without knownWebhookBots', async () => {
+    const localBots = [
+      { id: 'b1', name: 'CodexRunner', dirName: 'b1', agent: 'codex' },
+      { id: 'b2', name: 'GeminiHelper', dirName: 'b2', agent: 'gemini' },
+      { id: 'b3', name: 'OpenCodeBot', dirName: 'b3', agent: 'opencode' },
+      { id: 'b4', name: 'PlainBot', dirName: 'b4' }
+    ]
+
+    panel = await mount(() => (
+      <OrcaBotPicker
+        label="绑定 Orca Bot"
+        value="PlainBot"
+        customMode={false}
+        localOrcaBots={localBots}
+        onChange={() => {}}
+        onRefresh={() => {}}
+      />
+    ))
+
+    const selectEl = panel.find({ type: 'Select', label: '绑定 Orca Bot' })
+    assert.deepEqual(selectEl?.props.options, [
+      { value: 'CodexRunner', label: 'CodexRunner · Codex' },
+      { value: 'GeminiHelper', label: 'GeminiHelper · Gemini' },
+      { value: 'OpenCodeBot', label: 'OpenCodeBot · OpenCode' },
+      { value: 'PlainBot', label: 'PlainBot' },
+      { value: '__custom__', label: '自定义输入…' }
+    ])
+    const img = panel.find({ type: 'Image' })
+    assert.equal(img?.props.src, 'assets/agents/default.png')
+    assert.equal(img?.props.size, 'xs')
+    assert.equal(img?.props.rounded, true)
+    assert.ok(panel.find({ type: 'Text', text: 'Orca Bot' }))
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])

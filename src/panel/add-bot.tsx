@@ -124,6 +124,7 @@ export function AddBotForm(props: {
               value={draft.targetBot}
               customMode={Boolean(draft.targetBotCustom)}
               localOrcaBots={props.localOrcaBots}
+              knownWebhookBots={props.knownWebhookBots}
               disabled={regLocked}
               refreshing={refreshingBots}
               onChange={(name, custom) => updateAddDraft((d) => ({ ...d, targetBot: name, targetBotCustom: custom }))}
@@ -260,6 +261,7 @@ export function AddBotForm(props: {
               value={draft.targetBot}
               customMode={Boolean(draft.targetBotCustom)}
               localOrcaBots={props.localOrcaBots}
+              knownWebhookBots={props.knownWebhookBots}
               refreshing={refreshingBots}
               onChange={(name, custom) => updateAddDraft((d) => ({ ...d, targetBot: name, targetBotCustom: custom }))}
               onRefresh={refreshOrcaBots}

@@ -134,6 +134,7 @@ export function BotDetail(props: {
             value={draft.targetBot}
             customMode={Boolean(draft.targetBotCustom)}
             localOrcaBots={localOrcaBots}
+            knownWebhookBots={knownWebhookBots}
             refreshing={refreshingBots}
             onChange={(name, custom) => updateEditDraft((d) => ({ ...d, targetBot: name, targetBotCustom: custom }))}
             onRefresh={refreshOrcaBots}
@@ -403,6 +404,7 @@ export function BotDetail(props: {
             value={routeDraft.routeName}
             customMode={Boolean(routeDraft.routeNameCustom)}
             localOrcaBots={localOrcaBots}
+            knownWebhookBots={knownWebhookBots}
             placeholder="例如：ReviewBot"
             disabled={busy}
             refreshing={refreshingBots}

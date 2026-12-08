@@ -8,7 +8,11 @@ const SAMPLE_LOCAL_ORCA_BOTS: BridgeSnapshot['localOrcaBots'] = [
   { id: 'orca-dev', name: '开发专家', dirName: 'bot-8', agent: 'antigravity' },
   { id: 'orca-prod', name: '产品专家', dirName: 'bot-3', agent: 'claude' },
   { id: 'orca-coder', name: 'CoderBot', dirName: 'coder', agent: 'claude' },
-  { id: 'orca-review', name: 'ReviewBot', dirName: 'reviewer', agent: 'antigravity' }
+  { id: 'orca-review', name: 'ReviewBot', dirName: 'reviewer', agent: 'antigravity' },
+  { id: 'orca-codex', name: 'CodexBot', dirName: 'codex', agent: 'codex' },
+  { id: 'orca-gemini', name: 'GeminiBot', dirName: 'gemini', agent: 'gemini' },
+  { id: 'orca-opencode', name: 'OpenCodeBot', dirName: 'opencode', agent: 'opencode' },
+  { id: 'orca-plain', name: 'Issue 管家', dirName: 'issue' }
 ]
 
 const SAMPLE_KNOWN_WEBHOOKS: BridgeSnapshot['knownWebhookBots'] = {
@@ -391,6 +395,71 @@ export default defineCheck({
           botId: 'bot_coder',
           routeName: 'ReviewBot',
           webhookUrl: ''
+        },
+        updatedAt: NOW
+      })
+    }
+  },
+  localBotPickerOneClickNoReuse: {
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: ONLINE_BOTS,
+        localOrcaBots: SAMPLE_LOCAL_ORCA_BOTS,
+        knownWebhookBots: SAMPLE_KNOWN_WEBHOOKS,
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          connectedBots: 2,
+          totalBots: 2
+        }
+      }),
+      'draft.get': () => ({
+        activeTab: 'add',
+        addMode: 'one-click',
+        addDraft: {
+          name: 'Codex Helper',
+          appId: '',
+          appSecret: '',
+          domain: 'https://open.feishu.cn',
+          targetBot: 'CodexBot',
+          webhookUrl: '',
+          copyOwnerFromBotId: ''
+        },
+        updatedAt: NOW
+      })
+    }
+  },
+  localBotPickerEditReuse: {
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: ONLINE_BOTS,
+        localOrcaBots: SAMPLE_LOCAL_ORCA_BOTS,
+        knownWebhookBots: SAMPLE_KNOWN_WEBHOOKS,
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          connectedBots: 2,
+          totalBots: 2
+        }
+      }),
+      'draft.get': () => ({
+        activeTab: 'bots',
+        selectedBotId: 'bot_coder',
+        editingBotId: 'bot_coder',
+        editDraft: {
+          name: 'Coder',
+          appId: 'cli_a1b2c3d4',
+          appSecret: '',
+          domain: 'https://open.feishu.cn',
+          targetBot: 'ReviewBot',
+          webhookUrl: '',
+          clearWebhook: false,
+          botRoutes: '',
+          clearBotRoutes: false,
+          allowedChatIds: 'oc_group_alpha',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          autoConnect: true
         },
         updatedAt: NOW
       })

@@ -1,6 +1,8 @@
 // Reusable local Orca Bot dropdown picker with custom fallback input and on-demand refresh.
 // Pure panel UI module (zero Node built-ins).
-import { IconButton, Input, Row, Select, Stack, Text } from 'orca'
+import { Box, IconButton, Image, Input, Row, Select, Stack, Text } from 'orca'
+import { formatOrcaBotOptionLabel, resolveAgentPlatform } from '../core/agent-platforms'
+import { lookupKnownWebhookBot } from '../core/routes'
 import type { KnownWebhookBotInfo, LocalOrcaBot } from '../types'
 
 export const CUSTOM_ORCA_BOT_VALUE = '__custom__'
@@ -12,6 +14,7 @@ export function OrcaBotPicker(props: {
   value: string
   customMode: boolean
   localOrcaBots: readonly LocalOrcaBot[]
+  knownWebhookBots?: Record<string, KnownWebhookBotInfo>
   placeholder?: string
   disabled?: boolean
   refreshing?: boolean
@@ -25,6 +28,7 @@ export function OrcaBotPicker(props: {
     value,
     customMode,
     localOrcaBots,
+    knownWebhookBots,
     placeholder = 'MyBot',
     disabled,
     refreshing,
@@ -64,13 +68,15 @@ export function OrcaBotPicker(props: {
   const options = [
     ...localOrcaBots.map((b) => ({
       value: b.name,
-      label: b.agent ? `${b.name} (${b.agent})` : b.name
+      label: formatOrcaBotOptionLabel(b, Boolean(lookupKnownWebhookBot(knownWebhookBots, b.name)))
     })),
     { value: CUSTOM_ORCA_BOT_VALUE, label: '自定义输入…' }
   ]
 
   const selectValue =
     customMode || isUnknownValue ? CUSTOM_ORCA_BOT_VALUE : matchedBot ? matchedBot.name : undefined
+  const selectedLocalBot = !customMode ? matchedBot : undefined
+  const selectedPlatform = selectedLocalBot ? resolveAgentPlatform(selectedLocalBot.agent) : undefined
 
   return (
     <Stack gap="xs">
@@ -99,6 +105,17 @@ export function OrcaBotPicker(props: {
           onPress={onRefresh}
         />
       </Row>
+      {selectedLocalBot && selectedPlatform ? (
+        <Row gap="xs" align="center">
+          <Image src={selectedPlatform.iconSrc} alt="" size="xs" rounded />
+          <Text size="xs" weight="medium" truncate>
+            {selectedLocalBot.name}
+          </Text>
+          <Text size="xs" muted>
+            {selectedPlatform.label}
+          </Text>
+        </Row>
+      ) : null}
       {showCustomInput ? (
         <Input
           label={customLabel}
@@ -114,9 +131,12 @@ export function OrcaBotPicker(props: {
 
 export function WebhookReuseHint(props: { info: KnownWebhookBotInfo }) {
   const { info } = props
+  const sourceDetail = info.maskedUrl ? `${info.sourceLabel} · ${info.maskedUrl}` : info.sourceLabel
   return (
-    <Text size="xs" muted>
-      {`将自动复用已保存的「${info.botName}」Webhook URL（来自 ${info.sourceLabel}），留空即可；填写新 URL 则覆盖`}
-    </Text>
+    <Box paddingX="sm" paddingY="xs" radius="sm" border="success" background="success">
+      <Text size="xs" tone="success">
+        {`✓ 已匹配「${info.botName}」保存的 Webhook URL（来自 ${sourceDetail}），留空提交即可自动复用；填写新 URL 则覆盖`}
+      </Text>
+    </Box>
   )
 }
