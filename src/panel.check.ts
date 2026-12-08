@@ -245,5 +245,78 @@ export default defineCheck({
         }
       })
     }
+  },
+  backupImport: {
+    persisted: { plugin: { activeTab: 'backup' } },
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: ONLINE_BOTS,
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          connectedBots: 2,
+          totalBots: 2
+        }
+      }),
+      'draft.get': () => null
+    }
+  },
+  needsAppSecret: {
+    persisted: { plugin: { activeTab: 'bots', selectedBotId: 'bot_imported' } },
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: [
+          {
+            ...ONLINE_BOTS[0],
+            id: 'bot_imported',
+            name: 'Imported Bot',
+            appId: 'cli_imported_1',
+            hasAppSecret: false,
+            connection: { state: 'offline', since: NOW, botInfoStatus: 'idle', botInfoRetryCount: 0 }
+          }
+        ],
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          connectedBots: 0,
+          totalBots: 1
+        }
+      }),
+      'draft.get': () => null
+    }
+  },
+  restoredDraft: {
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: ONLINE_BOTS,
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          connectedBots: 2,
+          totalBots: 2
+        }
+      }),
+      'draft.get': () => ({
+        activeTab: 'bots',
+        selectedBotId: 'bot_coder',
+        editingBotId: 'bot_coder',
+        editDraft: {
+          name: 'Coder (Draft)',
+          appId: 'cli_a1b2c3d4',
+          appSecret: '',
+          domain: 'https://open.feishu.cn',
+          targetBot: 'CoderBot',
+          webhookUrl: 'https://hooks.orca.local/unsaved',
+          clearWebhook: false,
+          botRoutes: 'OpsBot=https://hooks.orca.local/ops',
+          clearBotRoutes: false,
+          allowedChatIds: 'oc_group_alpha',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'owner-dm',
+          autoConnect: true
+        },
+        updatedAt: NOW
+      })
+    }
   }
 })

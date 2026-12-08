@@ -31,7 +31,9 @@ export function BotList(props: { bots: readonly BotProfileSnapshot[]; selectedId
   return (
     <List label="飞书机器人列表">
       {props.bots.map((bot) => {
-        const conn = connectionBadge(bot.connection.state)
+        const conn = bot.hasAppSecret
+          ? connectionBadge(bot.connection.state)
+          : { label: '待补填 Secret', tone: 'warning' as const }
         const owner = ownerBadge(bot.ownerStatus)
         return (
           <ListItem

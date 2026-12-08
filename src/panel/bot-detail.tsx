@@ -17,7 +17,6 @@ import {
   Switch,
   Text,
   Textarea,
-  update,
   type KeyValueItem
 } from 'orca'
 import { FEISHU_OPEN_DOMAIN, LARK_OPEN_DOMAIN, type BotProfileSnapshot, type GroupReplyMode } from '../types'
@@ -33,7 +32,10 @@ import {
   enterEditMode,
   reconnectBot,
   refreshBotInfo,
-  submitUpdateBot
+  resetEditDraft,
+  restoredDraftScopesAtom,
+  submitUpdateBot,
+  updateEditDraft
 } from './state'
 
 const DOMAIN_OPTIONS = [
@@ -51,42 +53,50 @@ export function BotDetail(props: { bot: BotProfileSnapshot }) {
   const busy = read(busyAtom)
   const isEditing = read(editingBotIdAtom) === bot.id
   const confirmingDelete = read(confirmDeleteBotIdAtom) === bot.id
-  const conn = connectionBadge(bot.connection.state)
+  const restoredEdit = read(restoredDraftScopesAtom).edit
+  const conn = bot.hasAppSecret
+    ? connectionBadge(bot.connection.state)
+    : { label: '待补填 App Secret', tone: 'warning' as const }
 
   if (isEditing) {
     const draft = read(editDraftAtom)
     return (
       <Card title={`编辑 · ${bot.name}`}>
         <Stack gap="sm">
+          {restoredEdit ? (
+            <Text size="xs" muted>
+              已恢复未保存草稿
+            </Text>
+          ) : null}
           <Input
             label="展示名称"
             value={draft.name}
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, name: v }))}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, name: v }))}
           />
           <Input
             label="Feishu App ID"
             value={draft.appId}
             placeholder="cli_xxxx"
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, appId: v }))}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, appId: v }))}
           />
           <Input
-            label="App Secret（留空保持不变）"
+            label={bot.hasAppSecret ? 'App Secret（留空保持不变）' : 'App Secret（补填后即可连接）'}
             type="password"
             value={draft.appSecret}
-            placeholder={bot.hasAppSecret ? '已加密保存，留空不修改' : '输入 App Secret'}
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, appSecret: v }))}
+            placeholder={bot.hasAppSecret ? '已加密保存，留空不修改' : '输入飞书应用 App Secret'}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, appSecret: v }))}
           />
           <Select
             label="开放平台区域"
             value={draft.domain}
             options={DOMAIN_OPTIONS}
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, domain: v }))}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, domain: v }))}
           />
           <Input
             label="绑定 Orca Bot"
             value={draft.targetBot}
             placeholder="MyBot"
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, targetBot: v }))}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, targetBot: v }))}
           />
           <Input
             label="Orca Webhook URL（留空保持不变）"
@@ -94,13 +104,13 @@ export function BotDetail(props: { bot: BotProfileSnapshot }) {
             value={draft.webhookUrl}
             placeholder={bot.webhookConfigured ? `当前: ${bot.webhookUrlPreview}` : 'https://...'}
             disabled={draft.clearWebhook}
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, webhookUrl: v }))}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, webhookUrl: v }))}
           />
           {bot.webhookConfigured ? (
             <Checkbox
               label="清空已保存的 Webhook URL"
               checked={draft.clearWebhook}
-              onChange={(v) => update(editDraftAtom, (d) => ({ ...d, clearWebhook: v, webhookUrl: v ? '' : d.webhookUrl }))}
+              onChange={(v) => updateEditDraft((d) => ({ ...d, clearWebhook: v, webhookUrl: v ? '' : d.webhookUrl }))}
             />
           ) : null}
           <Textarea
@@ -109,14 +119,14 @@ export function BotDetail(props: { bot: BotProfileSnapshot }) {
             placeholder="留空保持不变，填写将覆盖"
             rows={2}
             disabled={draft.clearBotRoutes}
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, botRoutes: v }))}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, botRoutes: v }))}
           />
           {bot.routes.length > 1 ? (
             <Checkbox
               label="清空已保存的次要路由"
               checked={draft.clearBotRoutes}
               onChange={(v) =>
-                update(editDraftAtom, (d) => ({ ...d, clearBotRoutes: v, botRoutes: v ? '' : d.botRoutes }))
+                updateEditDraft((d) => ({ ...d, clearBotRoutes: v, botRoutes: v ? '' : d.botRoutes }))
               }
             />
           ) : null}
@@ -125,25 +135,28 @@ export function BotDetail(props: { bot: BotProfileSnapshot }) {
             value={draft.allowedChatIds}
             placeholder="oc_xxxx"
             rows={2}
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, allowedChatIds: v }))}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, allowedChatIds: v }))}
           />
           <Select
             label="群聊回复模式"
             value={draft.groupReplyMode}
             options={GROUP_REPLY_OPTIONS}
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, groupReplyMode: v as GroupReplyMode }))}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, groupReplyMode: v as GroupReplyMode }))}
           />
           <Switch
             label="白名单群内允许 Owner 免 @ 直接 /<BotName> 触发"
             checked={draft.allowGroupPrefixWithoutMention}
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, allowGroupPrefixWithoutMention: v }))}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, allowGroupPrefixWithoutMention: v }))}
           />
           <Switch
             label="启动时自动连接"
             checked={draft.autoConnect}
-            onChange={(v) => update(editDraftAtom, (d) => ({ ...d, autoConnect: v }))}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, autoConnect: v }))}
           />
           <Row gap="xs" justify="end">
+            <Button variant="ghost" disabled={busy} onPress={() => resetEditDraft(bot)}>
+              重置
+            </Button>
             <Button variant="ghost" disabled={busy} onPress={cancelEditMode}>
               取消
             </Button>
@@ -218,7 +231,14 @@ export function BotDetail(props: { bot: BotProfileSnapshot }) {
                 断开
               </Button>
             ) : (
-              <Button size="xs" variant="outline" icon="play" disabled={busy} onPress={() => reconnectBot(bot.id)}>
+              <Button
+                size="xs"
+                variant="outline"
+                icon="play"
+                disabled={busy || !bot.hasAppSecret}
+                tooltip={!bot.hasAppSecret ? '请先编辑补填 App Secret' : undefined}
+                onPress={() => reconnectBot(bot.id)}
+              >
                 连接
               </Button>
             )}
@@ -260,6 +280,17 @@ export function BotDetail(props: { bot: BotProfileSnapshot }) {
               </Button>
             </Row>
           </Row>
+        ) : null}
+
+        {!bot.hasAppSecret ? (
+          <Callout tone="warning" icon="warning">
+            <Row justify="between" align="center" gap="xs" wrap>
+              <Text size="xs">待补填 App Secret 后方可建立飞书长连接。</Text>
+              <Button size="xs" variant="outline" icon="edit" disabled={busy} onPress={() => enterEditMode(bot)}>
+                补填 Secret
+              </Button>
+            </Row>
+          </Callout>
         ) : null}
 
         {bot.connection.error ? (

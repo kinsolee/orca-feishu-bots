@@ -1,7 +1,7 @@
-import { afterEach, assert, describe, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import { afterEach, assert, describe, mockHost, mount, test, type MockRequests, type TestPanel } from 'orca/testing'
 import * as panelModule from './panel'
 import type { CreateBotInput, UpdateBotInput } from './protocol'
-import type { BridgeSnapshot } from './types'
+import type { BridgeSnapshot, DraftClearScope, PanelDraftState } from './types'
 
 const NOW = 1_765_000_000_000
 
@@ -61,9 +61,54 @@ const SAMPLE_BOT: BridgeSnapshot['bots'][number] = {
   updatedAt: NOW - 5_000
 }
 
+function createMockDraftHandlers(initial: PanelDraftState | null = null) {
+  let state: PanelDraftState | null = initial ? structuredClone(initial) : null
+  let saveCalls = 0
+  const clearCalls: Array<DraftClearScope | undefined> = []
+
+  const requests: Pick<MockRequests, 'draft.get' | 'draft.save' | 'draft.clear'> = {
+    'draft.get': () => (state ? structuredClone(state) : null),
+    'draft.save': (input) => {
+      saveCalls++
+      state = structuredClone(input)
+      return { ok: true as const }
+    },
+    'draft.clear': (input) => {
+      const scope = input?.scope ?? 'all'
+      clearCalls.push(scope)
+      if (!state || scope === 'all') {
+        state = null
+      } else {
+        const next = structuredClone(state)
+        if (scope === 'add') {
+          delete next.addDraft
+          delete next.addMode
+        } else if (scope === 'edit') {
+          delete next.editingBotId
+          delete next.editDraft
+        } else if (scope === 'import') {
+          delete next.importJsonDraft
+        } else if (scope === 'owner') {
+          delete next.ownerNameDraft
+          delete next.copyOwnerSource
+        }
+        state = next
+      }
+      return { ok: true as const }
+    }
+  }
+
+  return {
+    requests,
+    getState: () => state,
+    getSaveCalls: () => saveCalls,
+    getClearCalls: () => clearCalls
+  }
+}
+
 let panel: TestPanel | undefined
-afterEach(() => {
-  panel?.unmount()
+afterEach(async () => {
+  await panel?.unmount()
   panel = undefined
 })
 
@@ -71,9 +116,11 @@ describe('Feishu Bots declarative panel', () => {
   test('renders empty state and creates a bot via manual add form', async () => {
     let snap = makeSnapshot()
     let createdPayload: CreateBotInput | undefined
+    const drafts = createMockDraftHandlers()
 
     const host = mockHost({
       requests: {
+        ...drafts.requests,
         'bridge.getSnapshot': () => snap,
         'bot.create': (input) => {
           createdPayload = input
@@ -111,9 +158,11 @@ describe('Feishu Bots declarative panel', () => {
       stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
     })
     const updates: UpdateBotInput[] = []
+    const drafts = createMockDraftHandlers()
 
     const host = mockHost({
       requests: {
+        ...drafts.requests,
         'bridge.getSnapshot': () => snap,
         'bot.update': (input) => {
           updates.push(input)
@@ -195,8 +244,9 @@ describe('Feishu Bots declarative panel', () => {
       stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1, totalRequests: 1, completed: 1 }
     })
 
+    const drafts = createMockDraftHandlers()
     const host = mockHost({
-      requests: { 'bridge.getSnapshot': () => snap },
+      requests: { ...drafts.requests, 'bridge.getSnapshot': () => snap },
       results: { 'shell.openExternal': { opened: true } }
     })
 
@@ -225,9 +275,11 @@ describe('Feishu Bots declarative panel', () => {
       stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
     })
     const updates: UpdateBotInput[] = []
+    const drafts = createMockDraftHandlers()
 
     const host = mockHost({
       requests: {
+        ...drafts.requests,
         'bridge.getSnapshot': () => snap,
         'bot.update': (input) => {
           updates.push(input)
@@ -248,6 +300,310 @@ describe('Feishu Bots declarative panel', () => {
 
     assert.equal(updates.length, 1)
     assert.equal(updates[0].botRoutes, '')
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('supports config export, saveAs, import error/success feedback, and secretless bot UI', async () => {
+    const importedBot: BridgeSnapshot['bots'][number] = {
+      ...SAMPLE_BOT,
+      id: 'bot_imported',
+      name: 'ImportedBot',
+      appId: 'cli_imported',
+      hasAppSecret: false,
+      connection: { state: 'offline', since: NOW, botInfoStatus: 'idle', botInfoRetryCount: 0 }
+    }
+    let snap = makeSnapshot({
+      bots: [SAMPLE_BOT],
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
+    })
+    const drafts = createMockDraftHandlers()
+    const sampleExportJson = JSON.stringify(
+      { schemaVersion: 1, exportedAt: '2026-12-08T00:00:00.000Z', includesAppSecrets: false, bots: [] },
+      null,
+      2
+    )
+
+    const host = mockHost({
+      requests: {
+        ...drafts.requests,
+        'bridge.getSnapshot': () => snap,
+        'config.export': () => ({
+          backup: {
+            schemaVersion: 1,
+            exportedAt: '2026-12-08T00:00:00.000Z',
+            includesAppSecrets: false,
+            bots: []
+          },
+          json: sampleExportJson
+        }),
+        'config.import': ({ json }) => {
+          if (json.includes('bad')) {
+            throw new Error('JSON 格式无效，请检查内容是否完整')
+          }
+          snap = makeSnapshot({
+            bots: [SAMPLE_BOT, importedBot],
+            stats: { ...snap.stats, connectedBots: 1, totalBots: 2 }
+          })
+          return { added: 1, updated: 1, needsAppSecret: 1, totalImported: 2, snapshot: snap }
+        }
+      },
+      results: { 'files.saveAs': { status: 'saved' } }
+    })
+
+    panel = await mount(panelModule, { host })
+
+    // Open Backup / Import via compact toolbar entry.
+    await panel.press({ role: 'button', text: '备份 / 导入' })
+    assert.ok(panel.find({ text: /不含 App Secret/ }))
+
+    // Export JSON and trigger saveAs.
+    await panel.press({ role: 'button', text: '生成备份 JSON' })
+    assert.ok(panel.find({ type: 'CodeView' }))
+    await panel.press({ role: 'button', text: '保存文件' })
+    assert.equal(host.callsOf('files.saveAs').length, 1)
+
+    // Invalid import shows inline error without losing draft.
+    await panel.type({ label: '粘贴备份 JSON' }, '{bad', { replace: true })
+    await panel.press({ role: 'button', text: '导入配置' })
+    assert.ok(panel.find({ text: /JSON 格式无效/ }))
+    assert.equal(panel.valueOf({ label: '粘贴备份 JSON' }), '{bad')
+
+    // Valid import shows inline summary and clears draft.
+    await panel.type({ label: '粘贴备份 JSON' }, '{"schemaVersion":1,"includesAppSecrets":false,"bots":[]}', {
+      replace: true
+    })
+    await panel.press({ role: 'button', text: '导入配置' })
+    assert.ok(panel.find({ text: /新增 1 个，更新 1 个.*1 个待补填 App Secret/ }))
+    assert.equal(panel.valueOf({ label: '粘贴备份 JSON' }), '')
+
+    // Navigate to bots view and verify secretless imported bot shows clear warning & edit shortcut.
+    await panel.press({ role: 'button', text: '查看机器人' })
+    await panel.press({ type: 'ListItem', label: 'ImportedBot' })
+    assert.ok(panel.find({ text: /待补填 App Secret/ }))
+    const connectBtn = panel.find({ role: 'button', text: '连接' })
+    assert.equal(connectBtn?.disabled, true)
+    await panel.press({ role: 'button', text: '补填 Secret' })
+    assert.ok(panel.find({ label: /App Secret/ }))
+
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('preserves manual add form draft across panel unmount/remount and clears on reset or submit', async () => {
+    const snap = makeSnapshot()
+    const drafts = createMockDraftHandlers()
+    const makeHost = () =>
+      mockHost({
+        requests: {
+          ...drafts.requests,
+          'bridge.getSnapshot': () => snap
+        }
+      })
+
+    // First mount: fill manual add form partially, then unmount (simulate switching to Automations).
+    panel = await mount(panelModule, { host: makeHost() })
+    await panel.press({ role: 'button', text: '手动添加' })
+    await panel.type({ label: '机器人名称' }, 'DeployBot', { replace: true })
+    await panel.type({ label: 'Feishu App ID' }, 'cli_deploy_99', { replace: true })
+    await panel.type({ label: 'Feishu App Secret' }, 'sec_in_progress_99', { replace: true })
+    await panel.type({ label: '绑定 Orca Bot' }, 'DeployOrca', { replace: true })
+    await panel.type({ label: 'Orca Webhook URL（可选）' }, 'https://hooks.orca.local/deploy', { replace: true })
+    await panel.unmount()
+
+    // Remount fresh panel instance: all inputs and view mode must be restored from worker draft!
+    panel = await mount(panelModule, { host: makeHost() })
+    assert.equal(panel.valueOf({ label: '机器人名称' }), 'DeployBot')
+    assert.equal(panel.valueOf({ label: 'Feishu App ID' }), 'cli_deploy_99')
+    assert.equal(panel.valueOf({ label: 'Feishu App Secret' }), 'sec_in_progress_99')
+    assert.equal(panel.valueOf({ label: '绑定 Orca Bot' }), 'DeployOrca')
+    assert.equal(panel.valueOf({ label: 'Orca Webhook URL（可选）' }), 'https://hooks.orca.local/deploy')
+    assert.ok(panel.find({ text: '已恢复未保存草稿' }))
+
+    // Click 重置 -> clears add draft so next remount starts clean.
+    await panel.press({ role: 'button', text: '重置' })
+    assert.equal(panel.valueOf({ label: '机器人名称' }), '')
+    await panel.unmount()
+
+    panel = await mount(panelModule, { host: makeHost() })
+    assert.equal(drafts.getState()?.addDraft, undefined)
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('preserves edit bot form and import draft across panel unmount/remount and clears on cancel', async () => {
+    const snap = makeSnapshot({
+      bots: [SAMPLE_BOT],
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
+    })
+    const drafts = createMockDraftHandlers()
+    const makeHost = () =>
+      mockHost({
+        requests: {
+          ...drafts.requests,
+          'bridge.getSnapshot': () => snap
+        }
+      })
+
+    // Enter edit mode, fill routes & allowlist & name, then unmount (simulate page switch).
+    panel = await mount(panelModule, { host: makeHost() })
+    await panel.press({ role: 'button', text: '编辑' })
+    await panel.type({ label: '展示名称' }, 'Coder Unsaved', { replace: true })
+    await panel.type({ label: '次要 /<BotName> 路由（可选，每行 BotName=URL）' }, 'QA=https://hooks.orca.local/qa', {
+      replace: true
+    })
+    await panel.type({ label: '白名单群 Chat ID（逗号或换行分隔）' }, 'oc_grp_1\noc_grp_2', { replace: true })
+    await panel.select({ label: '群聊回复模式' }, 'owner-dm')
+    await panel.unmount()
+
+    // Remount -> opens right back into edit mode with all unsaved values intact.
+    panel = await mount(panelModule, { host: makeHost() })
+    assert.ok(panel.find({ text: '已恢复未保存草稿' }))
+    assert.equal(panel.valueOf({ label: '展示名称' }), 'Coder Unsaved')
+    assert.equal(
+      panel.valueOf({ label: '次要 /<BotName> 路由（可选，每行 BotName=URL）' }),
+      'QA=https://hooks.orca.local/qa'
+    )
+    assert.equal(panel.valueOf({ label: '白名单群 Chat ID（逗号或换行分隔）' }), 'oc_grp_1\noc_grp_2')
+    assert.equal(panel.valueOf({ label: '群聊回复模式' }), 'owner-dm')
+
+    // Click 取消 -> clears edit draft and exits edit mode across remounts.
+    await panel.press({ role: 'button', text: '取消' })
+    assert.equal(panel.find({ label: '展示名称' }), null)
+    await panel.unmount()
+
+    panel = await mount(panelModule, { host: makeHost() })
+    assert.equal(panel.find({ label: '展示名称' }), null)
+
+    // Switch to backup view, type partial JSON, unmount & remount -> preserved, then cleared by 清空.
+    await panel.press({ role: 'button', text: '备份 / 导入' })
+    await panel.type({ label: '粘贴备份 JSON' }, '{"schemaVersion":1,"partial":true}', { replace: true })
+    await panel.unmount()
+
+    panel = await mount(panelModule, { host: makeHost() })
+    assert.equal(panel.valueOf({ label: '粘贴备份 JSON' }), '{"schemaVersion":1,"partial":true}')
+    await panel.press({ role: 'button', text: '清空' })
+    assert.equal(panel.valueOf({ label: '粘贴备份 JSON' }), '')
+    await panel.unmount()
+
+    panel = await mount(panelModule, { host: makeHost() })
+    assert.equal(panel.valueOf({ label: '粘贴备份 JSON' }), '')
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('clears ownerNameDraft and copyOwnerSource when switching between bots (P2 #2)', async () => {
+    const secondBot: BridgeSnapshot['bots'][number] = {
+      ...SAMPLE_BOT,
+      id: 'bot_2',
+      name: 'Reviewer',
+      appId: 'cli_reviewer_2',
+      targetBot: 'ReviewBot',
+      ownerStatus: 'unpaired',
+      ownerPairing: {}
+    }
+    const snap = makeSnapshot({
+      bots: [SAMPLE_BOT, secondBot],
+      stats: { ...makeSnapshot().stats, connectedBots: 2, totalBots: 2 }
+    })
+    const drafts = createMockDraftHandlers()
+    const makeHost = () =>
+      mockHost({
+        requests: {
+          ...drafts.requests,
+          'bridge.getSnapshot': () => snap
+        }
+      })
+
+    panel = await mount(panelModule, { host: makeHost() })
+    // Open Owner collapsible on paired Bot 1 and type an unsaved owner name.
+    await panel.toggle({ label: 'Owner 认主' })
+    await panel.type({ label: 'Owner 称呼' }, 'TempAliasForBot1', { replace: true })
+    assert.equal(panel.valueOf({ label: 'Owner 称呼' }), 'TempAliasForBot1')
+
+    // Switch to Bot 2 -> clears owner draft scope and resets ownerNameDraft / copyOwnerSource.
+    await panel.press({ type: 'ListItem', label: 'Reviewer' })
+    assert.ok(drafts.getClearCalls().includes('owner'))
+    assert.equal(drafts.getState()?.ownerNameDraft, undefined)
+    assert.equal(drafts.getState()?.copyOwnerSource, undefined)
+
+    // Pick a copy source on Bot 2, then switch back to Bot 1 -> copyOwnerSource must also reset!
+    await panel.select({ label: '复用同租户 Owner' }, 'bot_1')
+    assert.equal(drafts.getState()?.copyOwnerSource, 'bot_1')
+    await panel.press({ type: 'ListItem', label: 'Coder' })
+    assert.equal(drafts.getState()?.copyOwnerSource, undefined)
+    assert.equal(drafts.getState()?.ownerNameDraft, undefined)
+
+    // Verify Bot 1's Owner 称呼 input is clean after switching back.
+    if (!panel.find({ label: 'Owner 称呼' })) {
+      await panel.toggle({ label: 'Owner 认主' })
+    }
+    assert.equal(panel.valueOf({ label: 'Owner 称呼' }), '')
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('flushes trailing dirty draft during unmount dispose while an earlier draft.save is in flight (P2 #3)', async () => {
+    const snap = makeSnapshot()
+    const holder: { state: PanelDraftState | null; releaseBlocked?: () => void; saveCount: number } = {
+      state: null,
+      saveCount: 0
+    }
+
+    const makeHost = () =>
+      mockHost({
+        requests: {
+          'bridge.getSnapshot': () => snap,
+          'draft.get': () => (holder.state ? structuredClone(holder.state) : null),
+          'draft.save': async (input) => {
+            holder.saveCount++
+            // Match worker PanelDraftStore semantics: update in-memory draft synchronously on arrival.
+            holder.state = structuredClone(input)
+            // Block the 2nd save (first typing edit) so a trailing edit arrives while syncInFlight === true.
+            if (holder.saveCount === 2) {
+              await new Promise<void>((resolve) => {
+                holder.releaseBlocked = resolve
+              })
+            }
+            return { ok: true as const }
+          },
+          'draft.clear': () => {
+            holder.state = null
+            return { ok: true as const }
+          }
+        }
+      })
+
+    panel = await mount(panelModule, { host: makeHost() })
+    await panel.press({ role: 'button', text: '手动添加' })
+    assert.equal(holder.saveCount, 1)
+
+    // First typing edit kicks off draft.save #2 and blocks in-flight (syncInFlight === true).
+    const firstTypePromise = panel.type({ label: '机器人名称' }, 'A')
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(holder.saveCount, 2)
+
+    // Trailing keystroke arrives while save #2 is still in flight -> sets syncDirty = true without starting save #3 yet.
+    const trailingTypePromise = panel.type({ label: '机器人名称' }, 'B')
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(holder.saveCount, 2)
+
+    // Immediate unmount (simulating user navigating away mid-typing) MUST flush trailing draft in dispose().
+    const unmountPromise = panel.unmount()
+    holder.releaseBlocked?.()
+    await Promise.all([firstTypePromise, trailingTypePromise, unmountPromise])
+
+    assert.equal(holder.saveCount, 3)
+    assert.equal(holder.state?.addDraft?.name, 'AB')
+
+    // Remount fresh panel and confirm trailing edit survived!
+    panel = await mount(panelModule, { host: makeHost() })
+    assert.equal(panel.valueOf({ label: '机器人名称' }), 'AB')
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])

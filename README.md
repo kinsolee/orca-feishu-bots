@@ -20,6 +20,7 @@
   - 可选 `owner-dm` 模式：群内零留痕，进度与结果卡片私密发往 Owner 私聊，并附「回到来源群聊」AppLink 按钮。
   - 支持请求超时后迟到结果一次性 `new_message` 兜底，以及基于不透明 `conversation_key` 的主动推送（`feishu_bots_notify`，发送前实时重检 Owner 与群白名单）。
 - **与 `orca-lark-bot` 完全共存**：独立的插件 ID（`feishu-bots`）、命令前缀（`feishu-bots.*`）、MCP 服务名（`feishu-bots`）与工具名（`feishu_bots_*`）。
+- **配置备份 / 导入与草稿保留**：支持导出/导入版本化 JSON 配置（包含机器人元数据、Webhook 路由、Owner 绑定与群白名单，严格不包含 `App Secret`），按 `appId` 安全合并并保留本地密钥；切换 Orca 页面时自动保留未提交的表单草稿（`App Secret` 仅存于 Worker 内存，绝不写入磁盘存储）。
 
 ---
 

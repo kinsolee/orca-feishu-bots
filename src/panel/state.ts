@@ -1,45 +1,30 @@
-// Panel state atoms and Worker RPC actions. Zero Node built-ins.
-import { atom, plugin, read, set, shell, type PanelContext } from 'orca'
+// Panel state atoms, lightweight Worker draft sync, and Worker RPC actions. Zero Node built-ins.
+import { atom, files, plugin, read, set, shell, update, type PanelContext } from 'orca'
 import '../protocol'
 import {
   FEISHU_OPEN_DOMAIN,
+  type AddBotDraft,
+  type AddMode,
   type BotProfileSnapshot,
   type BridgeSnapshot,
-  type GroupReplyMode
+  type ConfigImportResult,
+  type DraftClearScope,
+  type EditBotDraft,
+  type PanelDraftState,
+  type PanelTab
 } from '../types'
 
-export type PanelTab = 'bots' | 'add' | 'requests'
-export type AddMode = 'one-click' | 'manual'
-
-export interface EditBotDraft {
-  name: string
-  appId: string
-  appSecret: string
-  domain: string
-  targetBot: string
-  webhookUrl: string
-  clearWebhook: boolean
-  botRoutes: string
-  clearBotRoutes: boolean
-  allowedChatIds: string
-  allowGroupPrefixWithoutMention: boolean
-  groupReplyMode: GroupReplyMode
-  autoConnect: boolean
-}
-
-export interface AddBotDraft {
-  name: string
-  appId: string
-  appSecret: string
-  domain: string
-  targetBot: string
-  webhookUrl: string
-  copyOwnerFromBotId: string
-}
+export type { AddBotDraft, AddMode, EditBotDraft, PanelTab }
 
 export interface PanelNotice {
   tone: 'success' | 'danger' | 'warning'
   text: string
+}
+
+export interface RestoredDraftScopes {
+  add: boolean
+  edit: boolean
+  import: boolean
 }
 
 export const EMPTY_ADD_DRAFT: AddBotDraft = {
@@ -68,6 +53,8 @@ export const EMPTY_EDIT_DRAFT: EditBotDraft = {
   autoConnect: true
 }
 
+const EMPTY_RESTORED_SCOPES: RestoredDraftScopes = { add: false, edit: false, import: false }
+
 export const snapshotAtom = atom<BridgeSnapshot | null>(null)
 export const selectedBotIdAtom = atom<string | null>('selectedBotId', null, { persist: 'plugin' })
 export const activeTabAtom = atom<PanelTab>('activeTab', 'bots', { persist: 'plugin' })
@@ -77,12 +64,174 @@ export const editDraftAtom = atom<EditBotDraft>({ ...EMPTY_EDIT_DRAFT })
 export const addDraftAtom = atom<AddBotDraft>({ ...EMPTY_ADD_DRAFT })
 export const ownerNameDraftAtom = atom<string>('')
 export const copyOwnerSourceAtom = atom<string>('')
+export const importJsonDraftAtom = atom<string>('')
+export const exportedBackupJsonAtom = atom<string>('')
+export const importResultAtom = atom<ConfigImportResult | null>(null)
+export const importErrorAtom = atom<string | null>(null)
+export const restoredDraftScopesAtom = atom<RestoredDraftScopes>({ ...EMPTY_RESTORED_SCOPES })
 export const confirmDeleteBotIdAtom = atom<string | null>(null)
 export const busyAtom = atom<boolean>(false)
 export const noticeAtom = atom<PanelNotice | null>(null)
 
+// Per-mount draft sync controller (reset on every panel setup/unmount).
+let panelActive = false
+let userTouched = false
+let syncScheduled = false
+let syncInFlight = false
+let syncDirty = false
+let draftChain: Promise<void> = Promise.resolve()
+
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+export function isAddDraftEmpty(draft: AddBotDraft): boolean {
+  return (
+    !draft.name.trim() &&
+    !draft.appId.trim() &&
+    !draft.appSecret.trim() &&
+    draft.domain === FEISHU_OPEN_DOMAIN &&
+    (draft.targetBot === '' || draft.targetBot === 'MyBot') &&
+    !draft.webhookUrl.trim() &&
+    !draft.copyOwnerFromBotId
+  )
+}
+
+export function formatImportSummary(result: ConfigImportResult): string {
+  const parts = [`新增 ${result.added} 个`, `更新 ${result.updated} 个`]
+  const secretNote =
+    result.needsAppSecret > 0
+      ? `；其中 ${result.needsAppSecret} 个待补填 App Secret 后连接`
+      : '；已有机器人均保留本地 App Secret'
+  return `导入完成：${parts.join('，')}${secretNote}。`
+}
+
+function buildEditDraftFromBot(bot: BotProfileSnapshot): EditBotDraft {
+  return {
+    name: bot.name,
+    appId: bot.appId,
+    appSecret: '',
+    domain: bot.domain,
+    targetBot: bot.targetBot,
+    webhookUrl: '',
+    clearWebhook: false,
+    botRoutes: '',
+    clearBotRoutes: false,
+    allowedChatIds: bot.allowedChatIds.join('\n'),
+    allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention,
+    groupReplyMode: bot.groupReplyMode,
+    autoConnect: bot.autoConnect
+  }
+}
+
+function buildCurrentDraftPayload(): PanelDraftState {
+  const editingBotId = read(editingBotIdAtom)
+  const addDraft = read(addDraftAtom)
+  const editDraft = read(editDraftAtom)
+  const ownerNameDraft = read(ownerNameDraftAtom)
+  const copyOwnerSource = read(copyOwnerSourceAtom)
+  const importJsonDraft = read(importJsonDraftAtom)
+  return {
+    activeTab: read(activeTabAtom),
+    selectedBotId: read(selectedBotIdAtom),
+    addMode: read(addModeAtom),
+    ...(!isAddDraftEmpty(addDraft) ? { addDraft } : {}),
+    ...(editingBotId ? { editingBotId, editDraft } : {}),
+    ...(ownerNameDraft ? { ownerNameDraft } : {}),
+    ...(copyOwnerSource ? { copyOwnerSource } : {}),
+    ...(importJsonDraft ? { importJsonDraft } : {}),
+    updatedAt: Date.now()
+  }
+}
+
+function enqueueDraftRpc(fn: () => Promise<unknown>): Promise<void> {
+  const next = draftChain.then(
+    () => fn().then(() => undefined, () => undefined),
+    () => fn().then(() => undefined, () => undefined)
+  )
+  draftChain = next
+  return next
+}
+
+function flushDraftSync(): void {
+  if (!panelActive || syncInFlight) return
+  syncDirty = false
+  syncInFlight = true
+  const payload = buildCurrentDraftPayload()
+  void enqueueDraftRpc(() => plugin.request('draft.save', payload)).finally(() => {
+    syncInFlight = false
+    if (panelActive && syncDirty) {
+      flushDraftSync()
+    }
+  })
+}
+
+/** Coalesces rapid edits into single-flight silent worker draft saves (zero snapshot broadcasts). */
+function scheduleDraftSync(): void {
+  userTouched = true
+  if (!panelActive) return
+  if (syncInFlight) {
+    syncDirty = true
+    return
+  }
+  if (syncScheduled) return
+  syncScheduled = true
+  queueMicrotask(() => {
+    syncScheduled = false
+    flushDraftSync()
+  })
+}
+
+async function clearDraftScope(scope: DraftClearScope): Promise<void> {
+  userTouched = true
+  syncDirty = false
+  if (scope === 'all') {
+    set(restoredDraftScopesAtom, { ...EMPTY_RESTORED_SCOPES })
+  } else if (scope === 'add' || scope === 'edit' || scope === 'import') {
+    update(restoredDraftScopesAtom, (prev) => ({ ...prev, [scope]: false }))
+  }
+  if (!panelActive) return
+  await enqueueDraftRpc(() => plugin.request('draft.clear', { scope }))
+}
+
+function applyDraftHydration(draft: PanelDraftState, snap: BridgeSnapshot): void {
+  const hasAddDraft = Boolean(draft.addDraft && !isAddDraftEmpty(draft.addDraft))
+  const hasEditDraft = Boolean(
+    draft.editingBotId && draft.editDraft && snap.bots.some((b) => b.id === draft.editingBotId)
+  )
+  const hasImportDraft = Boolean(draft.importJsonDraft && draft.importJsonDraft.trim().length > 0)
+
+  if (draft.activeTab) {
+    set(activeTabAtom, draft.activeTab)
+  }
+  if (draft.selectedBotId !== undefined) {
+    set(selectedBotIdAtom, draft.selectedBotId)
+  }
+  if (draft.addMode) {
+    set(addModeAtom, draft.addMode)
+  }
+  if (draft.addDraft) {
+    set(addDraftAtom, { ...EMPTY_ADD_DRAFT, ...draft.addDraft })
+  }
+  if (hasEditDraft && draft.editingBotId && draft.editDraft) {
+    set(selectedBotIdAtom, draft.editingBotId)
+    set(editDraftAtom, { ...EMPTY_EDIT_DRAFT, ...draft.editDraft })
+    set(editingBotIdAtom, draft.editingBotId)
+  }
+  if (draft.ownerNameDraft !== undefined) {
+    set(ownerNameDraftAtom, draft.ownerNameDraft)
+  }
+  if (draft.copyOwnerSource !== undefined) {
+    set(copyOwnerSourceAtom, draft.copyOwnerSource)
+  }
+  if (draft.importJsonDraft !== undefined) {
+    set(importJsonDraftAtom, draft.importJsonDraft)
+  }
+  set(restoredDraftScopesAtom, {
+    add: hasAddDraft,
+    edit: hasEditDraft,
+    import: hasImportDraft
+  })
 }
 
 export function applySnapshot(snap: BridgeSnapshot): void {
@@ -96,12 +245,58 @@ export function applySnapshot(snap: BridgeSnapshot): void {
   const editing = read(editingBotIdAtom)
   if (editing && !snap.bots.some((b) => b.id === editing)) {
     set(editingBotIdAtom, null)
+    update(restoredDraftScopesAtom, (prev) => ({ ...prev, edit: false }))
   }
 }
 
 export function setupPanelState(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('bridge.snapshot', (snap) => applySnapshot(snap)))
-  void refreshSnapshot()
+  panelActive = true
+  userTouched = false
+  syncScheduled = false
+  syncInFlight = false
+  syncDirty = false
+  draftChain = Promise.resolve()
+
+  ctx.subscriptions.push(
+    plugin.on('bridge.snapshot', (snap) => applySnapshot(snap)),
+    {
+      dispose: () => {
+        const finalPayload = syncScheduled || syncDirty ? buildCurrentDraftPayload() : null
+        panelActive = false
+        syncScheduled = false
+        syncDirty = false
+        if (finalPayload) {
+          // Dispatch immediately before the panel bridge tears down so trailing edits are not dropped.
+          const flushPromise = plugin.request('draft.save', finalPayload).then(
+            () => undefined,
+            () => undefined
+          )
+          draftChain = draftChain.then(
+            () => flushPromise,
+            () => flushPromise
+          )
+        }
+      }
+    }
+  )
+
+  void hydrateInitialState()
+}
+
+async function hydrateInitialState(): Promise<void> {
+  try {
+    const [snap, draft] = await Promise.all([
+      plugin.request('bridge.getSnapshot'),
+      plugin.request('draft.get').catch(() => null)
+    ])
+    if (!panelActive) return
+    if (draft && !userTouched) {
+      applyDraftHydration(draft, snap)
+    }
+    applySnapshot(snap)
+  } catch (err) {
+    set(noticeAtom, { tone: 'danger', text: errText(err) })
+  }
 }
 
 export async function refreshSnapshot(): Promise<void> {
@@ -128,38 +323,122 @@ async function runAction<T>(fn: () => Promise<T>, successMessage?: string): Prom
   }
 }
 
+// --- Navigation & Draft-Synced Form Helpers ---
+
+export function setActiveTab(tab: PanelTab): void {
+  set(activeTabAtom, tab)
+  scheduleDraftSync()
+}
+
+export function setAddMode(mode: AddMode): void {
+  set(addModeAtom, mode)
+  scheduleDraftSync()
+}
+
+export function openAddView(mode: AddMode): void {
+  set(addModeAtom, mode)
+  set(activeTabAtom, 'add')
+  scheduleDraftSync()
+}
+
+export function updateAddDraft(updater: (prev: AddBotDraft) => AddBotDraft): void {
+  update(addDraftAtom, updater)
+  scheduleDraftSync()
+}
+
+export function resetAddDraft(): void {
+  set(addDraftAtom, { ...EMPTY_ADD_DRAFT })
+  void clearDraftScope('add')
+}
+
+export function cancelAddFlow(): void {
+  set(addDraftAtom, { ...EMPTY_ADD_DRAFT })
+  set(activeTabAtom, 'bots')
+  void clearDraftScope('add').then(() => scheduleDraftSync())
+}
+
+export function updateEditDraft(updater: (prev: EditBotDraft) => EditBotDraft): void {
+  update(editDraftAtom, updater)
+  scheduleDraftSync()
+}
+
+export function resetEditDraft(bot: BotProfileSnapshot): void {
+  set(editDraftAtom, buildEditDraftFromBot(bot))
+  update(restoredDraftScopesAtom, (prev) => ({ ...prev, edit: false }))
+  scheduleDraftSync()
+}
+
+export function updateOwnerNameDraft(value: string): void {
+  set(ownerNameDraftAtom, value)
+  scheduleDraftSync()
+}
+
+export function setCopyOwnerSource(value: string): void {
+  set(copyOwnerSourceAtom, value)
+  scheduleDraftSync()
+}
+
+export function updateImportJsonDraft(value: string): void {
+  set(importJsonDraftAtom, value)
+  set(importErrorAtom, null)
+  set(importResultAtom, null)
+  scheduleDraftSync()
+}
+
+export function clearImportDraft(): void {
+  set(importJsonDraftAtom, '')
+  set(importErrorAtom, null)
+  set(importResultAtom, null)
+  void clearDraftScope('import')
+}
+
+export function clearExportedBackup(): void {
+  set(exportedBackupJsonAtom, '')
+}
+
 export function selectBot(botId: string): void {
+  const botChanged = botId !== read(selectedBotIdAtom)
+  const wasEditing = Boolean(read(editingBotIdAtom))
   set(selectedBotIdAtom, botId)
   set(editingBotIdAtom, null)
   set(confirmDeleteBotIdAtom, null)
   set(noticeAtom, null)
+
+  const clears: Promise<void>[] = []
+  if (wasEditing) {
+    set(editDraftAtom, { ...EMPTY_EDIT_DRAFT })
+    clears.push(clearDraftScope('edit'))
+  }
+  if (botChanged) {
+    set(ownerNameDraftAtom, '')
+    set(copyOwnerSourceAtom, '')
+    clears.push(clearDraftScope('owner'))
+  }
+
+  if (clears.length > 0) {
+    void Promise.all(clears).then(() => scheduleDraftSync())
+  } else {
+    scheduleDraftSync()
+  }
 }
 
 export function enterEditMode(bot: BotProfileSnapshot): void {
   set(confirmDeleteBotIdAtom, null)
   set(noticeAtom, null)
-  set(editDraftAtom, {
-    name: bot.name,
-    appId: bot.appId,
-    appSecret: '',
-    domain: bot.domain,
-    targetBot: bot.targetBot,
-    webhookUrl: '',
-    clearWebhook: false,
-    botRoutes: '',
-    clearBotRoutes: false,
-    allowedChatIds: bot.allowedChatIds.join('\n'),
-    allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention,
-    groupReplyMode: bot.groupReplyMode,
-    autoConnect: bot.autoConnect
-  })
+  set(editDraftAtom, buildEditDraftFromBot(bot))
   set(editingBotIdAtom, bot.id)
+  update(restoredDraftScopesAtom, (prev) => ({ ...prev, edit: false }))
+  scheduleDraftSync()
 }
 
 export function cancelEditMode(): void {
   set(editingBotIdAtom, null)
+  set(editDraftAtom, { ...EMPTY_EDIT_DRAFT })
   set(noticeAtom, null)
+  void clearDraftScope('edit')
 }
+
+// --- Bot CRUD & Lifecycle Actions ---
 
 export async function submitUpdateBot(botId: string): Promise<void> {
   const draft = read(editDraftAtom)
@@ -188,6 +467,8 @@ export async function submitUpdateBot(botId: string): Promise<void> {
     })
     applySnapshot(snap)
     set(editingBotIdAtom, null)
+    set(editDraftAtom, { ...EMPTY_EDIT_DRAFT })
+    await clearDraftScope('edit')
   }, '已保存配置')
 }
 
@@ -208,6 +489,8 @@ export async function submitCreateBot(): Promise<void> {
     if (created) set(selectedBotIdAtom, created.id)
     set(addDraftAtom, { ...EMPTY_ADD_DRAFT })
     set(activeTabAtom, 'bots')
+    await clearDraftScope('add')
+    scheduleDraftSync()
   }, '已创建机器人')
 }
 
@@ -216,7 +499,9 @@ export async function deleteBot(botId: string): Promise<void> {
     const snap = await plugin.request('bot.delete', { botId })
     set(confirmDeleteBotIdAtom, null)
     set(editingBotIdAtom, null)
+    set(editDraftAtom, { ...EMPTY_EDIT_DRAFT })
     applySnapshot(snap)
+    await clearDraftScope('edit')
   }, '已删除机器人')
 }
 
@@ -261,6 +546,7 @@ export async function copyOwnerFrom(fromBotId: string, toBotId: string): Promise
     const snap = await plugin.request('owner.copyFrom', { fromBotId, toBotId })
     applySnapshot(snap)
     set(copyOwnerSourceAtom, '')
+    await clearDraftScope('owner')
   }, '已配置同租户 Owner 复用，首次私聊后生效')
 }
 
@@ -270,6 +556,7 @@ export async function saveOwnerName(botId: string): Promise<void> {
     const snap = await plugin.request('owner.updateName', { botId, ownerName: name })
     applySnapshot(snap)
     set(ownerNameDraftAtom, '')
+    await clearDraftScope('owner')
   }, '已更新 Owner 称呼')
 }
 
@@ -290,8 +577,53 @@ export async function startOneClickRegistration(targetBotId?: string): Promise<v
 export async function cancelOneClickRegistration(): Promise<void> {
   await runAction(async () => {
     await plugin.request('registration.cancel')
+    set(addDraftAtom, { ...EMPTY_ADD_DRAFT })
+    await clearDraftScope('add')
     await refreshSnapshot()
   })
+}
+
+// --- Config Backup Export & Import Actions ---
+
+export async function generateConfigBackup(): Promise<void> {
+  await runAction(async () => {
+    const res = await plugin.request('config.export')
+    set(exportedBackupJsonAtom, res.json)
+  })
+}
+
+export async function saveConfigBackupFile(): Promise<void> {
+  const json = read(exportedBackupJsonAtom)
+  if (!json) return
+  await runAction(async () => {
+    const res = await files.saveAs({
+      suggestedName: 'feishu-bots-backup.json',
+      mimeType: 'application/json',
+      data: json
+    })
+    if (res.status === 'saved') {
+      set(noticeAtom, { tone: 'success', text: '已保存配置备份文件' })
+    }
+  })
+}
+
+export async function submitImportConfig(): Promise<void> {
+  const rawJson = read(importJsonDraftAtom)
+  set(busyAtom, true)
+  set(importErrorAtom, null)
+  set(importResultAtom, null)
+  set(noticeAtom, null)
+  try {
+    const res = await plugin.request('config.import', { json: rawJson })
+    applySnapshot(res.snapshot)
+    set(importResultAtom, res)
+    set(importJsonDraftAtom, '')
+    await clearDraftScope('import')
+  } catch (err) {
+    set(importErrorAtom, errText(err))
+  } finally {
+    set(busyAtom, false)
+  }
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

@@ -9,23 +9,27 @@ import {
   RelativeTime,
   Row,
   Select,
-  set,
   Spinner,
   Stack,
-  Text,
-  update
+  Text
 } from 'orca'
 import { FEISHU_OPEN_DOMAIN, LARK_OPEN_DOMAIN, type BotProfileSnapshot, type RegistrationSnapshot } from '../types'
 import {
-  activeTabAtom,
   addDraftAtom,
   addModeAtom,
   busyAtom,
+  cancelAddFlow,
   cancelOneClickRegistration,
+  isAddDraftEmpty,
   openExternalUrl,
+  resetAddDraft,
+  restoredDraftScopesAtom,
   selectBot,
+  setActiveTab,
+  setAddMode,
   startOneClickRegistration,
-  submitCreateBot
+  submitCreateBot,
+  updateAddDraft
 } from './state'
 
 const NONE_COPY_VALUE = '__none__'
@@ -42,6 +46,8 @@ export function AddBotForm(props: {
   const mode = read(addModeAtom)
   const draft = read(addDraftAtom)
   const busy = read(busyAtom)
+  const restored = read(restoredDraftScopesAtom).add
+  const hasDraftInput = !isAddDraftEmpty(draft)
   const reg = props.registration
 
   const pairedSources = props.bots.filter((b) => b.ownerStatus === 'paired' && Boolean(b.ownerPairing.ownerUnionId))
@@ -51,30 +57,37 @@ export function AddBotForm(props: {
   ]
   const copyValue = draft.copyOwnerFromBotId || NONE_COPY_VALUE
   const onCopyChange = (v: string) =>
-    update(addDraftAtom, (d) => ({ ...d, copyOwnerFromBotId: v === NONE_COPY_VALUE ? '' : v }))
+    updateAddDraft((d) => ({ ...d, copyOwnerFromBotId: v === NONE_COPY_VALUE ? '' : v }))
 
   return (
     <Card title="添加飞书机器人">
       <Stack gap="sm">
-        <Row gap="xs">
-          <Button
-            size="xs"
-            variant={mode === 'one-click' ? 'solid' : 'outline'}
-            tone={mode === 'one-click' ? 'accent' : 'neutral'}
-            icon="zap"
-            onPress={() => set(addModeAtom, 'one-click')}
-          >
-            一键创建
-          </Button>
-          <Button
-            size="xs"
-            variant={mode === 'manual' ? 'solid' : 'outline'}
-            tone={mode === 'manual' ? 'accent' : 'neutral'}
-            icon="settings"
-            onPress={() => set(addModeAtom, 'manual')}
-          >
-            手动添加
-          </Button>
+        <Row justify="between" align="center" wrap>
+          <Row gap="xs">
+            <Button
+              size="xs"
+              variant={mode === 'one-click' ? 'solid' : 'outline'}
+              tone={mode === 'one-click' ? 'accent' : 'neutral'}
+              icon="zap"
+              onPress={() => setAddMode('one-click')}
+            >
+              一键创建
+            </Button>
+            <Button
+              size="xs"
+              variant={mode === 'manual' ? 'solid' : 'outline'}
+              tone={mode === 'manual' ? 'accent' : 'neutral'}
+              icon="settings"
+              onPress={() => setAddMode('manual')}
+            >
+              手动添加
+            </Button>
+          </Row>
+          {restored ? (
+            <Text size="xs" muted>
+              已恢复未保存草稿
+            </Text>
+          ) : null}
         </Row>
 
         {mode === 'one-click' ? (
@@ -84,14 +97,14 @@ export function AddBotForm(props: {
               value={draft.name}
               placeholder="例如：Coder Bot"
               disabled={reg.state === 'waiting' || reg.state === 'starting'}
-              onChange={(v) => update(addDraftAtom, (d) => ({ ...d, name: v }))}
+              onChange={(v) => updateAddDraft((d) => ({ ...d, name: v }))}
             />
             <Input
               label="绑定 Orca Bot"
               value={draft.targetBot}
               placeholder="MyBot"
               disabled={reg.state === 'waiting' || reg.state === 'starting'}
-              onChange={(v) => update(addDraftAtom, (d) => ({ ...d, targetBot: v }))}
+              onChange={(v) => updateAddDraft((d) => ({ ...d, targetBot: v }))}
             />
             <Input
               label="Orca Webhook URL（可选，稍后可补填）"
@@ -99,7 +112,7 @@ export function AddBotForm(props: {
               value={draft.webhookUrl}
               placeholder="https://..."
               disabled={reg.state === 'waiting' || reg.state === 'starting'}
-              onChange={(v) => update(addDraftAtom, (d) => ({ ...d, webhookUrl: v }))}
+              onChange={(v) => updateAddDraft((d) => ({ ...d, webhookUrl: v }))}
             />
             {pairedSources.length > 0 ? (
               <Select
@@ -153,8 +166,9 @@ export function AddBotForm(props: {
                     size="xs"
                     variant="outline"
                     onPress={() => {
+                      resetAddDraft()
                       selectBot(reg.createdBotId!)
-                      set(activeTabAtom, 'bots')
+                      setActiveTab('bots')
                     }}
                   >
                     查看详情
@@ -170,7 +184,12 @@ export function AddBotForm(props: {
             ) : null}
 
             {reg.state !== 'waiting' && reg.state !== 'starting' ? (
-              <Row justify="end">
+              <Row justify="end" gap="xs">
+                {hasDraftInput ? (
+                  <Button variant="ghost" disabled={busy} onPress={resetAddDraft}>
+                    重置
+                  </Button>
+                ) : null}
                 <Button
                   variant="solid"
                   tone="accent"
@@ -189,39 +208,39 @@ export function AddBotForm(props: {
               label="机器人名称"
               value={draft.name}
               placeholder="例如：Coder Bot"
-              onChange={(v) => update(addDraftAtom, (d) => ({ ...d, name: v }))}
+              onChange={(v) => updateAddDraft((d) => ({ ...d, name: v }))}
             />
             <Input
               label="Feishu App ID"
               value={draft.appId}
               placeholder="cli_xxxx"
-              onChange={(v) => update(addDraftAtom, (d) => ({ ...d, appId: v }))}
+              onChange={(v) => updateAddDraft((d) => ({ ...d, appId: v }))}
             />
             <Input
               label="Feishu App Secret"
               type="password"
               value={draft.appSecret}
               placeholder="输入 App Secret"
-              onChange={(v) => update(addDraftAtom, (d) => ({ ...d, appSecret: v }))}
+              onChange={(v) => updateAddDraft((d) => ({ ...d, appSecret: v }))}
             />
             <Select
               label="开放平台区域"
               value={draft.domain}
               options={DOMAIN_OPTIONS}
-              onChange={(v) => update(addDraftAtom, (d) => ({ ...d, domain: v }))}
+              onChange={(v) => updateAddDraft((d) => ({ ...d, domain: v }))}
             />
             <Input
               label="绑定 Orca Bot"
               value={draft.targetBot}
               placeholder="MyBot"
-              onChange={(v) => update(addDraftAtom, (d) => ({ ...d, targetBot: v }))}
+              onChange={(v) => updateAddDraft((d) => ({ ...d, targetBot: v }))}
             />
             <Input
               label="Orca Webhook URL（可选）"
               type="password"
               value={draft.webhookUrl}
               placeholder="https://..."
-              onChange={(v) => update(addDraftAtom, (d) => ({ ...d, webhookUrl: v }))}
+              onChange={(v) => updateAddDraft((d) => ({ ...d, webhookUrl: v }))}
             />
             {pairedSources.length > 0 ? (
               <Select
@@ -232,8 +251,13 @@ export function AddBotForm(props: {
               />
             ) : null}
             <Row justify="end" gap="xs">
+              {hasDraftInput ? (
+                <Button variant="ghost" disabled={busy} onPress={resetAddDraft}>
+                  重置
+                </Button>
+              ) : null}
               {props.bots.length > 0 ? (
-                <Button variant="ghost" disabled={busy} onPress={() => set(activeTabAtom, 'bots')}>
+                <Button variant="ghost" disabled={busy} onPress={cancelAddFlow}>
                   返回
                 </Button>
               ) : null}

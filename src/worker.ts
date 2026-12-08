@@ -2,6 +2,7 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { defaultRuntimeDescriptorPath, LocalCallbackServer } from './bridge/callback-server'
 import { BotManager, type FeishuClientFactory } from './core/bot-manager'
+import { PanelDraftStore } from './core/draft-store'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './core/setup-guide'
 import { BridgeStore } from './core/store'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './core/webhook'
@@ -70,6 +71,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let callbackServer: LocalCallbackServer | null = null
 
   const store = new BridgeStore(orca.storage)
+  const draftStore = new PanelDraftStore(orca.storage, { now, log: (m) => orca.log(m) })
   const dispatcher = testOverrides?.dispatcher ?? new OrcaWebhookDispatcher({ log: (m) => orca.log(m) })
   const registrationClient =
     testOverrides?.registrationClient ?? new AppRegistrationClient({ log: (m) => orca.log(m), now })
@@ -255,6 +257,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             createdBotId: botId,
             createdAppId: result.appId
           }
+          await draftStore.clear('add').catch(() => undefined)
           manager.emitSnapshot()
         })
         .catch((err) => {
@@ -327,7 +330,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return manager.getSnapshot()
     }),
     orca.panels.handle('registration.start', (input) => startRegistration(input)),
-    orca.panels.handle('registration.cancel', () => cancelRegistration())
+    orca.panels.handle('registration.cancel', () => cancelRegistration()),
+    orca.panels.handle('config.export', () => manager.exportConfig()),
+    orca.panels.handle('config.import', ({ json }) => manager.importConfig(json)),
+    orca.panels.handle('draft.get', () => draftStore.get()),
+    orca.panels.handle('draft.save', async (input) => {
+      await draftStore.save(input)
+      return { ok: true as const }
+    }),
+    orca.panels.handle('draft.clear', async (input) => {
+      await draftStore.clear(input?.scope)
+      return { ok: true as const }
+    })
   )
 
   // Register palette & status-bar commands.
@@ -371,6 +385,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   await startCallbackServer(settings.callbackPort).catch((err) => {
     orca.log(`callback server start failed: ${err instanceof Error ? err.message : String(err)}`)
   })
+  await draftStore.load()
   await manager.initialize()
 
   activeDispose = async () => {

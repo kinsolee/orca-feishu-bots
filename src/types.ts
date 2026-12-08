@@ -271,3 +271,105 @@ export function maskFeishuId(value: string | undefined): string | undefined {
   if (clean.length <= 8) return `${clean.slice(0, 2)}…${clean.slice(-2)}`
   return `${clean.slice(0, 5)}…${clean.slice(-4)}`
 }
+
+// --- Config Backup / Restore Schema (v1) ---
+
+export const CONFIG_BACKUP_SCHEMA_VERSION = 1 as const
+
+export type ConfigBackupDomain = 'feishu' | 'lark'
+
+export interface ConfigBackupRouteV1 {
+  name: string
+  webhookUrl: string
+}
+
+export interface ConfigBackupOwnerV1 {
+  ownerOpenId?: string
+  ownerDmChatId?: string
+  ownerUnionId?: string
+  ownerName?: string
+  pairedAt?: number
+  expectedOwnerOpenId?: string
+  expectedOwnerUnionId?: string
+  expectedOwnerAppId?: string
+  expectedOwnerSetAt?: number
+}
+
+export interface ConfigBackupBotV1 {
+  name: string
+  appId: string
+  domain: ConfigBackupDomain
+  targetBot: string
+  webhookUrl: string
+  botRoutes: ConfigBackupRouteV1[]
+  allowedGroups: string[]
+  allowGroupPrefixWithoutMention: boolean
+  groupReplyMode: GroupReplyMode
+  autoConnect: boolean
+  owner?: ConfigBackupOwnerV1 | null
+}
+
+export interface ConfigBackupV1 {
+  schemaVersion: typeof CONFIG_BACKUP_SCHEMA_VERSION
+  exportedAt: string
+  includesAppSecrets: false
+  bots: ConfigBackupBotV1[]
+}
+
+export interface ConfigExportResult {
+  backup: ConfigBackupV1
+  json: string
+}
+
+export interface ConfigImportResult {
+  added: number
+  updated: number
+  needsAppSecret: number
+  totalImported: number
+  snapshot: BridgeSnapshot
+}
+
+// --- Panel Form Draft Persistence ---
+
+export type PanelTab = 'bots' | 'add' | 'requests' | 'backup'
+export type AddMode = 'one-click' | 'manual'
+export type DraftClearScope = 'all' | 'add' | 'edit' | 'import' | 'owner'
+
+export interface EditBotDraft {
+  name: string
+  appId: string
+  appSecret: string
+  domain: string
+  targetBot: string
+  webhookUrl: string
+  clearWebhook: boolean
+  botRoutes: string
+  clearBotRoutes: boolean
+  allowedChatIds: string
+  allowGroupPrefixWithoutMention: boolean
+  groupReplyMode: GroupReplyMode
+  autoConnect: boolean
+}
+
+export interface AddBotDraft {
+  name: string
+  appId: string
+  appSecret: string
+  domain: string
+  targetBot: string
+  webhookUrl: string
+  copyOwnerFromBotId: string
+}
+
+export interface PanelDraftState {
+  activeTab?: PanelTab
+  selectedBotId?: string | null
+  addMode?: AddMode
+  addDraft?: AddBotDraft
+  editingBotId?: string | null
+  editDraft?: EditBotDraft
+  ownerNameDraft?: string
+  copyOwnerSource?: string
+  importJsonDraft?: string
+  updatedAt: number
+}

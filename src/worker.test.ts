@@ -263,4 +263,127 @@ describe('worker activation, RPCs, commands, and registration', () => {
     assert.equal(snap.bots[0].ownerStatus, 'paired')
     assert.deepEqual(worker.refusals, [])
   })
+
+  test('handles config.export and config.import RPCs without exposing App Secret', async () => {
+    const startedAppIds: string[] = []
+    workerModule.setWorkerTestOverrides({
+      runtimeFilePath: null,
+      clientFactory: (bot) => {
+        startedAppIds.push(bot.appId)
+        return new StubFeishuClient()
+      },
+      dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) }
+    })
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+      settings: { callbackPort: 0, requestTimeoutSec: 300, autoConnect: true }
+    })
+    worker = await mountWorker(workerModule, { host })
+
+    await worker.request('bot.create', {
+      name: 'Alpha',
+      appId: 'cli_alpha',
+      appSecret: 'VAULT_SECRET_ALPHA',
+      targetBot: 'AlphaBot',
+      webhookUrl: 'https://hooks.orca.local/alpha',
+      allowedChatIds: 'oc_grp_a'
+    })
+
+    const exported = await worker.request('config.export')
+    assert.equal(exported.backup.schemaVersion, 1)
+    assert.equal(exported.backup.includesAppSecrets, false)
+    assert.equal(exported.backup.bots.length, 1)
+    assert.ok(!exported.json.includes('VAULT_SECRET_ALPHA'))
+    assert.ok(exported.json.includes('https://hooks.orca.local/alpha'))
+
+    // Modify exported JSON: update Alpha + add Beta (new without secret).
+    const payload = {
+      ...exported.backup,
+      bots: [
+        { ...exported.backup.bots[0], name: 'Alpha Updated', groupReplyMode: 'owner-dm' as const },
+        {
+          name: 'Beta Imported',
+          appId: 'cli_beta',
+          domain: 'lark' as const,
+          targetBot: 'BetaBot',
+          webhookUrl: 'https://hooks.orca.local/beta',
+          botRoutes: [],
+          allowedGroups: [],
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place' as const,
+          autoConnect: true,
+          owner: null
+        }
+      ]
+    }
+
+    startedAppIds.length = 0
+    const imported = await worker.request('config.import', { json: JSON.stringify(payload) })
+    assert.equal(imported.added, 1)
+    assert.equal(imported.updated, 1)
+    assert.equal(imported.needsAppSecret, 1)
+    assert.equal(imported.snapshot.bots.length, 2)
+
+    const alpha = imported.snapshot.bots.find((b) => b.appId === 'cli_alpha')!
+    const beta = imported.snapshot.bots.find((b) => b.appId === 'cli_beta')!
+    assert.equal(alpha.name, 'Alpha Updated')
+    assert.equal(alpha.hasAppSecret, true)
+    assert.equal(beta.hasAppSecret, false)
+    assert.equal(beta.connection.state, 'offline')
+    assert.ok(!startedAppIds.includes('cli_beta'))
+    assert.deepEqual(worker.refusals, [])
+  })
+
+  test('draft.save / draft.get / draft.clear persist silently without snapshot broadcasts and never write appSecret to storage', async () => {
+    workerModule.setWorkerTestOverrides({
+      runtimeFilePath: null,
+      clientFactory: () => new StubFeishuClient(),
+      dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) }
+    })
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+      settings: { callbackPort: 0, requestTimeoutSec: 300, autoConnect: true }
+    })
+    worker = await mountWorker(workerModule, { host })
+
+    assert.equal(await worker.request('draft.get'), null)
+
+    const postsBefore = worker.posts.length
+    await worker.request('draft.save', {
+      activeTab: 'add',
+      addMode: 'manual',
+      addDraft: {
+        name: 'HalfFilled',
+        appId: 'cli_half',
+        appSecret: 'SECRET_MUST_STAY_IN_RAM',
+        domain: 'https://open.feishu.cn',
+        targetBot: 'HalfBot',
+        webhookUrl: 'https://hooks.orca.local/half',
+        copyOwnerFromBotId: ''
+      },
+      updatedAt: Date.now()
+    })
+
+    // Zero snapshot broadcasts on draft.save!
+    assert.equal(worker.posts.length, postsBefore)
+
+    // In-memory draft retains secret for same-session panel remount.
+    const fetched = await worker.request('draft.get')
+    assert.equal(fetched?.addDraft?.name, 'HalfFilled')
+    assert.equal(fetched?.addDraft?.appSecret, 'SECRET_MUST_STAY_IN_RAM')
+
+    // Disk storage strictly strips appSecret!
+    const storageDump = JSON.stringify(host.data().storage)
+    assert.ok(!storageDump.includes('SECRET_MUST_STAY_IN_RAM'))
+    assert.ok(storageDump.includes('HalfFilled'))
+
+    // Clear scope also emits zero snapshot broadcasts.
+    await worker.request('draft.clear', { scope: 'add' })
+    assert.equal(worker.posts.length, postsBefore)
+    const afterClear = await worker.request('draft.get')
+    assert.equal(afterClear?.addDraft, undefined)
+    assert.deepEqual(worker.refusals, [])
+  })
 })

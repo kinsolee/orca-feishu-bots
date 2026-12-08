@@ -1,5 +1,13 @@
 // Strongly typed Worker <-> Panel RPC contract shared by src/worker.ts and src/panel/.
-import type { BridgeSnapshot, GroupReplyMode, RegistrationSnapshot } from './types'
+import type {
+  BridgeSnapshot,
+  ConfigExportResult,
+  ConfigImportResult,
+  DraftClearScope,
+  GroupReplyMode,
+  PanelDraftState,
+  RegistrationSnapshot
+} from './types'
 
 export interface CreateBotInput {
   name: string
@@ -60,6 +68,11 @@ declare module 'orca' {
     'owner.updateName': { input: { botId: string; ownerName: string }; output: BridgeSnapshot }
     'registration.start': { input: StartRegistrationInput; output: RegistrationSnapshot }
     'registration.cancel': { output: RegistrationSnapshot }
+    'config.export': { output: ConfigExportResult }
+    'config.import': { input: { json: string }; output: ConfigImportResult }
+    'draft.get': { output: PanelDraftState | null }
+    'draft.save': { input: PanelDraftState; output: { ok: true } }
+    'draft.clear': { input: { scope?: DraftClearScope }; output: { ok: true } }
   }
 
   interface PluginPanelEvents {

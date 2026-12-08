@@ -11,7 +11,6 @@ import {
   RelativeTime,
   Row,
   Select,
-  set,
   Stack,
   Text,
   type KeyValueItem
@@ -26,7 +25,9 @@ import {
   generatePairingCode,
   ownerNameDraftAtom,
   revokeOwner,
-  saveOwnerName
+  saveOwnerName,
+  setCopyOwnerSource,
+  updateOwnerNameDraft
 } from './state'
 
 export function OwnerAndSetup(props: {
@@ -104,7 +105,7 @@ export function OwnerAndSetup(props: {
                 value={copySource || undefined}
                 placeholder="选择已认主机器人"
                 options={copyCandidates.map((b) => ({ value: b.id, label: `${b.name} (${b.targetBot})` }))}
-                onChange={(v) => set(copyOwnerSourceAtom, v)}
+                onChange={setCopyOwnerSource}
               />
               <Button
                 size="xs"
@@ -123,7 +124,7 @@ export function OwnerAndSetup(props: {
                 label="Owner 称呼"
                 value={ownerNameDraft}
                 placeholder={owner.ownerName || 'Owner'}
-                onChange={(v) => set(ownerNameDraftAtom, v)}
+                onChange={updateOwnerNameDraft}
               />
               <Button
                 size="xs"

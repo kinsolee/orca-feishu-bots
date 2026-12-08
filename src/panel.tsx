@@ -17,17 +17,19 @@ import {
   type PanelContext
 } from 'orca'
 import { AddBotForm } from './panel/add-bot'
+import { BackupImportView } from './panel/backup-import'
 import { BotDetail } from './panel/bot-detail'
 import { BotList } from './panel/bot-list'
 import { OwnerAndSetup } from './panel/owner-setup'
 import { RequestFeed } from './panel/request-feed'
 import {
   activeTabAtom,
-  addModeAtom,
   busyAtom,
   noticeAtom,
+  openAddView,
   reconnectBot,
   selectedBotIdAtom,
+  setActiveTab,
   setupPanelState,
   snapshotAtom,
   type PanelTab
@@ -64,21 +66,30 @@ export default function FeishuBotsPanel() {
 
   return (
     <Stack gap="sm">
-      <Row justify="between" align="center">
+      <Row justify="between" align="center" wrap>
         <Row gap="xs" align="center">
           <Heading level={2}>Feishu Bots</Heading>
           <Badge tone={onlineTone}>
             {snap.stats.connectedBots}/{snap.stats.totalBots}
           </Badge>
         </Row>
-        <Row gap="xs">
+        <Row gap="xs" align="center">
+          <Button
+            size="xs"
+            variant={tab === 'backup' ? 'outline' : 'ghost'}
+            icon="database"
+            tooltip="备份或导入机器人配置"
+            onPress={() => setActiveTab('backup')}
+          >
+            备份 / 导入
+          </Button>
           <IconButton
             icon="add"
             label="添加机器人"
             tooltip="添加机器人"
             size="xs"
             variant="ghost"
-            onPress={() => set(activeTabAtom, 'add')}
+            onPress={() => setActiveTab('add')}
           />
           <IconButton
             icon="refresh"
@@ -107,18 +118,15 @@ export default function FeishuBotsPanel() {
         </Callout>
       ) : null}
 
-      {snap.bots.length === 0 && tab !== 'add' ? (
+      {snap.bots.length === 0 && tab !== 'add' && tab !== 'backup' ? (
         <EmptyState title="尚未添加飞书机器人" icon="bot">
-          <Row gap="xs">
+          <Row gap="xs" wrap>
             <Button
               size="sm"
               variant="solid"
               tone="accent"
               icon="zap"
-              onPress={() => {
-                set(addModeAtom, 'one-click')
-                set(activeTabAtom, 'add')
-              }}
+              onPress={() => openAddView('one-click')}
             >
               一键创建
             </Button>
@@ -126,17 +134,22 @@ export default function FeishuBotsPanel() {
               size="sm"
               variant="outline"
               icon="settings"
-              onPress={() => {
-                set(addModeAtom, 'manual')
-                set(activeTabAtom, 'add')
-              }}
+              onPress={() => openAddView('manual')}
             >
               手动添加
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="upload"
+              onPress={() => setActiveTab('backup')}
+            >
+              导入配置
             </Button>
           </Row>
         </EmptyState>
       ) : (
-        <Tabs label="主视图" value={tab} onChange={(v) => set(activeTabAtom, v as PanelTab)}>
+        <Tabs label="主视图" value={tab} onChange={(v) => setActiveTab(v as PanelTab)}>
           <Tab value="bots" label={`机器人 (${snap.bots.length})`} icon="bot">
             <Stack gap="sm">
               <BotList bots={snap.bots} selectedId={selectedBot?.id ?? null} />
@@ -153,6 +166,9 @@ export default function FeishuBotsPanel() {
           </Tab>
           <Tab value="requests" label={`请求流 (${snap.recentRequests.length})`} icon="activity">
             <RequestFeed requests={snap.recentRequests} />
+          </Tab>
+          <Tab value="backup" label="备份/导入" icon="database">
+            <BackupImportView bots={snap.bots} />
           </Tab>
         </Tabs>
       )}

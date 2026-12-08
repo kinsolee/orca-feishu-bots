@@ -26,7 +26,8 @@ export const STORAGE_KEYS = {
   dedupe: 'feishu-bots:dedupe:v1',
   bindings: 'feishu-bots:bindings:v1',
   requests: 'feishu-bots:requests:v1',
-  setup: 'feishu-bots:setup:v1'
+  setup: 'feishu-bots:setup:v1',
+  panelDraft: 'feishu-bots:panel-draft:v1'
 } as const
 
 // Orca rejects individual storage values above 262,144 bytes; leave safe headroom.

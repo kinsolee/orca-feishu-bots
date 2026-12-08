@@ -1,7 +1,7 @@
 // Multi-bot route parsing and webhook URL masking. Pure module (no Node built-ins).
 import type { BotRouteEntry, BotRouteSummary } from '../types'
 
-const VALID_BOT_NAME_RE = /^[^\s/:：]+$/
+export const VALID_BOT_NAME_RE = /^(?!#)[^\s/:：=]+$/
 
 export function normalizeBotNameKey(name: string): string {
   return name.replace(/\s+/g, '').toLowerCase()

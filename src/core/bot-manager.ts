@@ -11,10 +11,13 @@ import {
   type BotConnectionSnapshot,
   type BotProfile,
   type BridgeSnapshot,
+  type ConfigExportResult,
+  type ConfigImportResult,
   type GlobalSettings,
   type RegistrationSnapshot,
   type SetupSnapshot
 } from '../types'
+import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup } from './config-backup'
 import { generatePairingCode } from './guard'
 import { RequestEngine, type IncomingResult } from './request-engine'
 import { errText } from './request-flow'
@@ -290,11 +293,142 @@ export class BotManager {
   async reconnectAll(botId?: string): Promise<void> {
     await this.store.load()
     if (botId) {
+      const bot = this.store.getBot(botId)
+      if (!bot) throw new Error(`机器人不存在: ${botId}`)
+      const secret = (await this.secrets.get(secretKeyForBot(bot.id)))?.trim()
+      this.secretPresence.set(bot.id, Boolean(secret))
+      if (!secret) {
+        throw new Error('该机器人尚未补填 App Secret，请先点击「编辑」补填后再连接')
+      }
       await this.connectBot(botId)
       return
     }
-    await Promise.allSettled(this.store.listBots().map((bot) => this.connectBot(bot.id)))
+    const bots = this.store.listBots()
+    await Promise.allSettled(
+      bots.map(async (bot) => {
+        const secret = (await this.secrets.get(secretKeyForBot(bot.id)))?.trim()
+        this.secretPresence.set(bot.id, Boolean(secret))
+        if (!secret) return
+        await this.connectBot(bot.id)
+      })
+    )
     this.emitSnapshot()
+  }
+
+  // --- Config Backup Export & Safe Merge Import ---
+
+  async exportConfig(): Promise<ConfigExportResult> {
+    await this.store.load()
+    const backup = buildConfigBackup(
+      this.store.listBots(),
+      (botId) => this.store.getOwnerState(botId),
+      this.now()
+    )
+    return {
+      backup,
+      json: serializeConfigBackup(backup)
+    }
+  }
+
+  async importConfig(rawJson: string): Promise<ConfigImportResult> {
+    const validated = parseAndValidateConfigBackup(rawJson)
+    await this.store.load()
+
+    const existingByAppId = new Map<string, BotProfile>()
+    for (const bot of this.store.listBots()) {
+      const key = bot.appId.trim()
+      if (key && !existingByAppId.has(key)) {
+        existingByAppId.set(key, bot)
+      }
+    }
+
+    let added = 0
+    let updated = 0
+    let needsAppSecret = 0
+    const now = this.now()
+
+    for (const entry of validated.bots) {
+      const existing = existingByAppId.get(entry.appId)
+      if (existing) {
+        const domainChanged = existing.domain !== entry.domain
+        const nextProfile: BotProfile = {
+          ...existing,
+          name: entry.name,
+          appId: entry.appId,
+          domain: entry.domain,
+          targetBot: entry.targetBot,
+          webhookUrl: entry.webhookUrl,
+          botRoutes: entry.botRoutes,
+          allowedChatIds: entry.allowedChatIds,
+          allowGroupPrefixWithoutMention: entry.allowGroupPrefixWithoutMention,
+          groupReplyMode: entry.groupReplyMode,
+          autoConnect: entry.autoConnect,
+          updatedAt: now
+        }
+        await this.store.saveBot(nextProfile)
+
+        if (entry.owner) {
+          await this.serializeGuard(async () => {
+            await this.store.saveOwnerState(existing.id, entry.owner!)
+          })
+        } else if (domainChanged) {
+          await this.serializeGuard(async () => {
+            await this.store.saveOwnerState(existing.id, {})
+          })
+        }
+
+        const hasSecret = Boolean((await this.secrets.get(secretKeyForBot(existing.id)))?.trim())
+        this.secretPresence.set(existing.id, hasSecret)
+
+        if (!hasSecret) {
+          needsAppSecret++
+          await this.disconnectBot(existing.id, false)
+        } else if (!nextProfile.autoConnect) {
+          await this.disconnectBot(existing.id, false)
+        } else if (domainChanged && this.runtimes.has(existing.id)) {
+          await this.connectBot(existing.id)
+        } else if (nextProfile.autoConnect && this.getSettings().autoConnect && !this.runtimes.has(existing.id)) {
+          await this.connectBot(existing.id)
+        }
+        updated++
+      } else {
+        const newProfile: BotProfile = {
+          id: `bot_${randomUUID().slice(0, 8)}`,
+          name: entry.name,
+          appId: entry.appId,
+          domain: entry.domain,
+          targetBot: entry.targetBot,
+          webhookUrl: entry.webhookUrl,
+          botRoutes: entry.botRoutes,
+          allowedChatIds: entry.allowedChatIds,
+          allowGroupPrefixWithoutMention: entry.allowGroupPrefixWithoutMention,
+          groupReplyMode: entry.groupReplyMode,
+          autoConnect: entry.autoConnect,
+          createdAt: now,
+          updatedAt: now
+        }
+        this.secretPresence.set(newProfile.id, false)
+        await this.store.saveBot(newProfile)
+        if (entry.owner) {
+          await this.serializeGuard(async () => {
+            await this.store.saveOwnerState(newProfile.id, entry.owner!)
+          })
+        }
+        existingByAppId.set(newProfile.appId, newProfile)
+        added++
+        needsAppSecret++
+      }
+    }
+
+    const snapshot = this.getSnapshot()
+    this.onSnapshotChanged?.(snapshot)
+    return {
+      added,
+      updated,
+      needsAppSecret,
+      totalImported: validated.bots.length,
+      snapshot
+    }
   }
 
   async refreshBotInfo(botId: string): Promise<void> {
