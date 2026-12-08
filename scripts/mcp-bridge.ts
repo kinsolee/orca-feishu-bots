@@ -192,7 +192,7 @@ async function handleMessage(msg: JsonRpcRequest): Promise<void> {
       result: {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'orca-feishu-bots-stdio', version: '0.1.1' }
+        serverInfo: { name: 'orca-feishu-bots-stdio', version: '0.1.2' }
       }
     })
     void announceToWorker()
