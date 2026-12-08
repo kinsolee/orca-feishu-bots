@@ -25,42 +25,46 @@
 
 ## 安装插件
 
-### 方式一：一键安装脚本（推荐）
+### 方式 A：从 GitHub 仓库安装（推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/yakwu/orca-feishu-bots/main/scripts/install.sh | bash
-```
-
-脚本会先展示插件请求的 4 项最小权限（`storage:own`、`secrets:own`、`settings:own`、`notifications:show`）与审批指纹，等待确认后再授权安装。如需指定版本：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/yakwu/orca-feishu-bots/v0.1.0/scripts/install.sh | bash -s -- --ref v0.1.0
-```
-
-### 方式二：使用 `orca` CLI 直接安装（两步手动命令）
-
-```bash
-# 1) 查看插件权限并获取审批指纹（首次返回 exit 3 approval_required）
-orca plugin install yakwu/orca-feishu-bots --json
+# 1) 查看插件权限申请并获取 Orca 生成的审批指纹（首次返回 exit 3 approval_required）
+orca plugin install https://github.com/yakwu/orca-feishu-bots --json
 # 如需固定版本：orca plugin install yakwu/orca-feishu-bots@v0.1.0 --json
 
-# 2) 核对权限无误后，执行 Orca 输出的 --approve 命令完成授权安装：
-# orca plugin install yakwu/orca-feishu-bots --approve <fingerprint> --json
+# 2) 核对权限列表（storage:own / secrets:own / settings:own / notifications:show）后，
+#    执行 Orca 输出的 --approve 命令完成授权安装：
+# orca plugin install https://github.com/yakwu/orca-feishu-bots --approve <fingerprint> --json
 ```
 
-### 方式三：本地开发加载
+> 收录到 Orca 社区插件市场后，也可直接在 **Settings → Plugins** 搜索 `yakwu.feishu-bots` 或运行 `orca plugin install yakwu.feishu-bots --json` 安装。
+
+### 方式 B：本地开发加载
 
 ```bash
 git clone https://github.com/yakwu/orca-feishu-bots.git
-cd orca-feishu-bots
+orca plugin inspect ./orca-feishu-bots --json
+orca plugin dev load ./orca-feishu-bots --json
+# 核对指纹与权限无误后，再按提示附带 --approve <fingerprint> 加载
+```
 
-# 安装开发依赖并生成 Orca 插件类型
+如需在本机做二次开发与类型检查：
+
+```bash
+cd orca-feishu-bots
 bun install
 orca plugin types .
-
-# 在 Orca 中加载开发版插件（首次加载同样会提示审批指纹）
-orca plugin dev load .
 ```
+
+### 方式 C：一键交互式安装脚本（备选）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yakwu/orca-feishu-bots/main/scripts/install.sh | bash
+# 指定版本：
+# curl -fsSL https://raw.githubusercontent.com/yakwu/orca-feishu-bots/v0.1.0/scripts/install.sh | bash -s -- --ref v0.1.0
+```
+
+脚本会先展示插件请求的 4 项最小权限与审批指纹，等待确认后再执行 `--approve` 授权安装。
 
 ### 升级与卸载
 
