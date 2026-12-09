@@ -1,13 +1,10 @@
-// Bounded persistent store backed by Orca `storage:own` (200 KiB value ceiling with automatic
-// double-buffered paging, serialized mutation queue, and native multi-bot storage layout).
+// Bounded persistent store backed by Orca `storage:own` (200 KiB single-key ceiling with
+// double-buffered atomic paging, per-bot dedupe partitioning, sharded bindings/history,
+// incremental byte accounting, O(1) LRU eviction, and 80ms write-behind coalescing).
 import type { JsonValue } from 'orca/host'
 import { CARD_TEXT_LIMITS, truncateRunes } from '../feishu/cards'
-import type {
-  BotProfile,
-  BridgeRequestRecord,
-  ConversationBinding,
-  OwnerPairingState
-} from '../types'
+import type { BotProfile, BridgeRequestRecord, ConversationBinding, OwnerPairingState } from '../types'
+import { createSerialQueue, isPlainObject, unrefTimer } from './utils'
 
 export interface KeyValueStorage {
   get(key: string): Promise<JsonValue | null>
@@ -32,24 +29,49 @@ export const STORAGE_KEYS = {
 
 // Orca rejects individual storage values above 262,144 bytes; leave safe headroom.
 export const STORAGE_VALUE_BYTES = 200_000
-const MAX_DEDUPE_ENTRIES = 1000
+const MAX_DEDUPE_PER_BOT = 250
 const MAX_BINDING_ENTRIES = 500
 const MAX_REQUEST_RECORDS = 200
 const MIN_HISTORY_SLOTS = 50
+const SHARD_COUNT = 16
+const COALESCE_WINDOW_MS = 80
 const EMPTY_OWNER_STATE: Readonly<OwnerPairingState> = Object.freeze({})
 
-const encoder = new TextEncoder()
-
-export function serializedBytes(value: unknown): number {
-  return encoder.encode(JSON.stringify(value)).length
+function utf8ByteLength(str: string): number {
+  let bytes = 0
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) { bytes += 4; i++ }
+    else bytes += 3
+  }
+  return bytes
 }
 
-export async function writeBoundedValue(storage: KeyValueStorage, key: string, value: unknown): Promise<void> {
-  const json = JSON.stringify(value)
-  if (encoder.encode(json).length > STORAGE_VALUE_BYTES) {
-    throw new Error(`Storage budget exceeded for ${key}`)
-  }
-  await storage.set(key, JSON.parse(json) as JsonValue)
+export const serializedBytes = (value: unknown): number => utf8ByteLength(JSON.stringify(value))
+
+const cloneBinding = (b: ConversationBinding): ConversationBinding => ({ ...b })
+const cloneRequest = (r: BridgeRequestRecord): BridgeRequestRecord => ({
+  ...r,
+  ...(r.ownerDm ? { ownerDm: { ...r.ownerDm } } : {}),
+  progressHistory: r.progressHistory.length ? r.progressHistory.map((e) => ({ ...e })) : []
+})
+
+export async function writeBoundedValue(
+  storage: KeyValueStorage,
+  key: string,
+  value: unknown,
+  knownBytes?: number
+): Promise<void> {
+  if ((knownBytes ?? serializedBytes(value)) > STORAGE_VALUE_BYTES) throw new Error(`Storage budget exceeded for ${key}`)
+  await storage.set(key, value as JsonValue)
+}
+
+function shardOf(key: string): number {
+  let h = 2166136261
+  for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619)
+  return (h >>> 0) & (SHARD_COUNT - 1)
 }
 
 /** Keeps an array in one key when it fits; otherwise writes pages into an inactive slot before flipping root. */
@@ -78,22 +100,20 @@ export class BoundedCollection {
     try {
       const keys = (await this.storage.keys?.()) ?? []
       await this.removePages(keys.filter((k) => k.startsWith(this.pagePrefix) && !this.activePages.includes(k)))
-    } catch {
-      // Optional orphan cleanup.
-    }
+    } catch { /* optional orphan cleanup */ }
     return records
   }
 
-  async save(records: readonly unknown[]): Promise<void> {
+  async save(records: readonly unknown[], knownBytes?: number): Promise<void> {
     const previousPages = this.activePages
-    if (serializedBytes(records) <= STORAGE_VALUE_BYTES) {
-      await writeBoundedValue(this.storage, this.key, records)
+    const totalBytes = knownBytes ?? serializedBytes(records)
+    if (totalBytes <= STORAGE_VALUE_BYTES) {
+      await this.storage.set(this.key, records as JsonValue)
       this.activePages = []
     } else {
       const slot = previousPages[0]?.startsWith(`${this.pagePrefix}0:`) ? 1 : 0
       const nextPages: string[] = []
-      let page: unknown[] = []
-      let bytes = 2
+      let page: unknown[] = [], bytes = 2
       const flushPage = async () => {
         const pageKey = `${this.pagePrefix}${slot}:${nextPages.length}`
         nextPages.push(pageKey)
@@ -104,8 +124,7 @@ export class BoundedCollection {
           const size = serializedBytes(record)
           if (page.length > 0 && bytes + size + 1 > STORAGE_VALUE_BYTES) {
             await flushPage()
-            page = []
-            bytes = 2
+            page = []; bytes = 2
           }
           bytes += size + (page.length ? 1 : 0)
           page.push(record)
@@ -121,52 +140,23 @@ export class BoundedCollection {
     await this.removePages(previousPages)
   }
 
-  private get pagePrefix(): string {
-    return `${this.key}:page:`
-  }
-
+  private get pagePrefix(): string { return `${this.key}:page:` }
   private async removePages(keys: string[]): Promise<void> {
-    await Promise.allSettled(keys.map(async (k) => this.storage.delete(k)))
+    if (keys.length) await Promise.allSettled(keys.map((k) => this.storage.delete(k)))
   }
 }
 
-interface DedupeEntry {
-  key: string
-  seenAt: number
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-export function dedupeKey(botId: string, messageId: string): string {
-  return `${botId}:${messageId}`
-}
-
-function prune<T>(items: T[], oldestFirst: T[], maxEntries: number): T[] {
-  const kept = new Map(items.map((item) => [item, serializedBytes(item) + 1]))
-  let bytes = 1
-  for (const size of kept.values()) bytes += size
-  for (const item of oldestFirst) {
-    if (kept.size <= maxEntries && bytes <= STORAGE_VALUE_BYTES) break
-    bytes -= kept.get(item)!
-    kept.delete(item)
-  }
-  return Array.from(kept.keys())
-}
+export const dedupeKey = (botId: string, messageId: string): string => `${botId}:${messageId}`
 
 function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
   const posted = record.status === 'posted'
   const preview = (text: string | undefined, limit: number): string | undefined =>
     text === undefined ? undefined : truncateRunes(text.trim(), limit)
-  const progressHistory =
-    !record.outcome && !posted
-      ? (record.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries).map((entry) => ({
-          at: entry.at,
-          stage: preview(entry.stage, CARD_TEXT_LIMITS.progressStage),
-          text: preview(entry.text, CARD_TEXT_LIMITS.progressText) ?? ''
-        }))
-      : []
+  const progressHistory = !record.outcome && !posted
+    ? (record.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries).map((e) => ({
+        at: e.at, stage: preview(e.stage, CARD_TEXT_LIMITS.progressStage), text: preview(e.text, CARD_TEXT_LIMITS.progressText) ?? ''
+      }))
+    : []
   return {
     ...record,
     rawText: posted ? '' : (preview(record.rawText, CARD_TEXT_LIMITS.prompt) ?? ''),
@@ -178,109 +168,329 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
   }
 }
 
+interface DedupeBucket {
+  entries: Map<string, number> // messageId -> seenAt (insertion order = oldest first)
+  bytes: number
+}
+
 export class BridgeStore {
-  private readonly bindings: BoundedCollection
-  private readonly requests: BoundedCollection
+  private readonly legacyBindings: BoundedCollection
+  private readonly legacyRequests: BoundedCollection
+  private readonly activeRequestsCol: BoundedCollection
+  private readonly bindingCols = new Map<number, BoundedCollection>()
+  private readonly historyCols = new Map<number, BoundedCollection>()
+
   private loading?: Promise<void>
   private botsMap = new Map<string, BotProfile>()
   private ownersMap = new Map<string, OwnerPairingState>()
-  private dedupeMap = new Map<string, number>()
-  private bindingsMap = new Map<string, ConversationBinding>()
+  private dedupeByBot = new Map<string, DedupeBucket>()
+  private persistedDedupeBots = new Set<string>()
+  private totalDedupeCount = 0
+
+  private bindingsMap = new Map<string, ConversationBinding>() // insertion order = LRU (oldest first)
+  private bindingBytes = new Map<string, number>()
+  private bindingShardBytes = new Array<number>(SHARD_COUNT).fill(2)
+  private bindingShards = Array.from({ length: SHARD_COUNT }, () => new Set<string>())
+  private persistedBindingShards = new Set<number>()
+  private activeBindingRefs = new Map<string, number>()
+
   private requestsMap = new Map<string, BridgeRequestRecord>()
+  private requestBytes = new Map<string, number>()
+  private totalRequestBytes = 0
+  private activeRequestIds = new Set<string>()
+  private postedOrder = new Map<string, number>() // requestId -> postedAt (oldest first)
+  private historyShards = Array.from({ length: SHARD_COUNT }, () => new Set<string>())
+  private persistedHistoryShards = new Set<number>()
   private messageRequestKeys = new Set<string>()
   private setupState: PersistedSetupState = {}
-  private writeChain: Promise<unknown> = Promise.resolve()
+
+  private readonly enqueue = createSerialQueue()
+  private flushTimer: ReturnType<typeof setTimeout> | null = null
+  private dirtyDedupeBots = new Set<string>()
+  private dirtyBindingShards = new Set<number>()
+  private dirtyHistoryShards = new Set<number>()
+  private dirtyActive = false
+  private dirtyDedupeRoot = false
+  private dirtyBindingsRoot = false
+  private dirtyRequestsRoot = false
+  private requestsRootIsV2 = false
 
   constructor(private readonly storage: KeyValueStorage) {
-    this.bindings = new BoundedCollection(storage, STORAGE_KEYS.bindings)
-    this.requests = new BoundedCollection(storage, STORAGE_KEYS.requests)
+    this.legacyBindings = new BoundedCollection(storage, STORAGE_KEYS.bindings)
+    this.legacyRequests = new BoundedCollection(storage, STORAGE_KEYS.requests)
+    this.activeRequestsCol = new BoundedCollection(storage, `${STORAGE_KEYS.requests}:active`)
   }
 
-  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.writeChain.then(fn, fn)
-    this.writeChain = next.then(
-      () => undefined,
-      () => undefined
-    )
-    return next
+  private bindingCol(shard: number): BoundedCollection {
+    let col = this.bindingCols.get(shard)
+    if (!col) { col = new BoundedCollection(this.storage, `${STORAGE_KEYS.bindings}:s:${shard}`); this.bindingCols.set(shard, col) }
+    return col
   }
+
+  private historyCol(shard: number): BoundedCollection {
+    let col = this.historyCols.get(shard)
+    if (!col) { col = new BoundedCollection(this.storage, `${STORAGE_KEYS.requests}:h:${shard}`); this.historyCols.set(shard, col) }
+    return col
+  }
+
+  private dedupeBotKey(botId: string): string { return `${STORAGE_KEYS.dedupe}:b:${botId}` }
 
   load(): Promise<void> {
-    this.loading ??= this.loadState().catch((err) => {
-      this.loading = undefined
-      throw err
-    })
+    this.loading ??= this.loadState().catch((err) => { this.loading = undefined; throw err })
     return this.loading
   }
 
   private async loadState(): Promise<void> {
-    const [rawBots, rawOwners, rawDedupe, rawBindings, rawRequests, rawSetup] = await Promise.all([
+    const [rawBots, rawOwners, rawDedupeRoot, rawBindingsRoot, rawRequestsRoot, rawSetup] = await Promise.all([
       this.storage.get(STORAGE_KEYS.bots),
       this.storage.get(STORAGE_KEYS.owners),
       this.storage.get(STORAGE_KEYS.dedupe),
-      this.bindings.load(),
-      this.requests.load(),
+      this.storage.get(STORAGE_KEYS.bindings),
+      this.storage.get(STORAGE_KEYS.requests),
       this.storage.get(STORAGE_KEYS.setup)
     ])
 
+    this.dirtyDedupeBots.clear(); this.dirtyBindingShards.clear(); this.dirtyHistoryShards.clear()
+    this.dirtyActive = false; this.dirtyDedupeRoot = false; this.dirtyBindingsRoot = false; this.dirtyRequestsRoot = false
+    this.requestsRootIsV2 = false
+
     this.botsMap.clear()
     if (Array.isArray(rawBots)) {
-      for (const item of rawBots) {
-        if (isObject(item) && typeof item.id === 'string' && item.id) {
-          this.botsMap.set(item.id, item as unknown as BotProfile)
-        }
-      }
+      for (const item of rawBots) if (isPlainObject(item) && typeof item.id === 'string' && item.id) this.botsMap.set(item.id, item as unknown as BotProfile)
     }
 
     this.ownersMap.clear()
-    if (isObject(rawOwners)) {
-      for (const [botId, val] of Object.entries(rawOwners)) {
-        if (botId && isObject(val)) {
-          this.ownersMap.set(botId, val as unknown as OwnerPairingState)
+    if (isPlainObject(rawOwners)) {
+      for (const [botId, val] of Object.entries(rawOwners)) if (botId && isPlainObject(val)) this.ownersMap.set(botId, val as unknown as OwnerPairingState)
+    }
+
+    // Load dedupe (v2 per-bot partitioned OR legacy v1 flat array)
+    this.dedupeByBot.clear(); this.persistedDedupeBots.clear(); this.totalDedupeCount = 0
+    if (isPlainObject(rawDedupeRoot) && rawDedupeRoot.v === 2 && Array.isArray(rawDedupeRoot.bots)) {
+      const botIds = rawDedupeRoot.bots.filter((b): b is string => typeof b === 'string' && b.length > 0)
+      const buckets = await Promise.all(botIds.map((id) => this.storage.get(this.dedupeBotKey(id))))
+      for (let i = 0; i < botIds.length; i++) {
+        const botId = botIds[i], raw = buckets[i]
+        this.persistedDedupeBots.add(botId)
+        if (!Array.isArray(raw)) continue
+        const bucket: DedupeBucket = { entries: new Map(), bytes: 2 }
+        for (const row of raw) {
+          if (Array.isArray(row) && typeof row[0] === 'string' && typeof row[1] === 'number') {
+            bucket.entries.set(row[0], row[1])
+            bucket.bytes += serializedBytes(row) + 1
+          }
         }
+        if (bucket.entries.size) { this.dedupeByBot.set(botId, bucket); this.totalDedupeCount += bucket.entries.size }
+      }
+    } else if (Array.isArray(rawDedupeRoot)) {
+      const sorted = rawDedupeRoot
+        .filter((e): e is { key: string; seenAt: number } => isPlainObject(e) && typeof e.key === 'string' && typeof e.seenAt === 'number')
+        .sort((a, b) => a.seenAt - b.seenAt)
+      for (const { key, seenAt } of sorted) {
+        const idx = key.indexOf(':')
+        if (idx <= 0) continue
+        this.insertDedupeInMemory(key.slice(0, idx), key.slice(idx + 1), seenAt)
+      }
+      for (const botId of this.dedupeByBot.keys()) this.dirtyDedupeBots.add(botId)
+      if (this.dedupeByBot.size > 0) this.dirtyDedupeRoot = true
+    }
+
+    // Load bindings (v2 16-shard OR legacy v1 BoundedCollection / plain array)
+    this.bindingsMap.clear(); this.bindingBytes.clear(); this.bindingShardBytes.fill(2); this.persistedBindingShards.clear()
+    for (const s of this.bindingShards) s.clear()
+    let loadedBindings: JsonValue[] = []
+    let isV2Bindings = false
+    if (isPlainObject(rawBindingsRoot) && rawBindingsRoot.v === 2 && Array.isArray(rawBindingsRoot.shards)) {
+      isV2Bindings = true
+      const shards = rawBindingsRoot.shards.filter((n): n is number => typeof n === 'number' && n >= 0 && n < SHARD_COUNT)
+      for (const s of shards) this.persistedBindingShards.add(s)
+      const parts = await Promise.all(shards.map((s) => this.bindingCol(s).load()))
+      for (const p of parts) loadedBindings.push(...p)
+    } else {
+      loadedBindings = await this.legacyBindings.load()
+    }
+    const validBindings = loadedBindings
+      .filter((x): x is JsonValue & ConversationBinding => isPlainObject(x) && typeof x.conversationKey === 'string')
+      .sort((a, b) => a.updatedAt - b.updatedAt)
+    for (const b of validBindings) {
+      const s = shardOf(b.conversationKey), sz = serializedBytes(b) + 1
+      this.bindingsMap.set(b.conversationKey, b)
+      this.bindingBytes.set(b.conversationKey, sz)
+      this.bindingShardBytes[s] += sz
+      this.bindingShards[s].add(b.conversationKey)
+      if (!isV2Bindings) this.dirtyBindingShards.add(s)
+    }
+    if (!isV2Bindings && validBindings.length > 0) this.dirtyBindingsRoot = true
+
+    // Load requests (v2 active + 16 history shards OR legacy v1 BoundedCollection)
+    this.requestsMap.clear(); this.requestBytes.clear(); this.totalRequestBytes = 0
+    this.activeRequestIds.clear(); this.postedOrder.clear(); this.activeBindingRefs.clear(); this.messageRequestKeys.clear()
+    this.persistedHistoryShards.clear()
+    for (const s of this.historyShards) s.clear()
+    let loadedRequests: JsonValue[] = []
+    let isV2Requests = false
+    if (isPlainObject(rawRequestsRoot) && rawRequestsRoot.v === 2 && Array.isArray(rawRequestsRoot.shards)) {
+      isV2Requests = true
+      this.requestsRootIsV2 = true
+      const shards = rawRequestsRoot.shards.filter((n): n is number => typeof n === 'number' && n >= 0 && n < SHARD_COUNT)
+      for (const s of shards) this.persistedHistoryShards.add(s)
+      const [activeItems, ...histParts] = await Promise.all([this.activeRequestsCol.load(), ...shards.map((s) => this.historyCol(s).load())])
+      loadedRequests.push(...activeItems)
+      for (const p of histParts) loadedRequests.push(...p)
+    } else {
+      loadedRequests = await this.legacyRequests.load()
+    }
+    const validReqs = loadedRequests
+      .filter((x): x is JsonValue & BridgeRequestRecord => isPlainObject(x) && typeof x.requestId === 'string')
+      .map((x) => compactRequest(x))
+    const postedReqs: BridgeRequestRecord[] = []
+    for (const r of validReqs) {
+      if (r.status === 'posted') postedReqs.push(r)
+      else this.indexRequestInMemory(r, !isV2Requests)
+    }
+    postedReqs.sort((a, b) => (a.postedAt ?? a.createdAt) - (b.postedAt ?? b.createdAt))
+    for (const r of postedReqs) this.indexRequestInMemory(r, !isV2Requests)
+    if (!isV2Requests && validReqs.length > 0) this.dirtyRequestsRoot = true
+
+    this.setupState = isPlainObject(rawSetup) && typeof rawSetup.mcpLastSeenAt === 'number' ? { mcpLastSeenAt: rawSetup.mcpLastSeenAt } : {}
+  }
+
+  // --- Write-Behind Coalescing & Flush ---
+
+  private scheduleFlush(): void {
+    if (this.flushTimer) return
+    this.flushTimer = unrefTimer(setTimeout(() => {
+      this.flushTimer = null
+      void this.flush().catch(() => undefined)
+    }, COALESCE_WINDOW_MS))
+  }
+
+  private cancelFlushTimer(): void {
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null }
+  }
+
+  flush(): Promise<void> {
+    this.cancelFlushTimer()
+    return this.enqueue(() => this.flushLocked())
+  }
+
+  private collectNonEmptyShards(shards: readonly Set<string>[], persisted: ReadonlySet<number>): number[] {
+    const out = new Set<number>(persisted)
+    for (let s = 0; s < shards.length; s++) if (shards[s].size > 0) out.add(s)
+    return Array.from(out)
+  }
+
+  private async flushDedupeAll(): Promise<void> {
+    if (this.dirtyDedupeBots.size) {
+      const ops: Promise<void>[] = []
+      for (const botId of Array.from(this.dirtyDedupeBots)) {
+        const bucket = this.dedupeByBot.get(botId)
+        const tuples = bucket ? Array.from(bucket.entries.entries()) : []
+        ops.push(
+          writeBoundedValue(this.storage, this.dedupeBotKey(botId), tuples, bucket?.bytes ?? 2).then(() => {
+            this.dirtyDedupeBots.delete(botId)
+            if (!this.persistedDedupeBots.has(botId)) this.dirtyDedupeRoot = true
+          })
+        )
+      }
+      await Promise.all(ops)
+    }
+    if (this.dirtyDedupeRoot && this.dirtyDedupeBots.size === 0) {
+      const nextBots = Array.from(this.dedupeByBot.keys())
+      await writeBoundedValue(this.storage, STORAGE_KEYS.dedupe, { v: 2, bots: nextBots })
+      this.persistedDedupeBots = new Set(nextBots)
+      this.dirtyDedupeRoot = false
+    }
+  }
+
+  private async flushLocked(): Promise<void> {
+    const ops: Promise<void>[] = []
+
+    if (this.dirtyDedupeBots.size) {
+      for (const botId of Array.from(this.dirtyDedupeBots)) {
+        const bucket = this.dedupeByBot.get(botId)
+        const tuples = bucket ? Array.from(bucket.entries.entries()) : []
+        ops.push(
+          writeBoundedValue(this.storage, this.dedupeBotKey(botId), tuples, bucket?.bytes ?? 2).then(() => {
+            this.dirtyDedupeBots.delete(botId)
+            if (!this.persistedDedupeBots.has(botId)) this.dirtyDedupeRoot = true
+          })
+        )
       }
     }
 
-    this.dedupeMap.clear()
-    if (Array.isArray(rawDedupe)) {
-      for (const item of rawDedupe) {
-        if (isObject(item) && typeof item.key === 'string' && typeof item.seenAt === 'number') {
-          this.dedupeMap.set(item.key, item.seenAt)
+    if (this.dirtyBindingShards.size) {
+      for (const s of Array.from(this.dirtyBindingShards)) {
+        const items: ConversationBinding[] = []
+        for (const k of this.bindingShards[s]) { const b = this.bindingsMap.get(k); if (b) items.push(b) }
+        ops.push(
+          this.bindingCol(s).save(items, this.bindingShardBytes[s]).then(() => {
+            this.dirtyBindingShards.delete(s)
+            if (!this.persistedBindingShards.has(s)) this.dirtyBindingsRoot = true
+          })
+        )
+      }
+    }
+
+    if (this.dirtyActive) {
+      const activeItems: BridgeRequestRecord[] = []
+      let activeBytes = 2
+      for (const id of this.activeRequestIds) {
+        const r = this.requestsMap.get(id)
+        if (r) { activeItems.push(r); activeBytes += (this.requestBytes.get(id) ?? serializedBytes(r)) + 1 }
+      }
+      ops.push(this.activeRequestsCol.save(activeItems, activeBytes).then(() => { this.dirtyActive = false }))
+    }
+
+    if (this.dirtyHistoryShards.size) {
+      for (const s of Array.from(this.dirtyHistoryShards)) {
+        const items: BridgeRequestRecord[] = []
+        let bytes = 2
+        for (const id of this.historyShards[s]) {
+          const r = this.requestsMap.get(id)
+          if (r) { items.push(r); bytes += (this.requestBytes.get(id) ?? serializedBytes(r)) + 1 }
         }
+        ops.push(
+          this.historyCol(s).save(items, bytes).then(() => {
+            this.dirtyHistoryShards.delete(s)
+            if (!this.persistedHistoryShards.has(s)) this.dirtyRequestsRoot = true
+          })
+        )
       }
     }
 
-    this.bindingsMap.clear()
-    for (const item of rawBindings) {
-      if (isObject(item) && typeof item.conversationKey === 'string') {
-        this.bindingsMap.set(item.conversationKey, item as unknown as ConversationBinding)
-      }
-    }
+    if (ops.length) await Promise.all(ops)
 
-    this.requestsMap.clear()
-    this.messageRequestKeys.clear()
-    for (const item of rawRequests) {
-      if (isObject(item) && typeof item.requestId === 'string') {
-        const compacted = compactRequest(item as unknown as BridgeRequestRecord)
-        this.requestsMap.set(item.requestId, compacted)
-        if (compacted.botId && compacted.messageId) {
-          this.messageRequestKeys.add(dedupeKey(compacted.botId, compacted.messageId))
-        }
-      }
+    const rootOps: Promise<void>[] = []
+    if (this.dirtyDedupeRoot && this.dirtyDedupeBots.size === 0) {
+      const nextBots = Array.from(this.dedupeByBot.keys())
+      rootOps.push(writeBoundedValue(this.storage, STORAGE_KEYS.dedupe, { v: 2, bots: nextBots }).then(() => {
+        this.persistedDedupeBots = new Set(nextBots)
+        this.dirtyDedupeRoot = false
+      }))
     }
-
-    this.setupState =
-      isObject(rawSetup) && typeof rawSetup.mcpLastSeenAt === 'number'
-        ? { mcpLastSeenAt: rawSetup.mcpLastSeenAt }
-        : {}
+    if (this.dirtyBindingsRoot && this.dirtyBindingShards.size === 0) {
+      const nextShards = this.collectNonEmptyShards(this.bindingShards, this.persistedBindingShards)
+      rootOps.push(writeBoundedValue(this.storage, STORAGE_KEYS.bindings, { v: 2, shards: nextShards }).then(() => {
+        for (const s of nextShards) this.persistedBindingShards.add(s)
+        this.dirtyBindingsRoot = false
+      }))
+    }
+    if (this.dirtyRequestsRoot && this.dirtyHistoryShards.size === 0 && !this.dirtyActive) {
+      const nextShards = this.collectNonEmptyShards(this.historyShards, this.persistedHistoryShards)
+      rootOps.push(writeBoundedValue(this.storage, STORAGE_KEYS.requests, { v: 2, shards: nextShards }).then(() => {
+        for (const s of nextShards) this.persistedHistoryShards.add(s)
+        this.dirtyRequestsRoot = false
+        this.requestsRootIsV2 = true
+      }))
+    }
+    if (rootOps.length) await Promise.all(rootOps)
   }
 
   // --- Bot Profiles ---
 
   listBots(): BotProfile[] {
-    return Array.from(this.botsMap.values())
-      .sort((a, b) => a.createdAt - b.createdAt)
-      .map((b) => structuredClone(b))
+    return Array.from(this.botsMap.values()).sort((a, b) => a.createdAt - b.createdAt).map((b) => structuredClone(b))
   }
 
   getBot(botId: string): BotProfile | undefined {
@@ -291,8 +501,7 @@ export class BridgeStore {
   async saveBot(profile: BotProfile): Promise<BotProfile> {
     return this.enqueue(async () => {
       await this.load()
-      const next = new Map(this.botsMap)
-      const copy = structuredClone(profile)
+      const next = new Map(this.botsMap), copy = structuredClone(profile)
       next.set(copy.id, copy)
       await writeBoundedValue(this.storage, STORAGE_KEYS.bots, Array.from(next.values()))
       this.botsMap = next
@@ -308,12 +517,21 @@ export class BridgeStore {
       nextBots.delete(botId)
       await writeBoundedValue(this.storage, STORAGE_KEYS.bots, Array.from(nextBots.values()))
       this.botsMap = nextBots
-
       if (this.ownersMap.has(botId)) {
         const nextOwners = new Map(this.ownersMap)
         nextOwners.delete(botId)
         await writeBoundedValue(this.storage, STORAGE_KEYS.owners, Object.fromEntries(nextOwners))
         this.ownersMap = nextOwners
+      }
+      const bucket = this.dedupeByBot.get(botId)
+      if (bucket) { this.totalDedupeCount -= bucket.entries.size; this.dedupeByBot.delete(botId) }
+      this.dirtyDedupeBots.delete(botId)
+      if (this.persistedDedupeBots.has(botId)) {
+        await this.storage.delete(this.dedupeBotKey(botId)).catch(() => undefined)
+        this.dirtyDedupeRoot = true
+        await this.flushDedupeAll().catch(() => undefined)
+      } else if (bucket && this.dirtyDedupeRoot) {
+        await this.flushDedupeAll().catch(() => undefined)
       }
       return true
     })
@@ -326,7 +544,6 @@ export class BridgeStore {
     return state ? structuredClone(state) : {}
   }
 
-  /** Read-only view for snapshot projection without redundant cloning. */
   peekOwnerState(botId: string): Readonly<OwnerPairingState> {
     return this.ownersMap.get(botId) ?? EMPTY_OWNER_STATE
   }
@@ -334,8 +551,7 @@ export class BridgeStore {
   async saveOwnerState(botId: string, nextState: OwnerPairingState): Promise<OwnerPairingState> {
     return this.enqueue(async () => {
       await this.load()
-      const next = new Map(this.ownersMap)
-      const copy = structuredClone(nextState)
+      const next = new Map(this.ownersMap), copy = structuredClone(nextState)
       next.set(botId, copy)
       await writeBoundedValue(this.storage, STORAGE_KEYS.owners, Object.fromEntries(next))
       this.ownersMap = next
@@ -345,9 +561,7 @@ export class BridgeStore {
 
   // --- Setup ---
 
-  getSetupState(): PersistedSetupState {
-    return { ...this.setupState }
-  }
+  getSetupState(): PersistedSetupState { return { ...this.setupState } }
 
   async recordMcpSeen(at: number): Promise<void> {
     return this.enqueue(async () => {
@@ -359,69 +573,91 @@ export class BridgeStore {
     })
   }
 
-  // --- Deduplication ---
+  // --- Deduplication (per-bot partitioned, O(1) FIFO eviction, incremental byte ledger) ---
+
+  private insertDedupeInMemory(botId: string, messageId: string, seenAt: number): boolean {
+    let bucket = this.dedupeByBot.get(botId)
+    if (!bucket) { bucket = { entries: new Map(), bytes: 2 }; this.dedupeByBot.set(botId, bucket) }
+    if (bucket.entries.has(messageId)) return false
+    const entrySize = serializedBytes([messageId, seenAt]) + 1
+    bucket.entries.set(messageId, seenAt)
+    bucket.bytes += entrySize
+    this.totalDedupeCount++
+    while (bucket.entries.size > MAX_DEDUPE_PER_BOT || bucket.bytes > STORAGE_VALUE_BYTES) {
+      const oldestKey = bucket.entries.keys().next().value
+      if (oldestKey === undefined || oldestKey === messageId) break
+      const oldestAt = bucket.entries.get(oldestKey)!
+      bucket.entries.delete(oldestKey)
+      bucket.bytes -= serializedBytes([oldestKey, oldestAt]) + 1
+      this.totalDedupeCount--
+    }
+    return true
+  }
 
   async claimMessageId(botId: string, messageId: string, now: number): Promise<boolean> {
-    const key = dedupeKey(botId, messageId)
     return this.enqueue(async () => {
       await this.load()
-      if (this.dedupeMap.has(key)) return false
-      const next = new Map(this.dedupeMap)
-      next.set(key, now)
-      await this.commitDedupe(next, key)
+      if (!this.insertDedupeInMemory(botId, messageId, now)) return false
+      this.dirtyDedupeBots.add(botId)
+      if (!this.persistedDedupeBots.has(botId)) this.dirtyDedupeRoot = true
+      await this.flushSingleDedupeBot(botId)
       return true
     })
   }
 
+  private async flushSingleDedupeBot(botId: string): Promise<void> {
+    if (this.dirtyDedupeBots.size > 1 || (this.dirtyDedupeBots.size === 1 && !this.dirtyDedupeBots.has(botId))) {
+      await this.flushDedupeAll()
+      return
+    }
+    const bucket = this.dedupeByBot.get(botId)
+    const tuples = bucket ? Array.from(bucket.entries.entries()) : []
+    await writeBoundedValue(this.storage, this.dedupeBotKey(botId), tuples, bucket?.bytes ?? 2)
+    this.dirtyDedupeBots.delete(botId)
+    if (!this.persistedDedupeBots.has(botId) || this.dirtyDedupeRoot) {
+      const nextBots = Array.from(this.dedupeByBot.keys())
+      await writeBoundedValue(this.storage, STORAGE_KEYS.dedupe, { v: 2, bots: nextBots })
+      this.persistedDedupeBots = new Set(nextBots)
+      this.dirtyDedupeRoot = false
+    }
+  }
+
   async releaseMessageId(botId: string, messageId: string): Promise<void> {
-    const key = dedupeKey(botId, messageId)
     return this.enqueue(async () => {
       await this.load()
-      if (!this.dedupeMap.has(key)) return
-      const next = new Map(this.dedupeMap)
-      next.delete(key)
-      await this.commitDedupe(next)
+      const bucket = this.dedupeByBot.get(botId)
+      const seenAt = bucket?.entries.get(messageId)
+      if (!bucket || seenAt === undefined) return
+      bucket.entries.delete(messageId)
+      bucket.bytes -= serializedBytes([messageId, seenAt]) + 1
+      this.totalDedupeCount--
+      this.dirtyDedupeBots.add(botId)
+      await this.flushSingleDedupeBot(botId)
     })
   }
 
-  private async commitDedupe(next: Map<string, number>, claimedKey?: string): Promise<void> {
-    const entries: DedupeEntry[] = Array.from(next, ([key, seenAt]) => ({ key, seenAt }))
-    const oldest = entries.filter((e) => e.key !== claimedKey).sort((a, b) => a.seenAt - b.seenAt)
-    const kept = prune(entries, oldest, MAX_DEDUPE_ENTRIES)
-    await writeBoundedValue(this.storage, STORAGE_KEYS.dedupe, kept)
-    this.dedupeMap = new Map(kept.map((e) => [e.key, e.seenAt]))
-  }
+  hasMessageId = (botId: string, messageId: string): boolean => Boolean(this.dedupeByBot.get(botId)?.entries.has(messageId))
+  dedupeCount = (): number => this.totalDedupeCount
 
-  hasMessageId(botId: string, messageId: string): boolean {
-    return this.dedupeMap.has(dedupeKey(botId, messageId))
-  }
-
-  dedupeCount(): number {
-    return this.dedupeMap.size
-  }
-
-  // --- Conversation Bindings ---
+  // --- Conversation Bindings (16 shards, O(1) LRU eviction, write-behind coalesced) ---
 
   getBinding(conversationKey: string): ConversationBinding | undefined {
     const b = this.bindingsMap.get(conversationKey)
-    return b ? structuredClone(b) : undefined
+    return b ? cloneBinding(b) : undefined
   }
 
   listBindings(): ConversationBinding[] {
-    return Array.from(this.bindingsMap.values())
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map((item) => structuredClone(item))
+    return Array.from(this.bindingsMap.values()).sort((a, b) => b.updatedAt - a.updatedAt).map(cloneBinding)
   }
 
-  bindingCount(): number {
-    return this.bindingsMap.size
-  }
+  bindingCount = (): number => this.bindingsMap.size
 
   async upsertBinding(binding: ConversationBinding): Promise<ConversationBinding> {
     return this.enqueue(async () => {
       await this.load()
-      await this.commitBinding(structuredClone(binding))
-      return structuredClone(binding)
+      this.applyBindingInMemory(cloneBinding(binding))
+      this.scheduleFlush()
+      return cloneBinding(binding)
     })
   }
 
@@ -430,88 +666,136 @@ export class BridgeStore {
       await this.load()
       const binding = this.bindingsMap.get(conversationKey)
       if (binding && updatedAt > binding.updatedAt) {
-        await this.commitBinding({ ...binding, updatedAt })
+        this.applyBindingInMemory({ ...binding, updatedAt })
+        this.scheduleFlush()
       }
     })
   }
 
-  private async commitBinding(binding: ConversationBinding): Promise<void> {
-    const next = new Map(this.bindingsMap)
-    next.set(binding.conversationKey, binding)
-    if (next.size > MAX_BINDING_ENTRIES) {
-      const active = new Set([binding.conversationKey])
-      for (const req of this.requestsMap.values()) {
-        if (req.status !== 'posted') active.add(req.conversationKey)
+  private applyBindingInMemory(binding: ConversationBinding): void {
+    const key = binding.conversationKey
+    const shard = shardOf(key)
+    const prevSz = this.bindingBytes.get(key) ?? 0
+    const nextSz = serializedBytes(binding) + 1
+    this.bindingShardBytes[shard] += nextSz - prevSz
+    this.bindingBytes.set(key, nextSz)
+    this.bindingsMap.delete(key)
+    this.bindingsMap.set(key, binding)
+    this.bindingShards[shard].add(key)
+    this.dirtyBindingShards.add(shard)
+    if (!this.persistedBindingShards.has(shard)) this.dirtyBindingsRoot = true
+
+    if (this.bindingsMap.size > MAX_BINDING_ENTRIES) {
+      let excess = this.bindingsMap.size - MAX_BINDING_ENTRIES
+      for (const candidateKey of this.bindingsMap.keys()) {
+        if (excess <= 0) break
+        if (candidateKey === key || (this.activeBindingRefs.get(candidateKey) ?? 0) > 0) continue
+        this.bindingsMap.delete(candidateKey)
+        const s = shardOf(candidateKey)
+        this.bindingShardBytes[s] -= this.bindingBytes.get(candidateKey) ?? 0
+        this.bindingBytes.delete(candidateKey)
+        this.bindingShards[s].delete(candidateKey)
+        this.dirtyBindingShards.add(s)
+        excess--
       }
-      const oldest = Array.from(next.values())
-        .filter((item) => !active.has(item.conversationKey))
-        .sort((a, b) => a.updatedAt - b.updatedAt)
-        .slice(0, next.size - MAX_BINDING_ENTRIES)
-      for (const item of oldest) next.delete(item.conversationKey)
     }
-    await this.bindings.save(Array.from(next.values()))
-    this.bindingsMap = next
   }
 
-  // --- Requests ---
+  // --- Requests (hot active key + 16 history shards, O(1) eviction, coalesced intermediate writes) ---
 
   getRequest(requestId: string): BridgeRequestRecord | undefined {
     const rec = this.requestsMap.get(requestId)
-    return rec ? structuredClone(rec) : undefined
+    return rec ? cloneRequest(rec) : undefined
   }
 
-  hasRequestForMessage(botId: string, messageId: string): boolean {
-    return this.messageRequestKeys.has(dedupeKey(botId, messageId))
-  }
+  hasRequestForMessage = (botId: string, messageId: string): boolean => this.messageRequestKeys.has(dedupeKey(botId, messageId))
 
   listAllRequests(): BridgeRequestRecord[] {
-    return Array.from(this.requestsMap.values())
-      .sort((a, b) => a.createdAt - b.createdAt)
-      .map((item) => structuredClone(item))
+    return Array.from(this.requestsMap.values()).sort((a, b) => a.createdAt - b.createdAt).map(cloneRequest)
   }
 
   listRequests(limit = MAX_REQUEST_RECORDS): BridgeRequestRecord[] {
-    return Array.from(this.requestsMap.values())
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, limit)
-      .map((item) => structuredClone(item))
+    return Array.from(this.requestsMap.values()).sort((a, b) => b.createdAt - a.createdAt).slice(0, limit).map(cloneRequest)
   }
 
-  /** Read-only recent requests slice for snapshot projection without redundant cloning. */
   peekRequests(limit = MAX_REQUEST_RECORDS): readonly BridgeRequestRecord[] {
-    return Array.from(this.requestsMap.values())
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, limit)
+    return Array.from(this.requestsMap.values()).sort((a, b) => b.createdAt - a.createdAt).slice(0, limit)
   }
 
-  private async commitRequests(next: Map<string, BridgeRequestRecord>): Promise<void> {
-    const records = Array.from(next.values())
-    const history = records
-      .filter((r) => r.status === 'posted')
-      .sort((a, b) => (a.postedAt ?? a.createdAt) - (b.postedAt ?? b.createdAt))
-    const maxEntries = Math.max(MAX_REQUEST_RECORDS, records.length - history.length + MIN_HISTORY_SLOTS)
-    const kept = prune(records, history, maxEntries)
-    await this.requests.save(kept)
-    const nextMap = new Map<string, BridgeRequestRecord>()
-    const nextKeys = new Set<string>()
-    for (const r of kept) {
-      nextMap.set(r.requestId, r)
-      if (r.botId && r.messageId) {
-        nextKeys.add(dedupeKey(r.botId, r.messageId))
+  private adjustActiveBindingRef(conversationKey: string, delta: 1 | -1): void {
+    const next = (this.activeBindingRefs.get(conversationKey) ?? 0) + delta
+    if (next <= 0) this.activeBindingRefs.delete(conversationKey)
+    else this.activeBindingRefs.set(conversationKey, next)
+  }
+
+  private indexRequestInMemory(record: BridgeRequestRecord, markDirty = true): void {
+    const id = record.requestId
+    const prev = this.requestsMap.get(id)
+    const prevBytes = this.requestBytes.get(id) ?? 0
+    const nextBytes = serializedBytes(record) + 1
+    this.totalRequestBytes += nextBytes - prevBytes
+    this.requestBytes.set(id, nextBytes)
+    this.requestsMap.set(id, record)
+    if (record.botId && record.messageId) this.messageRequestKeys.add(dedupeKey(record.botId, record.messageId))
+
+    const wasPosted = prev?.status === 'posted'
+    const isPosted = record.status === 'posted'
+    const shard = shardOf(id)
+    if (isPosted) {
+      if (prev && !wasPosted) {
+        this.activeRequestIds.delete(id)
+        this.adjustActiveBindingRef(prev.conversationKey, -1)
+        if (markDirty) this.dirtyActive = true
+      }
+      this.postedOrder.delete(id)
+      this.postedOrder.set(id, record.postedAt ?? record.createdAt)
+      this.historyShards[shard].add(id)
+      if (markDirty) {
+        this.dirtyHistoryShards.add(shard)
+        if (!this.persistedHistoryShards.has(shard)) this.dirtyRequestsRoot = true
+      }
+    } else {
+      if (!prev || wasPosted) {
+        if (wasPosted) {
+          this.postedOrder.delete(id)
+          this.historyShards[shard].delete(id)
+          if (markDirty) this.dirtyHistoryShards.add(shard)
+        }
+        this.activeRequestIds.add(id)
+        this.adjustActiveBindingRef(record.conversationKey, 1)
+      }
+      if (markDirty) this.dirtyActive = true
+    }
+
+    // O(1) oldest-first eviction of posted history records (only when writing posted records)
+    if (isPosted) {
+      const maxEntries = Math.max(MAX_REQUEST_RECORDS, this.activeRequestIds.size + MIN_HISTORY_SLOTS)
+      while (this.requestsMap.size > maxEntries || this.totalRequestBytes > STORAGE_VALUE_BYTES * SHARD_COUNT) {
+        const oldestId = this.postedOrder.keys().next().value
+        if (oldestId === undefined || oldestId === id) break
+        this.postedOrder.delete(oldestId)
+        const old = this.requestsMap.get(oldestId)
+        this.requestsMap.delete(oldestId)
+        this.totalRequestBytes -= this.requestBytes.get(oldestId) ?? 0
+        this.requestBytes.delete(oldestId)
+        const oldShard = shardOf(oldestId)
+        this.historyShards[oldShard].delete(oldestId)
+        if (markDirty) this.dirtyHistoryShards.add(oldShard)
+        if (old?.botId && old.messageId) this.messageRequestKeys.delete(dedupeKey(old.botId, old.messageId))
       }
     }
-    this.requestsMap = nextMap
-    this.messageRequestKeys = nextKeys
   }
 
   async saveRequest(record: BridgeRequestRecord): Promise<BridgeRequestRecord> {
     return this.enqueue(async () => {
       await this.load()
-      const next = new Map(this.requestsMap)
-      const compacted = compactRequest(structuredClone(record))
-      next.set(record.requestId, compacted)
-      await this.commitRequests(next)
-      return structuredClone(compacted)
+      const compacted = compactRequest(cloneRequest(record))
+      this.indexRequestInMemory(compacted, true)
+      if (!this.requestsRootIsV2) this.dirtyRequestsRoot = true
+      // Durable boundary: immediately flush new received/notify record (and complete v1->v2 migration if pending).
+      if (compacted.status === 'posted' || this.dirtyHistoryShards.size > 0) await this.flushLocked()
+      else await this.flushActiveOnly()
+      return cloneRequest(compacted)
     })
   }
 
@@ -523,11 +807,45 @@ export class BridgeStore {
       await this.load()
       const current = this.requestsMap.get(requestId)
       if (!current) return null
-      const updated = compactRequest(updater(structuredClone(current)))
-      const next = new Map(this.requestsMap)
-      next.set(requestId, structuredClone(updated))
-      await this.commitRequests(next)
-      return structuredClone(updated)
+      const updated = compactRequest(updater(cloneRequest(current)))
+      this.indexRequestInMemory(updated, true)
+      if (!this.requestsRootIsV2) this.dirtyRequestsRoot = true
+      // Critical persistence boundary: flush immediately on terminal/posted/error states;
+      // coalesce high-frequency intermediate states (`dispatched`, `progress`, reactionId) in 80ms window.
+      if (updated.status === 'posted' || updated.deliveryBlocked || this.dirtyHistoryShards.size > 0) {
+        this.cancelFlushTimer()
+        await this.flushLocked()
+      } else if (updated.outcome || updated.deliveryError) {
+        await this.flushActiveOnly()
+      } else {
+        this.scheduleFlush()
+      }
+      return cloneRequest(updated)
     })
+  }
+
+  private async flushActiveOnly(): Promise<void> {
+    if (this.dirtyHistoryShards.size > 0) {
+      await this.flushLocked()
+      return
+    }
+    if (!this.dirtyActive && !this.dirtyRequestsRoot) return
+    if (this.dirtyActive) {
+      const activeItems: BridgeRequestRecord[] = []
+      let activeBytes = 2
+      for (const id of this.activeRequestIds) {
+        const r = this.requestsMap.get(id)
+        if (r) { activeItems.push(r); activeBytes += (this.requestBytes.get(id) ?? serializedBytes(r)) + 1 }
+      }
+      await this.activeRequestsCol.save(activeItems, activeBytes)
+      this.dirtyActive = false
+    }
+    if (this.dirtyRequestsRoot) {
+      const nextShards = this.collectNonEmptyShards(this.historyShards, this.persistedHistoryShards)
+      await writeBoundedValue(this.storage, STORAGE_KEYS.requests, { v: 2, shards: nextShards })
+      for (const s of nextShards) this.persistedHistoryShards.add(s)
+      this.dirtyRequestsRoot = false
+      this.requestsRootIsV2 = true
+    }
   }
 }

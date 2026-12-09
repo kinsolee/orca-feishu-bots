@@ -5,6 +5,8 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { errText, isPlainObject } from '../core/utils'
 
 export interface CallbackOutcome {
   ok: boolean
@@ -30,134 +32,103 @@ export interface CallbackServerOptions {
   onActivity?: () => void
 }
 
-export interface CallbackRuntimeDescriptor {
-  callbackUrl: string
-  token: string
-  pid: number
-  updatedAt: number
+export interface CallbackRuntimeDescriptor { callbackUrl: string; token: string; pid: number; updatedAt: number }
+
+type CallbackKind = 'progress' | 'complete' | 'fail' | 'notify'
+const MAX_BODY_BYTES = 1024 * 1024
+const STATUS_BY_CODE: Record<NonNullable<CallbackOutcome['code']>, number> = {
+  not_found: 404, already_settled: 409, forbidden: 403, unavailable: 503, delivery_failed: 502, invalid_params: 400
+}
+const PATH_TO_KIND: Record<string, CallbackKind> = {
+  '/callback/progress': 'progress', '/callback/complete': 'complete', '/callback/fail': 'fail', '/callback/notify': 'notify'
+}
+const TOOL_TO_KIND: Record<string, CallbackKind> = {
+  feishu_bots_report_progress: 'progress', feishu_bots_complete: 'complete', feishu_bots_fail: 'fail', feishu_bots_notify: 'notify'
 }
 
-const MAX_BODY_BYTES = 1024 * 1024 // 1 MiB
+const TOOL_SPECS = [
+  ['feishu_bots_report_progress', 'Report an interim progress update to the Feishu card bound to `request_id`.', {
+    request_id: 'Opaque request_id from the Feishu webhook payload.',
+    text: 'Concise progress update shown on the Feishu card.',
+    stage: 'Optional short stage label (e.g. Analyzing, Testing).'
+  }, ['request_id', 'text']],
+  ['feishu_bots_complete', 'Deliver the final Markdown answer to the Feishu message bound to `request_id`. If timed out, delivers once as a new message.', {
+    request_id: 'Opaque request_id from the Feishu webhook payload.',
+    answer: 'Final Markdown answer to post back to Feishu.'
+  }, ['request_id', 'answer']],
+  ['feishu_bots_fail', 'Mark a Feishu request as failed and show the error on its bound Feishu card. If timed out, delivers once as a new message.', {
+    request_id: 'Opaque request_id from the Feishu webhook payload.',
+    error: 'Human-readable failure reason.'
+  }, ['request_id', 'error']],
+  ['feishu_bots_notify', 'Proactively send a new Markdown card to the Feishu conversation identified by `conversation_key`. Re-checks Owner pairing and group allowlist.', {
+    conversation_key: 'Opaque conversation_key from an earlier Feishu webhook payload.',
+    text: 'Markdown message to post into that Feishu conversation.'
+  }, ['conversation_key', 'text']]
+] as const
 
-export function defaultRuntimeDescriptorPath(): string {
-  return join(homedir(), '.orca-feishu-bots', 'runtime.json')
-}
+export const MCP_TOOLS = TOOL_SPECS.map(([name, description, props, required]) => ({
+  name,
+  description,
+  inputSchema: {
+    type: 'object' as const,
+    properties: Object.fromEntries(Object.entries(props).map(([k, d]) => [k, { type: 'string' as const, description: d }])),
+    required
+  }
+}))
+
+let cachedVersion: Promise<string> | null = null
+const getPackageVersion = (): Promise<string> =>
+  (cachedVersion ??= readFile(fileURLToPath(new URL('../../package.json', import.meta.url).href), 'utf8')
+    .then((raw) => {
+      const v = (JSON.parse(raw) as { version?: unknown }).version
+      return typeof v === 'string' && v.trim() ? v.trim() : '0.0.0'
+    })
+    .catch(() => '0.0.0'))
+
+export const defaultRuntimeDescriptorPath = (): string => join(homedir(), '.orca-feishu-bots', 'runtime.json')
 
 function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Uint8Array[] = []
-    let total = 0
-    let settled = false
-    const fail = (err: Error): void => {
-      if (settled) return
-      settled = true
-      reject(err)
-    }
+    let total = 0, settled = false
+    const fail = (err: Error): void => { if (!settled) { settled = true; reject(err) } }
     req.on('data', (chunk) => {
       if (settled) return
       total += chunk.length
-      if (total > MAX_BODY_BYTES) {
-        req.pause()
-        fail(new Error('payload_too_large'))
-        return
-      }
+      if (total > MAX_BODY_BYTES) { req.pause(); fail(new Error('payload_too_large')); return }
       chunks.push(chunk)
     })
     req.on('end', () => {
       if (settled) return
       settled = true
       const raw = Buffer.concat(chunks).toString('utf8').trim()
-      if (!raw) {
-        resolve({})
-        return
-      }
+      if (!raw) return resolve({})
       try {
         const parsed = JSON.parse(raw) as unknown
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-          reject(new Error('invalid_json'))
-          return
-        }
-        resolve(parsed as Record<string, unknown>)
-      } catch {
-        reject(new Error('invalid_json'))
-      }
+        if (!isPlainObject(parsed)) return reject(new Error('invalid_json'))
+        resolve(parsed)
+      } catch { reject(new Error('invalid_json')) }
     })
     req.on('error', fail)
   })
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: Record<string, unknown>): void {
+const sendJson = (res: ServerResponse, statusCode: number, body: Record<string, unknown>): void => {
   res.statusCode = statusCode
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
   res.end(JSON.stringify(body))
 }
 
-function verifyBearer(header: string | undefined, expectedToken: string): boolean {
-  if (!header || !header.startsWith('Bearer ')) return false
-  const supplied = header.slice('Bearer '.length).trim()
-  const a = Buffer.from(supplied, 'utf8')
-  const b = Buffer.from(expectedToken, 'utf8')
-  if (a.length !== b.length) return false
-  return timingSafeEqual(a, b)
+const verifyBearer = (header: string | undefined, expected: string): boolean => {
+  if (!header?.startsWith('Bearer ')) return false
+  const a = Buffer.from(header.slice(7).trim(), 'utf8'), b = Buffer.from(expected, 'utf8')
+  return a.length === b.length && timingSafeEqual(a, b)
 }
 
-export const MCP_TOOLS = [
-  {
-    name: 'feishu_bots_report_progress',
-    description: 'Report an interim progress update to the Feishu card bound to `request_id`.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        text: { type: 'string', description: 'Concise progress update shown on the Feishu card.' },
-        stage: { type: 'string', description: 'Optional short stage label (e.g. Analyzing, Testing).' }
-      },
-      required: ['request_id', 'text']
-    }
-  },
-  {
-    name: 'feishu_bots_complete',
-    description:
-      'Deliver the final Markdown answer to the Feishu message bound to `request_id`. If the request already timed out, delivers once as a new message.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        answer: { type: 'string', description: 'Final Markdown answer to post back to Feishu.' }
-      },
-      required: ['request_id', 'answer']
-    }
-  },
-  {
-    name: 'feishu_bots_fail',
-    description:
-      'Mark a Feishu request as failed and surface the error on its bound Feishu card. If already timed out, delivers once as a new message.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        error: { type: 'string', description: 'Human-readable failure reason.' }
-      },
-      required: ['request_id', 'error']
-    }
-  },
-  {
-    name: 'feishu_bots_notify',
-    description:
-      'Proactively send a new Markdown card to the Feishu conversation identified by `conversation_key`. Re-checks Owner pairing and group allowlist at send time.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        conversation_key: {
-          type: 'string',
-          description: 'Opaque conversation_key from an earlier Feishu webhook payload.'
-        },
-        text: { type: 'string', description: 'Markdown message to post into that Feishu conversation.' }
-      },
-      required: ['conversation_key', 'text']
-    }
-  }
-] as const
+const reqField = (body: Record<string, unknown>, key: string, trim = true): string | CallbackOutcome => {
+  const val = typeof body[key] === 'string' ? (trim ? body[key].trim() : body[key]) : ''
+  return val.trim() ? val : { ok: false, code: 'invalid_params', message: `Missing required string field: ${key}` }
+}
 
 export class LocalCallbackServer {
   private readonly requestedPort: number
@@ -166,98 +137,65 @@ export class LocalCallbackServer {
   private readonly handlers: CallbackHandlers
   private readonly log: (msg: string) => void
   private readonly onActivity: () => void
-
   private server: Server | null = null
   private callbackUrl: string | null = null
 
   constructor(options: CallbackServerOptions) {
     this.requestedPort = options.port ?? 0
     this.token = options.token ?? randomBytes(32).toString('hex')
-    this.runtimeFilePath =
-      options.runtimeFilePath === undefined ? defaultRuntimeDescriptorPath() : options.runtimeFilePath
+    this.runtimeFilePath = options.runtimeFilePath === undefined ? defaultRuntimeDescriptorPath() : options.runtimeFilePath
     this.handlers = options.handlers
     this.log = options.log ?? (() => undefined)
     this.onActivity = options.onActivity ?? (() => undefined)
   }
 
-  getCallbackUrl(): string | null {
-    return this.callbackUrl
-  }
-
-  getToken(): string {
-    return this.token
-  }
-
-  getRuntimeFilePath(): string | null {
-    return this.runtimeFilePath
-  }
+  getCallbackUrl = (): string | null => this.callbackUrl
+  getToken = (): string => this.token
+  getRuntimeFilePath = (): string | null => this.runtimeFilePath
 
   async start(): Promise<{ callbackUrl: string; token: string; runtimeFilePath: string | null }> {
     if (this.server && this.callbackUrl) {
       return { callbackUrl: this.callbackUrl, token: this.token, runtimeFilePath: this.runtimeFilePath }
     }
-
-    const server = createServer((req, res) => {
-      void this.handleHttp(req, res)
-    })
-
+    const server = createServer((req, res) => void this.handleHttp(req, res))
     await new Promise<void>((resolve, reject) => {
       server.on('error', reject)
       server.listen(this.requestedPort, '127.0.0.1', () => resolve())
     })
-
     server.unref()
     this.server = server
     const addr = server.address()
-    if (!addr || typeof addr === 'string') {
-      throw new Error('Failed to bind local callback server to 127.0.0.1')
-    }
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind local callback server to 127.0.0.1')
     this.callbackUrl = `http://127.0.0.1:${addr.port}`
-
     if (this.runtimeFilePath) {
       await this.writeRuntimeDescriptor(this.runtimeFilePath, {
-        callbackUrl: this.callbackUrl,
-        token: this.token,
-        pid: process.pid,
-        updatedAt: Date.now()
+        callbackUrl: this.callbackUrl, token: this.token, pid: process.pid, updatedAt: Date.now()
       })
     }
-
     return { callbackUrl: this.callbackUrl, token: this.token, runtimeFilePath: this.runtimeFilePath }
   }
 
   async stop(): Promise<void> {
-    const server = this.server
-    const ownedCallbackUrl = this.callbackUrl
-    this.server = null
-    this.callbackUrl = null
+    const server = this.server, ownedUrl = this.callbackUrl
+    this.server = null; this.callbackUrl = null
     if (server) {
       await new Promise<void>((resolve) => {
         server.close(() => resolve())
+        server.closeAllConnections?.()
       })
     }
-    if (this.runtimeFilePath && ownedCallbackUrl) {
-      await this.removeOwnedRuntimeDescriptor(this.runtimeFilePath, ownedCallbackUrl)
-    }
-  }
-
-  private async removeOwnedRuntimeDescriptor(filePath: string, ownedCallbackUrl: string): Promise<void> {
-    try {
-      const raw = await readFile(filePath, 'utf8')
-      const parsed = JSON.parse(raw) as unknown
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
-      const rec = parsed as Record<string, unknown>
-      if (rec.token === this.token && rec.pid === process.pid && rec.callbackUrl === ownedCallbackUrl) {
-        await unlink(filePath).catch(() => undefined)
-      }
-    } catch {
-      // Missing or unreadable runtime descriptor: nothing to clean up.
+    if (this.runtimeFilePath && ownedUrl) {
+      try {
+        const parsed = JSON.parse(await readFile(this.runtimeFilePath, 'utf8')) as unknown
+        if (isPlainObject(parsed) && parsed.token === this.token && parsed.pid === process.pid && parsed.callbackUrl === ownedUrl) {
+          await unlink(this.runtimeFilePath).catch(() => undefined)
+        }
+      } catch { /* ignore */ }
     }
   }
 
   private async writeRuntimeDescriptor(filePath: string, descriptor: CallbackRuntimeDescriptor): Promise<void> {
-    const dir = dirname(filePath)
-    await mkdir(dir, { recursive: true, mode: 0o700 })
+    await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
     const tmpPath = `${filePath}.${process.pid}-${randomUUID()}.tmp`
     try {
       await writeFile(tmpPath, `${JSON.stringify(descriptor, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
@@ -269,153 +207,71 @@ export class LocalCallbackServer {
     }
   }
 
-  private async dispatchCallback(
-    kind: 'progress' | 'complete' | 'fail' | 'notify',
-    body: Record<string, unknown>
-  ): Promise<CallbackOutcome> {
+  private async dispatchCallback(kind: CallbackKind, body: Record<string, unknown>): Promise<CallbackOutcome> {
     if (kind === 'notify') {
-      const conversationKey = typeof body.conversation_key === 'string' ? body.conversation_key.trim() : ''
-      if (!conversationKey) {
-        return { ok: false, code: 'invalid_params', message: 'Missing required string field: conversation_key' }
-      }
-      const text = typeof body.text === 'string' ? body.text : ''
-      if (!text.trim()) {
-        return { ok: false, code: 'invalid_params', message: 'Missing required string field: text' }
-      }
-      return this.handlers.onNotify({ conversationKey, text })
+      const ck = reqField(body, 'conversation_key'); if (typeof ck !== 'string') return ck
+      const text = reqField(body, 'text', false); return typeof text === 'string' ? this.handlers.onNotify({ conversationKey: ck, text }) : text
     }
-    const requestId = typeof body.request_id === 'string' ? body.request_id.trim() : ''
-    if (!requestId) {
-      return { ok: false, code: 'invalid_params', message: 'Missing required string field: request_id' }
-    }
+    const requestId = reqField(body, 'request_id'); if (typeof requestId !== 'string') return requestId
     if (kind === 'progress') {
-      const text = typeof body.text === 'string' ? body.text.trim() : ''
-      if (!text) {
-        return { ok: false, code: 'invalid_params', message: 'Missing required string field: text' }
-      }
-      const stage = typeof body.stage === 'string' ? body.stage.trim() : undefined
-      return this.handlers.onProgress({ requestId, text, stage })
+      const text = reqField(body, 'text'); if (typeof text !== 'string') return text
+      return this.handlers.onProgress({ requestId, text, stage: typeof body.stage === 'string' ? body.stage.trim() : undefined })
     }
     if (kind === 'complete') {
-      const answer = typeof body.answer === 'string' ? body.answer : ''
-      if (!answer.trim()) {
-        return { ok: false, code: 'invalid_params', message: 'Missing required string field: answer' }
-      }
-      return this.handlers.onComplete({ requestId, answer })
+      const answer = reqField(body, 'answer', false)
+      return typeof answer === 'string' ? this.handlers.onComplete({ requestId, answer }) : answer
     }
-    const error = typeof body.error === 'string' && body.error.trim() ? body.error.trim() : 'Unknown error'
-    return this.handlers.onFail({ requestId, error })
-  }
-
-  private mapOutcomeStatus(outcome: CallbackOutcome): number {
-    if (outcome.ok) return 200
-    if (outcome.code === 'not_found') return 404
-    if (outcome.code === 'already_settled') return 409
-    if (outcome.code === 'forbidden') return 403
-    if (outcome.code === 'unavailable') return 503
-    if (outcome.code === 'delivery_failed') return 502
-    return 400
+    return this.handlers.onFail({ requestId, error: typeof body.error === 'string' && body.error.trim() ? body.error.trim() : 'Unknown error' })
   }
 
   private async handleMcpJsonRpc(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const id = body.id ?? null
-    const method = typeof body.method === 'string' ? body.method : ''
+    const id = body.id ?? null, method = typeof body.method === 'string' ? body.method : ''
     if (method === 'initialize') {
       return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: '2024-11-05',
-          capabilities: { tools: {} },
-          serverInfo: { name: 'orca-feishu-bots', version: '0.1.3' }
-        }
+        jsonrpc: '2.0', id,
+        result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'orca-feishu-bots', version: await getPackageVersion() } }
       }
     }
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} }
     if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } }
     if (method === 'tools/call') {
-      const params = typeof body.params === 'object' && body.params !== null ? (body.params as Record<string, unknown>) : {}
+      const params = isPlainObject(body.params) ? body.params : {}
       const toolName = typeof params.name === 'string' ? params.name : ''
-      const args = typeof params.arguments === 'object' && params.arguments !== null ? (params.arguments as Record<string, unknown>) : {}
-
-      let outcome: CallbackOutcome
-      if (toolName === 'feishu_bots_report_progress') outcome = await this.dispatchCallback('progress', args)
-      else if (toolName === 'feishu_bots_complete') outcome = await this.dispatchCallback('complete', args)
-      else if (toolName === 'feishu_bots_fail') outcome = await this.dispatchCallback('fail', args)
-      else if (toolName === 'feishu_bots_notify') outcome = await this.dispatchCallback('notify', args)
-      else {
-        return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${toolName}` } }
-      }
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: { isError: !outcome.ok, content: [{ type: 'text', text: JSON.stringify(outcome) }] }
-      }
+      const kind = Object.prototype.hasOwnProperty.call(TOOL_TO_KIND, toolName) ? TOOL_TO_KIND[toolName] : undefined
+      if (!kind) return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${toolName}` } }
+      const outcome = await this.dispatchCallback(kind, isPlainObject(params.arguments) ? params.arguments : {})
+      return { jsonrpc: '2.0', id, result: { isError: !outcome.ok, content: [{ type: 'text', text: JSON.stringify(outcome) }] } }
     }
     return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported MCP method: ${method}` } }
   }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const method = req.method ?? 'GET'
-    const urlPath = (req.url ?? '/').split('?')[0]
-
-    if (method === 'GET' && urlPath === '/health') {
-      sendJson(res, 200, { ok: true, pid: process.pid })
-      return
-    }
-    if (!verifyBearer(req.headers.authorization, this.token)) {
-      sendJson(res, 401, { ok: false, error: 'unauthorized' })
-      return
-    }
-    if (method !== 'POST') {
-      sendJson(res, 405, { ok: false, error: 'method_not_allowed' })
-      return
-    }
-
-    try {
-      this.onActivity()
-    } catch {
-      // Liveness hook must never fail a callback.
-    }
+    const method = req.method ?? 'GET', urlPath = (req.url ?? '/').split('?')[0]
+    if (method === 'GET' && urlPath === '/health') return sendJson(res, 200, { ok: true, pid: process.pid })
+    if (!verifyBearer(req.headers.authorization, this.token)) return sendJson(res, 401, { ok: false, error: 'unauthorized' })
+    if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' })
+    try { this.onActivity() } catch { /* ignore */ }
 
     let body: Record<string, unknown>
     try {
       body = await readJsonBody(req)
     } catch (err) {
       const code = err instanceof Error ? err.message : 'invalid_json'
-      if (code === 'payload_too_large') {
-        res.setHeader('Connection', 'close')
-        sendJson(res, 413, { ok: false, error: code })
-        return
-      }
-      sendJson(res, 400, { ok: false, error: code })
-      return
+      if (code === 'payload_too_large') { res.setHeader('Connection', 'close'); return sendJson(res, 413, { ok: false, error: code }) }
+      return sendJson(res, 400, { ok: false, error: code })
     }
 
     try {
-      if (urlPath === '/callback/hello') {
-        sendJson(res, 200, { ok: true })
-        return
-      }
-      const routeMap: Record<string, 'progress' | 'complete' | 'fail' | 'notify'> = {
-        '/callback/progress': 'progress',
-        '/callback/complete': 'complete',
-        '/callback/fail': 'fail',
-        '/callback/notify': 'notify'
-      }
-      const kind = routeMap[urlPath]
+      if (urlPath === '/callback/hello') return sendJson(res, 200, { ok: true })
+      const kind = Object.prototype.hasOwnProperty.call(PATH_TO_KIND, urlPath) ? PATH_TO_KIND[urlPath] : undefined
       if (kind) {
         const outcome = await this.dispatchCallback(kind, body)
-        sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
-        return
+        return sendJson(res, outcome.ok ? 200 : STATUS_BY_CODE[outcome.code ?? 'invalid_params'], outcome as unknown as Record<string, unknown>)
       }
-      if (urlPath === '/mcp') {
-        sendJson(res, 200, await this.handleMcpJsonRpc(body))
-        return
-      }
+      if (urlPath === '/mcp') return sendJson(res, 200, await this.handleMcpJsonRpc(body))
       sendJson(res, 404, { ok: false, error: 'not_found' })
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = errText(err)
       this.log(`callback server error on ${urlPath}: ${msg}`)
       sendJson(res, 500, { ok: false, error: msg })
     }

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, describe, test } from 'orca/testing'
@@ -164,6 +165,49 @@ describe('LocalCallbackServer + scripts/mcp-bridge.ts end-to-end', () => {
       assert.ok(kinds.has('notify'))
     } finally {
       await server.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('does not retry non-401 HTTP 500 responses from worker /mcp', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-bots-500-'))
+    const runtimeFile = join(dir, 'runtime.json')
+    let hits = 0
+    const server = createServer((_req, res) => {
+      hits++
+      res.statusCode = 500
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify({ ok: false, error: 'boom' }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address()
+    assert.ok(addr && typeof addr !== 'string')
+    await writeFile(
+      runtimeFile,
+      JSON.stringify({ callbackUrl: `http://127.0.0.1:${addr.port}`, token: 'tok_500' }),
+      { encoding: 'utf8' }
+    )
+    try {
+      const replies = await runMcpLines(
+        [
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'feishu_bots_complete', arguments: { request_id: 'req_1', answer: 'done' } }
+          }
+        ],
+        { ORCA_FEISHU_BOTS_RUNTIME: runtimeFile }
+      )
+      const res = replies[0].result as { isError: boolean; content: Array<{ text: string }> }
+      assert.equal(res.isError, true)
+      assert.match(res.content[0].text, /HTTP 500/)
+      assert.equal(hits, 1)
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve())
+        server.closeAllConnections?.()
+      })
       await rm(dir, { recursive: true, force: true })
     }
   })

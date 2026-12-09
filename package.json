@@ -7,10 +7,14 @@
   "scripts": {
     "types": "orca plugin types .",
     "typecheck": "./node_modules/.bin/tsc -p .",
+    "typecheck:ci": "./node_modules/.bin/tsc -p tsconfig.ci.json",
     "validate": "orca plugin validate . --json",
     "check": "orca plugin check . --json",
     "test": "orca plugin test . --json",
     "test:pbt": "bun test tests/pbt.test.ts",
+    "test:fast": "bun test --preload ./tests/bun-preload.ts src/core/agent-platforms.test.ts src/core/config-backup.test.ts src/core/core.test.ts src/core/orca-bots.test.ts tests/pbt.test.ts",
+    "replay": "bun scripts/dev-replay.ts",
+    "release": "bun scripts/release.ts",
     "verify": "bun scripts/verify.ts"
   },
   "devDependencies": {

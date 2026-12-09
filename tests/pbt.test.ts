@@ -433,13 +433,15 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
     fc.assert(
       fc.property(fc.array(arbBotWithOwner, { minLength: 1, maxLength: 6 }), (rawList) => {
         const seenAppIds = new Set<string>()
+        const seenBotIds = new Set<string>()
         const profiles: BotProfile[] = []
         const owners = new Map<string, OwnerPairingState>()
         const secrets: string[] = []
 
         for (const item of rawList) {
-          if (seenAppIds.has(item.appId)) continue
+          if (seenAppIds.has(item.appId) || seenBotIds.has(item.id)) continue
           seenAppIds.add(item.appId)
+          seenBotIds.add(item.id)
           secrets.push(item.appSecret)
 
           const seenRouteLower = new Set<string>()
@@ -972,8 +974,8 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
         if (changed) {
           m.ownerNameDraft = ''
           m.copyOwnerSource = ''
-          assert.equal(orcaRuntime.read(panelState.ownerNameDraftAtom), '')
-          assert.equal(orcaRuntime.read(panelState.copyOwnerSourceAtom), '')
+          assert.equal(orcaRuntime.read(panelState.draftsAtom).ownerName, '')
+          assert.equal(orcaRuntime.read(panelState.draftsAtom).copyOwnerSource, '')
         }
       },
       toString: () => `SelectBot(${botId})`
@@ -1064,13 +1066,12 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
 
         // Remount fresh panel state and verify trailing edits were flushed (B10)!
         await r.mountPanel()
-        const restoredAdd = orcaRuntime.read(panelState.addDraftAtom)
+        const restoredDrafts = orcaRuntime.read(panelState.draftsAtom)
         if (m.addTargetBot.trim()) {
-          assert.equal(restoredAdd.targetBot, m.addTargetBot)
+          assert.equal(restoredDrafts.add.targetBot, m.addTargetBot)
         }
         if (m.editingBotId) {
-          const restoredEdit = orcaRuntime.read(panelState.editDraftAtom)
-          assert.equal(restoredEdit.name, m.editName)
+          assert.equal(restoredDrafts.edit.name, m.editName)
         }
       },
       toString: () => 'DisposeAndRemount'

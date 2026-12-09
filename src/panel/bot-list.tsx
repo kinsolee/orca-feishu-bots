@@ -3,29 +3,21 @@ import { Badge, List, ListItem, Row, Text, type Tone } from 'orca'
 import type { BotProfileSnapshot } from '../types'
 import { selectBot } from './state'
 
-export function connectionBadge(state: BotProfileSnapshot['connection']['state']): { label: string; tone: Tone } {
-  switch (state) {
-    case 'connected':
-      return { label: '在线', tone: 'success' }
-    case 'connecting':
-      return { label: '连接中', tone: 'warning' }
-    case 'error':
-      return { label: '异常', tone: 'danger' }
-    default:
-      return { label: '离线', tone: 'neutral' }
-  }
+const CONN_BADGES: Record<BotProfileSnapshot['connection']['state'], { label: string; tone: Tone }> = {
+  connected: { label: '在线', tone: 'success' },
+  connecting: { label: '连接中', tone: 'warning' },
+  error: { label: '异常', tone: 'danger' },
+  offline: { label: '离线', tone: 'neutral' }
 }
 
-export function ownerBadge(status: BotProfileSnapshot['ownerStatus']): { label: string; tone: Tone } {
-  switch (status) {
-    case 'paired':
-      return { label: '已认主', tone: 'success' }
-    case 'awaiting_first_dm':
-      return { label: '待私聊', tone: 'warning' }
-    default:
-      return { label: '未认主', tone: 'neutral' }
-  }
+const OWNER_BADGES: Record<BotProfileSnapshot['ownerStatus'], { label: string; tone: Tone }> = {
+  paired: { label: '已认主', tone: 'success' },
+  awaiting_first_dm: { label: '待私聊', tone: 'warning' },
+  unpaired: { label: '未认主', tone: 'neutral' }
 }
+
+export const connectionBadge = (state: BotProfileSnapshot['connection']['state']) => CONN_BADGES[state]
+export const ownerBadge = (status: BotProfileSnapshot['ownerStatus']) => OWNER_BADGES[status]
 
 export function BotList(props: { bots: readonly BotProfileSnapshot[]; selectedId: string | null }) {
   return (

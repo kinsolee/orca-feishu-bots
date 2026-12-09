@@ -1,11 +1,15 @@
-// Reusable local Orca Bot dropdown picker with custom fallback input and on-demand refresh.
-// Pure panel UI module (zero Node built-ins).
+// Reusable local Orca Bot dropdown picker, shared WebhookField, and domain options. Pure UI module.
 import { Box, IconButton, Image, Input, Row, Select, Stack, Text } from 'orca'
 import { formatOrcaBotOptionLabel, resolveAgentPlatform } from '../core/agent-platforms'
 import { lookupKnownWebhookBot } from '../core/routes'
-import type { KnownWebhookBotInfo, LocalOrcaBot } from '../types'
+import { FEISHU_OPEN_DOMAIN, LARK_OPEN_DOMAIN, type KnownWebhookBotInfo, type LocalOrcaBot } from '../types'
 
 export const CUSTOM_ORCA_BOT_VALUE = '__custom__'
+
+export const DOMAIN_OPTIONS = [
+  { value: FEISHU_OPEN_DOMAIN, label: 'Feishu (open.feishu.cn)' },
+  { value: LARK_OPEN_DOMAIN, label: 'Lark (open.larksuite.com)' }
+] as const
 
 export function OrcaBotPicker(props: {
   label: string
@@ -40,27 +44,23 @@ export function OrcaBotPicker(props: {
   const hasLocalBots = localOrcaBots.length > 0
   const matchedBot = trimmed ? localOrcaBots.find((b) => b.name === trimmed) : undefined
   const isUnknownValue = Boolean(trimmed && !matchedBot)
-  const showCustomInput = !hasLocalBots || customMode || isUnknownValue
+  const refreshBtn = (
+    <IconButton
+      icon="refresh"
+      label={refreshLabel}
+      tooltip="重新扫描 ~/.orca/bots"
+      size="xs"
+      variant="ghost"
+      disabled={disabled || refreshing}
+      onPress={onRefresh}
+    />
+  )
 
   if (!hasLocalBots) {
     return (
       <Row gap="xs" align="end">
-        <Input
-          label={label}
-          value={value}
-          placeholder={placeholder}
-          disabled={disabled}
-          onChange={(v) => onChange(v, false)}
-        />
-        <IconButton
-          icon="refresh"
-          label={refreshLabel}
-          tooltip="重新扫描 ~/.orca/bots"
-          size="xs"
-          variant="ghost"
-          disabled={disabled || refreshing}
-          onPress={onRefresh}
-        />
+        <Input label={label} value={value} placeholder={placeholder} disabled={disabled} onChange={(v) => onChange(v, false)} />
+        {refreshBtn}
       </Row>
     )
   }
@@ -72,11 +72,9 @@ export function OrcaBotPicker(props: {
     })),
     { value: CUSTOM_ORCA_BOT_VALUE, label: '自定义输入…' }
   ]
-
-  const selectValue =
-    customMode || isUnknownValue ? CUSTOM_ORCA_BOT_VALUE : matchedBot ? matchedBot.name : undefined
-  const selectedLocalBot = !customMode ? matchedBot : undefined
-  const selectedPlatform = selectedLocalBot ? resolveAgentPlatform(selectedLocalBot.agent) : undefined
+  const selectValue = customMode || isUnknownValue ? CUSTOM_ORCA_BOT_VALUE : matchedBot?.name
+  const selectedBot = !customMode ? matchedBot : undefined
+  const platform = selectedBot ? resolveAgentPlatform(selectedBot.agent) : undefined
 
   return (
     <Stack gap="xs">
@@ -87,43 +85,19 @@ export function OrcaBotPicker(props: {
           placeholder="选择本地 Orca Bot"
           options={options}
           disabled={disabled}
-          onChange={(next) => {
-            if (next === CUSTOM_ORCA_BOT_VALUE) {
-              onChange(value, true)
-            } else {
-              onChange(next, false)
-            }
-          }}
+          onChange={(next) => onChange(next === CUSTOM_ORCA_BOT_VALUE ? value : next, next === CUSTOM_ORCA_BOT_VALUE)}
         />
-        <IconButton
-          icon="refresh"
-          label={refreshLabel}
-          tooltip="重新扫描 ~/.orca/bots"
-          size="xs"
-          variant="ghost"
-          disabled={disabled || refreshing}
-          onPress={onRefresh}
-        />
+        {refreshBtn}
       </Row>
-      {selectedLocalBot && selectedPlatform ? (
+      {selectedBot && platform ? (
         <Row gap="xs" align="center">
-          <Image src={selectedPlatform.iconSrc} alt="" size="xs" rounded />
-          <Text size="xs" weight="medium" truncate>
-            {selectedLocalBot.name}
-          </Text>
-          <Text size="xs" muted>
-            {selectedPlatform.label}
-          </Text>
+          <Image src={platform.iconSrc} alt="" size="xs" rounded />
+          <Text size="xs" weight="medium" truncate>{selectedBot.name}</Text>
+          <Text size="xs" muted>{platform.label}</Text>
         </Row>
       ) : null}
-      {showCustomInput ? (
-        <Input
-          label={customLabel}
-          value={value}
-          placeholder={placeholder}
-          disabled={disabled}
-          onChange={(v) => onChange(v, true)}
-        />
+      {customMode || isUnknownValue ? (
+        <Input label={customLabel} value={value} placeholder={placeholder} disabled={disabled} onChange={(v) => onChange(v, true)} />
       ) : null}
     </Stack>
   )
@@ -131,12 +105,31 @@ export function OrcaBotPicker(props: {
 
 export function WebhookReuseHint(props: { info: KnownWebhookBotInfo }) {
   const { info } = props
-  const sourceDetail = info.maskedUrl ? `${info.sourceLabel} · ${info.maskedUrl}` : info.sourceLabel
+  const detail = info.maskedUrl ? `${info.sourceLabel} · ${info.maskedUrl}` : info.sourceLabel
   return (
     <Box paddingX="sm" paddingY="xs" radius="sm" border="success" background="success">
       <Text size="xs" tone="success">
-        {`✓ 已匹配「${info.botName}」保存的 Webhook URL（来自 ${sourceDetail}），留空提交即可自动复用；填写新 URL 则覆盖`}
+        {`✓ 已匹配「${info.botName}」保存的 Webhook URL（来自 ${detail}），留空提交即可自动复用；填写新 URL 则覆盖`}
       </Text>
     </Box>
+  )
+}
+
+export function WebhookField(props: {
+  label: string
+  value: string
+  knownWebhook?: KnownWebhookBotInfo
+  showReuseHint: boolean
+  fallbackPlaceholder?: string
+  disabled?: boolean
+  onChange: (value: string) => void
+}) {
+  const { label, value, knownWebhook, showReuseHint, fallbackPlaceholder = 'https://...', disabled, onChange } = props
+  const placeholder = showReuseHint && knownWebhook ? `将自动复用 (${knownWebhook.maskedUrl})` : fallbackPlaceholder
+  return (
+    <Stack gap="xs">
+      <Input label={label} type="password" value={value} placeholder={placeholder} disabled={disabled} onChange={onChange} />
+      {showReuseHint && knownWebhook ? <WebhookReuseHint info={knownWebhook} /> : null}
+    </Stack>
   )
 }

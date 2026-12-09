@@ -1,6 +1,5 @@
-// Worker-side panel draft store: keeps full live form drafts (including in-memory appSecret)
+// Worker-side panel draft store: keeps live form drafts (including in-memory appSecret)
 // across declarative panel unmount/remount, and persists ONLY non-secret fields to `storage:own`.
-// Never emits `bridge.snapshot` broadcasts.
 import {
   FEISHU_OPEN_DOMAIN,
   type AddBotDraft,
@@ -8,166 +7,80 @@ import {
   type AddRouteDraft,
   type DraftClearScope,
   type EditBotDraft,
-  type GroupReplyMode,
   type PanelDraftState,
   type PanelTab
 } from '../types'
 import { serializedBytes, STORAGE_KEYS, STORAGE_VALUE_BYTES, writeBoundedValue, type KeyValueStorage } from './store'
+import { createSerialQueue, errText, isPlainObject } from './utils'
 
 const VALID_TABS = new Set<PanelTab>(['bots', 'add', 'requests', 'backup'])
-const VALID_ADD_MODES = new Set<AddMode>(['one-click', 'manual'])
-const MAX_TEXT_FIELD_LEN = 20_000
-const MAX_IMPORT_DRAFT_LEN = 180_000
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+const VALID_MODES = new Set<AddMode>(['one-click', 'manual'])
+const CLEAR_FIELDS: Record<Exclude<DraftClearScope, 'all'>, readonly (keyof PanelDraftState)[]> = {
+  add: ['addDraft', 'addMode'], edit: ['editingBotId', 'editDraft'],
+  import: ['importJsonDraft'], owner: ['ownerNameDraft', 'copyOwnerSource'], route: ['routeDraft']
 }
+const str = (v: unknown, max = 20_000, fb = ''): string => (typeof v === 'string' ? v.slice(0, max) : fb)
+const optNullableId = (v: unknown): string | null | undefined =>
+  v === null ? null : typeof v === 'string' && v.trim() ? v.trim().slice(0, 128) : undefined
 
-function clampString(value: unknown, fallback = '', maxLen = MAX_TEXT_FIELD_LEN): string {
-  if (typeof value !== 'string') return fallback
-  return value.length > maxLen ? value.slice(0, maxLen) : value
-}
-
-function normalizeAddDraft(raw: unknown): AddBotDraft | undefined {
-  if (!isPlainObject(raw)) return undefined
-  return {
-    name: clampString(raw.name),
-    appId: clampString(raw.appId, '', 256),
-    appSecret: clampString(raw.appSecret, '', 512),
-    domain: clampString(raw.domain, FEISHU_OPEN_DOMAIN, 256) || FEISHU_OPEN_DOMAIN,
-    targetBot: clampString(raw.targetBot, '', 256),
-    ...(raw.targetBotCustom ? { targetBotCustom: true } : {}),
-    webhookUrl: clampString(raw.webhookUrl, '', 4096),
-    copyOwnerFromBotId: clampString(raw.copyOwnerFromBotId, '', 128)
-  }
-}
-
-function normalizeEditDraft(raw: unknown): EditBotDraft | undefined {
-  if (!isPlainObject(raw)) return undefined
-  const groupReplyMode: GroupReplyMode = raw.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place'
-  return {
-    name: clampString(raw.name),
-    appId: clampString(raw.appId, '', 256),
-    appSecret: clampString(raw.appSecret, '', 512),
-    domain: clampString(raw.domain, FEISHU_OPEN_DOMAIN, 256) || FEISHU_OPEN_DOMAIN,
-    targetBot: clampString(raw.targetBot, '', 256),
-    ...(raw.targetBotCustom ? { targetBotCustom: true } : {}),
-    webhookUrl: clampString(raw.webhookUrl, '', 4096),
-    clearWebhook: Boolean(raw.clearWebhook),
-    botRoutes: clampString(raw.botRoutes),
-    clearBotRoutes: Boolean(raw.clearBotRoutes),
-    allowedChatIds: clampString(raw.allowedChatIds),
-    allowGroupPrefixWithoutMention: Boolean(raw.allowGroupPrefixWithoutMention),
-    groupReplyMode,
-    autoConnect: raw.autoConnect !== false
-  }
-}
-
-function normalizeRouteDraft(raw: unknown): AddRouteDraft | undefined {
-  if (!isPlainObject(raw)) return undefined
-  const botId = clampString(raw.botId, '', 128).trim()
-  const routeName = clampString(raw.routeName, '', 256)
-  const routeNameCustom = Boolean(raw.routeNameCustom)
-  const webhookUrl = clampString(raw.webhookUrl, '', 4096)
-  if (!botId || (!routeName && !routeNameCustom && !webhookUrl)) return undefined
-  return {
-    botId,
-    routeName,
-    ...(routeNameCustom ? { routeNameCustom: true } : {}),
-    webhookUrl
-  }
-}
+const baseBotDraft = (r: Record<string, unknown>) => ({
+  name: str(r.name), appId: str(r.appId, 256), appSecret: str(r.appSecret, 512),
+  domain: str(r.domain, 256, FEISHU_OPEN_DOMAIN) || FEISHU_OPEN_DOMAIN,
+  targetBot: str(r.targetBot, 256), ...(r.targetBotCustom ? { targetBotCustom: true as const } : {}),
+  webhookUrl: str(r.webhookUrl, 4096)
+})
 
 export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftState | null {
   if (!isPlainObject(raw)) return null
-  const activeTab =
-    typeof raw.activeTab === 'string' && VALID_TABS.has(raw.activeTab as PanelTab)
-      ? (raw.activeTab as PanelTab)
-      : undefined
-  const selectedBotId =
-    raw.selectedBotId === null
-      ? null
-      : typeof raw.selectedBotId === 'string' && raw.selectedBotId.trim()
-        ? raw.selectedBotId.trim().slice(0, 128)
-        : undefined
-  const addMode =
-    typeof raw.addMode === 'string' && VALID_ADD_MODES.has(raw.addMode as AddMode)
-      ? (raw.addMode as AddMode)
-      : undefined
-  const addDraft = normalizeAddDraft(raw.addDraft)
-  const editingBotId =
-    raw.editingBotId === null
-      ? null
-      : typeof raw.editingBotId === 'string' && raw.editingBotId.trim()
-        ? raw.editingBotId.trim().slice(0, 128)
-        : undefined
-  const editDraft = normalizeEditDraft(raw.editDraft)
-  const routeDraft = normalizeRouteDraft(raw.routeDraft)
-  const ownerNameDraft = typeof raw.ownerNameDraft === 'string' ? clampString(raw.ownerNameDraft, '', 128) : undefined
-  const copyOwnerSource =
-    typeof raw.copyOwnerSource === 'string' ? clampString(raw.copyOwnerSource, '', 128) : undefined
-  const importJsonDraft =
-    typeof raw.importJsonDraft === 'string' ? clampString(raw.importJsonDraft, '', MAX_IMPORT_DRAFT_LEN) : undefined
-  const updatedAt =
-    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
-      ? Math.round(raw.updatedAt)
-      : now
-
-  return {
-    ...(activeTab !== undefined ? { activeTab } : {}),
-    ...(selectedBotId !== undefined ? { selectedBotId } : {}),
-    ...(addMode !== undefined ? { addMode } : {}),
-    ...(addDraft !== undefined ? { addDraft } : {}),
-    ...(editingBotId !== undefined ? { editingBotId } : {}),
-    ...(editDraft !== undefined ? { editDraft } : {}),
-    ...(routeDraft !== undefined ? { routeDraft } : {}),
-    ...(ownerNameDraft !== undefined ? { ownerNameDraft } : {}),
-    ...(copyOwnerSource !== undefined ? { copyOwnerSource } : {}),
-    ...(importJsonDraft !== undefined ? { importJsonDraft } : {}),
-    updatedAt
+  const out: PanelDraftState = {
+    updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 ? Math.round(raw.updatedAt) : now
   }
-}
-
-/**
- * Produces a disk-safe copy of a draft with ALL `appSecret` fields strictly stripped.
- * `appSecret` may ONLY reside in worker RAM, never in `storage:own`.
- */
-export function stripDraftSecretsForStorage(draft: PanelDraftState): PanelDraftState {
-  return {
-    ...draft,
-    ...(draft.addDraft ? { addDraft: { ...draft.addDraft, appSecret: '' } } : {}),
-    ...(draft.editDraft ? { editDraft: { ...draft.editDraft, appSecret: '' } } : {})
+  if (typeof raw.activeTab === 'string' && VALID_TABS.has(raw.activeTab as PanelTab)) out.activeTab = raw.activeTab as PanelTab
+  const selectedBotId = optNullableId(raw.selectedBotId)
+  if (selectedBotId !== undefined) out.selectedBotId = selectedBotId
+  if (typeof raw.addMode === 'string' && VALID_MODES.has(raw.addMode as AddMode)) out.addMode = raw.addMode as AddMode
+  if (isPlainObject(raw.addDraft)) out.addDraft = { ...baseBotDraft(raw.addDraft), copyOwnerFromBotId: str(raw.addDraft.copyOwnerFromBotId, 128) } as AddBotDraft
+  const editingBotId = optNullableId(raw.editingBotId)
+  if (editingBotId !== undefined) out.editingBotId = editingBotId
+  if (isPlainObject(raw.editDraft)) {
+    out.editDraft = {
+      ...baseBotDraft(raw.editDraft), clearWebhook: Boolean(raw.editDraft.clearWebhook), botRoutes: str(raw.editDraft.botRoutes),
+      clearBotRoutes: Boolean(raw.editDraft.clearBotRoutes), allowedChatIds: str(raw.editDraft.allowedChatIds),
+      allowGroupPrefixWithoutMention: Boolean(raw.editDraft.allowGroupPrefixWithoutMention),
+      groupReplyMode: raw.editDraft.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
+      autoConnect: raw.editDraft.autoConnect !== false
+    } as EditBotDraft
   }
+  if (isPlainObject(raw.routeDraft)) {
+    const botId = str(raw.routeDraft.botId, 128).trim(), routeName = str(raw.routeDraft.routeName, 256)
+    const routeNameCustom = Boolean(raw.routeDraft.routeNameCustom), webhookUrl = str(raw.routeDraft.webhookUrl, 4096)
+    if (botId && (routeName || routeNameCustom || webhookUrl)) {
+      out.routeDraft = { botId, routeName, ...(routeNameCustom ? { routeNameCustom: true } : {}), webhookUrl } as AddRouteDraft
+    }
+  }
+  if (typeof raw.ownerNameDraft === 'string') out.ownerNameDraft = str(raw.ownerNameDraft, 128)
+  if (typeof raw.copyOwnerSource === 'string') out.copyOwnerSource = str(raw.copyOwnerSource, 128)
+  if (typeof raw.importJsonDraft === 'string') out.importJsonDraft = str(raw.importJsonDraft, 180_000)
+  return out
 }
 
-function hasAnyDraftFields(draft: PanelDraftState): boolean {
-  return Boolean(
-    draft.activeTab !== undefined ||
-      draft.selectedBotId !== undefined ||
-      draft.addMode !== undefined ||
-      draft.addDraft !== undefined ||
-      draft.editingBotId !== undefined ||
-      draft.editDraft !== undefined ||
-      draft.routeDraft !== undefined ||
-      draft.ownerNameDraft ||
-      draft.copyOwnerSource ||
-      draft.importJsonDraft
-  )
-}
+/** Strict I-1 boundary: strips ALL `appSecret` fields before writing to `storage:own`. */
+export const stripDraftSecretsForStorage = (d: PanelDraftState): PanelDraftState => ({
+  ...d,
+  ...(d.addDraft ? { addDraft: { ...d.addDraft, appSecret: '' } } : {}),
+  ...(d.editDraft ? { editDraft: { ...d.editDraft, appSecret: '' } } : {})
+})
 
 export class PanelDraftStore {
   private memoryDraft: PanelDraftState | null = null
-  private writeChain: Promise<void> = Promise.resolve()
+  private readonly enqueue = createSerialQueue()
   private loaded = false
   private readonly now: () => number
   private readonly log: (msg: string) => void
 
-  constructor(
-    private readonly storage: KeyValueStorage,
-    options: { now?: () => number; log?: (msg: string) => void } = {}
-  ) {
-    this.now = options.now ?? (() => Date.now())
-    this.log = options.log ?? (() => undefined)
+  constructor(private readonly storage: KeyValueStorage, opts: { now?: () => number; log?: (msg: string) => void } = {}) {
+    this.now = opts.now ?? Date.now
+    this.log = opts.log ?? (() => undefined)
   }
 
   async load(): Promise<void> {
@@ -177,77 +90,45 @@ export class PanelDraftStore {
       const raw = await this.storage.get(STORAGE_KEYS.panelDraft)
       if (!this.memoryDraft && raw !== null) {
         const normalized = normalizePanelDraft(raw, this.now())
-        // Defensively strip any secret field even when loading from disk.
         this.memoryDraft = normalized ? stripDraftSecretsForStorage(normalized) : null
       }
     } catch (err) {
-      this.log(`panel draft load skipped: ${err instanceof Error ? err.message : String(err)}`)
+      this.log(`panel draft load skipped: ${errText(err)}`)
     }
   }
 
-  get(): PanelDraftState | null {
-    return this.memoryDraft ? structuredClone(this.memoryDraft) : null
-  }
+  get = (): PanelDraftState | null => (this.memoryDraft ? structuredClone(this.memoryDraft) : null)
 
   async save(input: PanelDraftState): Promise<void> {
-    const normalized = normalizePanelDraft(input, this.now())
-    // Synchronous in-memory update prevents any race with rapid unmount -> remount.
-    this.memoryDraft = normalized
-    const snapshotToPersist = normalized ? stripDraftSecretsForStorage(normalized) : null
-    await this.enqueuePersist(snapshotToPersist)
+    this.memoryDraft = normalizePanelDraft(input, this.now())
+    await this.persist(this.memoryDraft ? stripDraftSecretsForStorage(this.memoryDraft) : null)
   }
 
   async clear(scope: DraftClearScope = 'all'): Promise<void> {
     if (scope === 'all' || !this.memoryDraft) {
       this.memoryDraft = null
-      await this.enqueuePersist(null)
-      return
+      return this.persist(null)
     }
-
     const next: PanelDraftState = { ...structuredClone(this.memoryDraft), updatedAt: this.now() }
-    if (scope === 'add') {
-      delete next.addDraft
-      delete next.addMode
-    } else if (scope === 'edit') {
-      delete next.editingBotId
-      delete next.editDraft
-    } else if (scope === 'import') {
-      delete next.importJsonDraft
-    } else if (scope === 'owner') {
-      delete next.ownerNameDraft
-      delete next.copyOwnerSource
-    } else if (scope === 'route') {
-      delete next.routeDraft
-    }
-
-    this.memoryDraft = hasAnyDraftFields(next) ? next : null
-    const snapshotToPersist = this.memoryDraft ? stripDraftSecretsForStorage(this.memoryDraft) : null
-    await this.enqueuePersist(snapshotToPersist)
+    for (const key of CLEAR_FIELDS[scope]) delete next[key]
+    const hasFields = Object.entries(next).some(([k, v]) => k !== 'updatedAt' && (typeof v === 'string' ? Boolean(v) : v !== undefined))
+    this.memoryDraft = hasFields ? next : null
+    await this.persist(this.memoryDraft ? stripDraftSecretsForStorage(this.memoryDraft) : null)
   }
 
-  private enqueuePersist(sanitized: PanelDraftState | null): Promise<void> {
-    const run = async (): Promise<void> => {
+  private persist(sanitized: PanelDraftState | null): Promise<void> {
+    return this.enqueue(async () => {
       try {
-        if (!sanitized) {
-          await this.storage.delete(STORAGE_KEYS.panelDraft)
-          return
-        }
-        // If oversized (e.g. massive pasted text), omit importJsonDraft from disk copy while keeping RAM intact.
+        if (!sanitized) return await this.storage.delete(STORAGE_KEYS.panelDraft)
         let payload = sanitized
         if (serializedBytes(payload) > STORAGE_VALUE_BYTES) {
-          const trimmed = { ...payload }
-          delete trimmed.importJsonDraft
+          const { importJsonDraft: _omit, ...trimmed } = payload
           payload = trimmed
         }
-        if (serializedBytes(payload) <= STORAGE_VALUE_BYTES) {
-          await writeBoundedValue(this.storage, STORAGE_KEYS.panelDraft, payload)
-        }
+        if (serializedBytes(payload) <= STORAGE_VALUE_BYTES) await writeBoundedValue(this.storage, STORAGE_KEYS.panelDraft, payload)
       } catch (err) {
-        this.log(`panel draft persist skipped: ${err instanceof Error ? err.message : String(err)}`)
+        this.log(`panel draft persist skipped: ${errText(err)}`)
       }
-    }
-    const next = this.writeChain.then(run, run)
-    this.writeChain = next
-    return next
+    })
   }
 }

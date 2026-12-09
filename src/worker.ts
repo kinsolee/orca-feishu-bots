@@ -5,69 +5,45 @@ import { BotManager, type FeishuClientFactory } from './core/bot-manager'
 import { PanelDraftStore } from './core/draft-store'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './core/setup-guide'
 import { BridgeStore } from './core/store'
+import { errText, unrefTimer } from './core/utils'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './core/webhook'
-import {
-  AppRegistrationClient,
-  AppRegistrationError,
-  buildMinimalAddons,
-  openBaseForBrand
-} from './feishu/registration'
+import { AppRegistrationClient, AppRegistrationError, buildMinimalAddons, openBaseForBrand } from './feishu/registration'
 import './protocol'
 import type { StartRegistrationInput } from './protocol'
-import {
-  DEFAULT_GLOBAL_SETTINGS,
-  type BridgeSnapshot,
-  type GlobalSettings,
-  type LocalOrcaBot,
-  type RegistrationSnapshot
-} from './types'
+import { DEFAULT_GLOBAL_SETTINGS, type BridgeSnapshot, type GlobalSettings, type LocalOrcaBot, type RegistrationSnapshot } from './types'
 
 export interface WorkerTestOverrides {
-  clientFactory?: FeishuClientFactory
-  dispatcher?: BotDispatcher
-  registrationClient?: AppRegistrationClient
-  discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>
-  runtimeFilePath?: string | null
-  now?: () => number
+  clientFactory?: FeishuClientFactory; dispatcher?: BotDispatcher; registrationClient?: AppRegistrationClient
+  discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>; runtimeFilePath?: string | null; now?: () => number
 }
 
 const TIMEOUT_SWEEP_INTERVAL_MS = 60_000
-
 let activeDispose: (() => Promise<void>) | null = null
 let testOverrides: WorkerTestOverrides | null = null
-
-export function setWorkerTestOverrides(overrides: WorkerTestOverrides | null): void {
-  testOverrides = overrides
-}
+export const setWorkerTestOverrides = (overrides: WorkerTestOverrides | null): void => { testOverrides = overrides }
 
 function parseGlobalSettings(raw: Record<string, unknown>): GlobalSettings {
-  const port = typeof raw.callbackPort === 'number' && Number.isInteger(raw.callbackPort)
-    ? Math.max(0, Math.min(65535, raw.callbackPort))
-    : DEFAULT_GLOBAL_SETTINGS.callbackPort
-  const timeoutSec = typeof raw.requestTimeoutSec === 'number' && Number.isFinite(raw.requestTimeoutSec)
-    ? Math.max(5, Math.min(3600, Math.round(raw.requestTimeoutSec)))
-    : DEFAULT_GLOBAL_SETTINGS.requestTimeoutSec
-  const autoConnect = typeof raw.autoConnect === 'boolean' ? raw.autoConnect : DEFAULT_GLOBAL_SETTINGS.autoConnect
-  return { callbackPort: port, requestTimeoutSec: timeoutSec, autoConnect }
+  const clamp = (v: unknown, lo: number, hi: number, fb: number, round = false): number =>
+    typeof v === 'number' && Number.isFinite(v) && (round || Number.isInteger(v)) ? Math.max(lo, Math.min(hi, round ? Math.round(v) : v)) : fb
+  return {
+    callbackPort: clamp(raw.callbackPort, 0, 65535, DEFAULT_GLOBAL_SETTINGS.callbackPort),
+    requestTimeoutSec: clamp(raw.requestTimeoutSec, 5, 3600, DEFAULT_GLOBAL_SETTINGS.requestTimeoutSec, true),
+    autoConnect: typeof raw.autoConnect === 'boolean' ? raw.autoConnect : DEFAULT_GLOBAL_SETTINGS.autoConnect
+  }
 }
 
-function resolveRuntimeFilePath(): string | null {
-  if (testOverrides && 'runtimeFilePath' in testOverrides) {
-    return testOverrides.runtimeFilePath ?? null
-  }
-  const envPath = process.env.ORCA_FEISHU_BOTS_RUNTIME
-  if (envPath === 'none') return null
-  return envPath?.trim() || defaultRuntimeDescriptorPath()
+const resolveRuntimeFilePath = (): string | null => {
+  if (testOverrides && 'runtimeFilePath' in testOverrides) return testOverrides.runtimeFilePath ?? null
+  const env = process.env.ORCA_FEISHU_BOTS_RUNTIME
+  return env === 'none' ? null : env?.trim() || defaultRuntimeDescriptorPath()
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  if (activeDispose) {
-    await activeDispose().catch(() => undefined)
-    activeDispose = null
-  }
+  if (activeDispose) { await activeDispose().catch(() => undefined); activeDispose = null }
 
   const disposables: Disposable[] = []
-  const now = testOverrides?.now ?? (() => Date.now())
+  const now = testOverrides?.now ?? Date.now
+  const log = (m: string): void => orca.log(m)
   let settings = parseGlobalSettings((await orca.settings.get()) as Record<string, unknown>)
   let pluginDirInfo: PluginDirInfo = UNRESOLVED_PLUGIN_DIR
   let registrationState: RegistrationSnapshot = { state: 'idle' }
@@ -75,107 +51,59 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let callbackServer: LocalCallbackServer | null = null
 
   const store = new BridgeStore(orca.storage)
-  const draftStore = new PanelDraftStore(orca.storage, { now, log: (m) => orca.log(m) })
-  const dispatcher = testOverrides?.dispatcher ?? new OrcaWebhookDispatcher({ log: (m) => orca.log(m) })
-  const registrationClient =
-    testOverrides?.registrationClient ?? new AppRegistrationClient({ log: (m) => orca.log(m), now })
+  const draftStore = new PanelDraftStore(orca.storage, { now, log })
+  const dispatcher = testOverrides?.dispatcher ?? new OrcaWebhookDispatcher({ log })
+  const registrationClient = testOverrides?.registrationClient ?? new AppRegistrationClient({ log, now })
 
   const updateStatusBar = (snap: BridgeSnapshot): void => {
-    const total = snap.stats.totalBots
-    const connected = snap.stats.connectedBots
-    const hasError = snap.bots.some((b) => b.connection.state === 'error')
-    const hasConnecting = snap.bots.some((b) => b.connection.state === 'connecting')
-    const text =
-      total === 0
-        ? 'Feishu: No Bots'
-        : connected === total
-          ? `Feishu: ${connected}/${total}`
-          : connected > 0
-            ? `Feishu: ${connected}/${total}`
-            : hasConnecting
-              ? 'Feishu: Connecting'
-              : hasError
-                ? 'Feishu: Error'
-                : 'Feishu: Offline'
-    const tone: 'neutral' | 'success' | 'warning' | 'danger' =
-      total === 0
-        ? 'neutral'
-        : connected === total
-          ? 'success'
-          : connected > 0 || hasConnecting
-            ? 'warning'
-            : hasError
-              ? 'danger'
-              : 'neutral'
-    void orca.host
-      .call('statusBar.update', {
-        id: 'feishu-bots-status',
-        text,
-        icon: 'bot',
-        tone,
-        tooltip: `${connected}/${total} Feishu bots online (click to reconnect)`
-      })
-      .catch(() => undefined)
+    const { totalBots: total, connectedBots: connected } = snap.stats
+    const hasErr = snap.bots.some((b) => b.connection.state === 'error')
+    const hasConn = snap.bots.some((b) => b.connection.state === 'connecting')
+    const text = total === 0 ? 'Feishu: No Bots' : connected > 0 ? `Feishu: ${connected}/${total}` : hasConn ? 'Feishu: Connecting' : hasErr ? 'Feishu: Error' : 'Feishu: Offline'
+    const tone = total === 0 ? 'neutral' : connected === total ? 'success' : connected > 0 || hasConn ? 'warning' : hasErr ? 'danger' : 'neutral'
+    void orca.host.call('statusBar.update', {
+      id: 'feishu-bots-status', text, icon: 'bot', tone, tooltip: `${connected}/${total} Feishu bots online (click to reconnect)`
+    }).catch(() => undefined)
   }
 
   const manager = new BotManager({
-    store,
-    secrets: orca.secrets,
-    dispatcher,
-    getSettings: () => settings,
-    clientFactory: testOverrides?.clientFactory,
-    discoverLocalOrcaBots: testOverrides?.discoverLocalOrcaBots,
+    store, secrets: orca.secrets, dispatcher, getSettings: () => settings,
+    clientFactory: testOverrides?.clientFactory, discoverLocalOrcaBots: testOverrides?.discoverLocalOrcaBots,
     getRegistrationSnapshot: () => ({ ...registrationState }),
-    getSetupSnapshot: () => ({
-      ...pluginDirInfo,
-      callbackUrl: callbackServer?.getCallbackUrl() ?? undefined
-    }),
-    onSnapshotChanged: (snap) => {
-      orca.panels.post('bridge.snapshot', snap)
-      updateStatusBar(snap)
-    },
-    onNotify: (title, body) => {
-      void orca.host.call('notifications.show', { title, body }).catch(() => undefined)
-    },
-    now,
-    log: (m) => orca.log(m)
+    getSetupSnapshot: () => ({ ...pluginDirInfo, callbackUrl: callbackServer?.getCallbackUrl() ?? undefined }),
+    onSnapshotChanged: (snap) => { orca.panels.post('bridge.snapshot', snap); updateStatusBar(snap) },
+    onNotify: (title, body) => void orca.host.call('notifications.show', { title, body }).catch(() => undefined),
+    now, log
   })
 
   const startCallbackServer = async (port: number): Promise<void> => {
-    if (callbackServer) {
-      await callbackServer.stop().catch(() => undefined)
-      callbackServer = null
-    }
+    if (callbackServer) { await callbackServer.stop().catch(() => undefined); callbackServer = null }
     const server = new LocalCallbackServer({
-      port,
-      runtimeFilePath: resolveRuntimeFilePath(),
+      port, runtimeFilePath: resolveRuntimeFilePath(),
       handlers: {
-        onProgress: (input) => manager.handleBotProgress(input),
-        onComplete: (input) => manager.handleBotComplete(input),
-        onFail: (input) => manager.handleBotFail(input),
-        onNotify: (input) => manager.handleBotNotify(input)
+        onProgress: (i) => manager.handleBotProgress(i), onComplete: (i) => manager.handleBotComplete(i),
+        onFail: (i) => manager.handleBotFail(i), onNotify: (i) => manager.handleBotNotify(i)
       },
-      onActivity: () => {
-        void store
-          .recordMcpSeen(now())
-          .then(() => manager.emitSnapshot())
-          .catch(() => undefined)
-      },
-      log: (m) => orca.log(m)
+      onActivity: () => void store.recordMcpSeen(now()).then(() => manager.emitSnapshot()).catch(() => undefined),
+      log
     })
     await server.start()
     callbackServer = server
   }
 
   const cancelRegistration = (): RegistrationSnapshot => {
-    if (registrationAbort) {
-      registrationAbort.abort()
-      registrationAbort = null
-    }
+    if (registrationAbort) { registrationAbort.abort(); registrationAbort = null }
     if (registrationState.state === 'starting' || registrationState.state === 'waiting') {
       registrationState = { state: 'cancelled' }
       manager.emitSnapshot()
     }
+    return { ...registrationState }
+  }
+
+  const setRegError = (err: unknown): RegistrationSnapshot => {
+    registrationState = err instanceof AppRegistrationError && err.code === 'cancelled'
+      ? { state: 'cancelled' } : { state: 'failed', error: errText(err) }
+    manager.emitSnapshot()
     return { ...registrationState }
   }
 
@@ -185,253 +113,120 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     registrationAbort = ctrl
     registrationState = { state: 'starting', targetBotId: input?.botId }
     manager.emitSnapshot()
-
     try {
       const targetBotName = input?.targetBot?.trim() || input?.name?.trim() || 'OrcaBot'
       const pending = await registrationClient.begin({
-        addons: buildMinimalAddons(),
-        appName: input?.name?.trim() || `${targetBotName} (Orca)`,
-        appDescription: 'Orca Feishu Bots bridge assistant',
-        source: 'orca-feishu-bots',
-        signal: ctrl.signal,
-        onStatus: (status) => {
+        addons: buildMinimalAddons(), appName: input?.name?.trim() || `${targetBotName} (Orca)`,
+        appDescription: 'Orca Feishu Bots bridge assistant', source: 'orca-feishu-bots', signal: ctrl.signal,
+        onStatus: (s) => {
           if (registrationAbort !== ctrl) return
-          if (status.status === 'domain_switched') {
-            registrationState = { ...registrationState, brand: status.brand }
-            manager.emitSnapshot()
-          } else if (status.status === 'slow_down') {
-            registrationState = { ...registrationState, intervalMs: status.intervalMs }
-            manager.emitSnapshot()
-          }
+          if (s.status === 'domain_switched') registrationState = { ...registrationState, brand: s.brand }
+          else if (s.status === 'slow_down') registrationState = { ...registrationState, intervalMs: s.intervalMs }
+          else return
+          manager.emitSnapshot()
         }
       })
-
       registrationState = {
-        state: 'waiting',
-        targetBotId: input?.botId,
-        verificationUrl: pending.verificationUrl,
-        expiresAt: pending.expiresAt,
-        intervalMs: pending.intervalMs,
-        brand: 'feishu'
+        state: 'waiting', targetBotId: input?.botId, verificationUrl: pending.verificationUrl,
+        expiresAt: pending.expiresAt, intervalMs: pending.intervalMs, brand: 'feishu'
       }
       manager.emitSnapshot()
 
-      void pending
-        .waitForResult()
-        .then(async (result) => {
-          if (registrationAbort !== ctrl) return
-          registrationAbort = null
-          const domain = openBaseForBrand(result.brand)
-          let botId: string
-          let shouldConnect = false
-          if (input?.botId && store.getBot(input.botId)) {
-            const updated = await manager.updateBot(
-              {
-                botId: input.botId,
-                appId: result.appId,
-                appSecret: result.appSecret,
-                domain
-              },
-              { deferConnect: true }
-            )
-            botId = input.botId
-            shouldConnect = updated.autoConnect && settings.autoConnect
-          } else {
-            const created = await manager.createBot(
-              {
-                name: input?.name?.trim() || targetBotName,
-                appId: result.appId,
-                appSecret: result.appSecret,
-                domain,
-                targetBot: targetBotName,
-                webhookUrl: input?.webhookUrl?.trim() ?? '',
-                ...(input?.reuseWebhookFromBot?.trim()
-                  ? { reuseWebhookFromBot: input.reuseWebhookFromBot.trim() }
-                  : {}),
-                autoConnect: true
-              },
-              { deferConnect: true }
-            )
-            botId = created.id
-            shouldConnect = created.autoConnect && settings.autoConnect
-          }
-          await manager.prebindOwner(botId, result.appId, result.openId, input?.copyOwnerFromBotId)
-          if (shouldConnect) {
-            await manager.connectBot(botId)
-          }
-          registrationState = {
-            state: 'succeeded',
-            brand: result.brand,
-            createdBotId: botId,
-            createdAppId: result.appId
-          }
-          await draftStore.clear('add').catch(() => undefined)
-          manager.emitSnapshot()
-        })
-        .catch((err) => {
-          if (registrationAbort !== ctrl) return
-          registrationAbort = null
-          if (err instanceof AppRegistrationError && err.code === 'cancelled') {
-            registrationState = { state: 'cancelled' }
-          } else {
-            registrationState = {
-              state: 'failed',
-              error: err instanceof Error ? err.message : String(err)
-            }
-          }
-          manager.emitSnapshot()
-        })
-
+      void pending.waitForResult().then(async (result) => {
+        if (registrationAbort !== ctrl) return
+        registrationAbort = null
+        const domain = openBaseForBrand(result.brand)
+        const existing = input?.botId ? store.getBot(input.botId) : undefined
+        const profile = existing
+          ? await manager.updateBot({ botId: existing.id, appId: result.appId, appSecret: result.appSecret, domain }, { deferConnect: true })
+          : await manager.createBot({
+              name: input?.name?.trim() || targetBotName, appId: result.appId, appSecret: result.appSecret,
+              domain, targetBot: targetBotName, webhookUrl: input?.webhookUrl?.trim() ?? '',
+              ...(input?.reuseWebhookFromBot?.trim() ? { reuseWebhookFromBot: input.reuseWebhookFromBot.trim() } : {}),
+              autoConnect: true
+            }, { deferConnect: true })
+        await manager.prebindOwner(profile.id, result.appId, result.openId, input?.copyOwnerFromBotId)
+        if (profile.autoConnect && settings.autoConnect) await manager.connectBot(profile.id)
+        registrationState = { state: 'succeeded', brand: result.brand, createdBotId: profile.id, createdAppId: result.appId }
+        await draftStore.clear('add').catch(() => undefined)
+        manager.emitSnapshot()
+      }).catch((err) => { if (registrationAbort === ctrl) { registrationAbort = null; setRegError(err) } })
       return { ...registrationState }
     } catch (err) {
       if (registrationAbort === ctrl) registrationAbort = null
-      registrationState =
-        err instanceof AppRegistrationError && err.code === 'cancelled'
-          ? { state: 'cancelled' }
-          : { state: 'failed', error: err instanceof Error ? err.message : String(err) }
-      manager.emitSnapshot()
-      return { ...registrationState }
+      return setRegError(err)
     }
   }
 
-  // Register panel RPC handlers.
+  const snapRpc = <K extends keyof import('orca').PluginRequests>(method: K, fn: (input: never) => Promise<unknown>): Disposable =>
+    orca.panels.handle(method, (async (input: never) => { await fn(input); return manager.getSnapshot() }) as never)
+
   disposables.push(
     orca.panels.handle('bridge.getSnapshot', () => manager.getSnapshot()),
-    orca.panels.handle('orcaBots.refresh', async () => {
-      await manager.refreshLocalOrcaBots({ emit: true })
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('bot.create', async (input) => {
-      await manager.createBot(input)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('bot.update', async (input) => {
-      await manager.updateBot(input)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('bot.addRoute', async (input) => {
-      await manager.addBotRoute(input)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('bot.removeRoute', async (input) => {
-      await manager.removeBotRoute(input)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('bot.delete', async ({ botId }) => {
-      await manager.deleteBot(botId)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('bot.reconnect', async (input) => {
-      await manager.reconnectAll(input?.botId)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('bot.disconnect', async ({ botId }) => {
-      await manager.disconnectBot(botId)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('bot.refreshInfo', async ({ botId }) => {
-      await manager.refreshBotInfo(botId)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('owner.generateCode', async ({ botId }) => {
-      const { code, expiresAt } = await manager.createPairingCode(botId)
-      return { code, expiresAt, snapshot: manager.getSnapshot() }
-    }),
-    orca.panels.handle('owner.revoke', async ({ botId }) => {
-      await manager.revokeOwnerPairing(botId)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('owner.copyFrom', async ({ fromBotId, toBotId }) => {
-      await manager.copyOwnerFromBot(fromBotId, toBotId)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('owner.updateName', async ({ botId, ownerName }) => {
-      await manager.updateOwnerName(botId, ownerName)
-      return manager.getSnapshot()
-    }),
-    orca.panels.handle('registration.start', (input) => startRegistration(input)),
+    snapRpc('orcaBots.refresh', () => manager.refreshLocalOrcaBots({ emit: true })),
+    snapRpc('bot.create', (i) => manager.createBot(i)),
+    snapRpc('bot.update', (i) => manager.updateBot(i)),
+    snapRpc('bot.addRoute', (i) => manager.addBotRoute(i)),
+    snapRpc('bot.removeRoute', (i) => manager.removeBotRoute(i)),
+    snapRpc('bot.delete', ({ botId }: { botId: string }) => manager.deleteBot(botId)),
+    snapRpc('bot.reconnect', (i?: { botId?: string }) => manager.reconnectAll(i?.botId)),
+    snapRpc('bot.disconnect', ({ botId }: { botId: string }) => manager.disconnectBot(botId)),
+    snapRpc('bot.refreshInfo', ({ botId }: { botId: string }) => manager.refreshBotInfo(botId)),
+    snapRpc('owner.revoke', ({ botId }: { botId: string }) => manager.revokeOwnerPairing(botId)),
+    snapRpc('owner.copyFrom', ({ fromBotId, toBotId }: { fromBotId: string; toBotId: string }) => manager.copyOwnerFromBot(fromBotId, toBotId)),
+    snapRpc('owner.updateName', ({ botId, ownerName }: { botId: string; ownerName: string }) => manager.updateOwnerName(botId, ownerName)),
+    orca.panels.handle('owner.generateCode', async ({ botId }) => ({ ...(await manager.createPairingCode(botId)), snapshot: manager.getSnapshot() })),
+    orca.panels.handle('registration.start', (i) => startRegistration(i)),
     orca.panels.handle('registration.cancel', () => cancelRegistration()),
     orca.panels.handle('config.export', () => manager.exportConfig()),
     orca.panels.handle('config.import', ({ json }) => manager.importConfig(json)),
     orca.panels.handle('draft.get', () => draftStore.get()),
-    orca.panels.handle('draft.save', async (input) => {
-      await draftStore.save(input)
-      return { ok: true as const }
-    }),
-    orca.panels.handle('draft.clear', async (input) => {
-      await draftStore.clear(input?.scope)
-      return { ok: true as const }
-    })
-  )
-
-  // Register palette & status-bar commands.
-  disposables.push(
+    orca.panels.handle('draft.save', async (i) => { await draftStore.save(i); return { ok: true as const } }),
+    orca.panels.handle('draft.clear', async (i) => { await draftStore.clear(i?.scope); return { ok: true as const } }),
     orca.commands.register('feishu-bots.reconnect', async () => {
       await manager.reconnectAll()
-      const snap = manager.getSnapshot()
-      return `Feishu Bots: ${snap.stats.connectedBots}/${snap.stats.totalBots} online`
+      const s = manager.getSnapshot().stats
+      return `Feishu Bots: ${s.connectedBots}/${s.totalBots} online`
     }),
     orca.commands.register('feishu-bots.generate-pairing-code', async (args) => {
-      const botIdArg =
-        typeof args === 'object' && args !== null && 'botId' in args && typeof (args as { botId?: unknown }).botId === 'string'
-          ? (args as { botId: string }).botId
-          : store.listBots()[0]?.id
-      if (!botIdArg) return 'No Feishu bots configured yet.'
-      const { code } = await manager.createPairingCode(botIdArg)
-      return `Pairing code (valid 10m): /pair ${code}`
+      const botId = typeof args === 'object' && args !== null && 'botId' in args && typeof (args as { botId?: unknown }).botId === 'string'
+        ? (args as { botId: string }).botId : store.listBots()[0]?.id
+      return botId ? `Pairing code (valid 10m): /pair ${(await manager.createPairingCode(botId)).code}` : 'No Feishu bots configured yet.'
     }),
     orca.commands.register('feishu-bots.status', () => {
-      const snap = manager.getSnapshot()
-      return `${snap.stats.connectedBots}/${snap.stats.totalBots} bots online · ${snap.stats.inFlight} in-flight · ${snap.stats.completed} completed`
-    })
-  )
-
-  // React to global settings changes.
-  disposables.push(
+      const s = manager.getSnapshot().stats
+      return `${s.connectedBots}/${s.totalBots} bots online · ${s.inFlight} in-flight · ${s.completed} completed`
+    }),
     orca.settings.onDidChange(async () => {
       const next = parseGlobalSettings((await orca.settings.get()) as Record<string, unknown>)
       const portChanged = next.callbackPort !== settings.callbackPort
       settings = next
-      if (portChanged) {
-        await startCallbackServer(settings.callbackPort).catch((err) => {
-          orca.log(`callback server restart failed: ${err instanceof Error ? err.message : String(err)}`)
-        })
-      }
+      if (portChanged) await startCallbackServer(settings.callbackPort).catch((err) => log(`callback server restart failed: ${errText(err)}`))
       manager.emitSnapshot()
     })
   )
 
   pluginDirInfo = await resolvePluginDir({ moduleUrl: currentModuleUrl(), cwd: process.cwd() })
-  await startCallbackServer(settings.callbackPort).catch((err) => {
-    orca.log(`callback server start failed: ${err instanceof Error ? err.message : String(err)}`)
-  })
+  await startCallbackServer(settings.callbackPort).catch((err) => log(`callback server start failed: ${errText(err)}`))
   await draftStore.load()
   await manager.initialize()
 
-  const timeoutSweepTimer = setInterval(() => {
-    void manager.sweepTimeouts().catch((err) => {
-      orca.log(`periodic timeout sweep failed: ${err instanceof Error ? err.message : String(err)}`)
-    })
-  }, TIMEOUT_SWEEP_INTERVAL_MS)
-  const maybeUnrefSweep = timeoutSweepTimer as unknown as { unref?: () => void }
-  maybeUnrefSweep.unref?.()
+  const timeoutSweepTimer = unrefTimer(setInterval(() => {
+    void manager.sweepTimeouts().catch((err) => log(`periodic timeout sweep failed: ${errText(err)}`))
+  }, TIMEOUT_SWEEP_INTERVAL_MS))
 
   activeDispose = async () => {
     clearInterval(timeoutSweepTimer)
     cancelRegistration()
     for (const d of disposables) d.dispose()
-    if (callbackServer) {
-      await callbackServer.stop().catch(() => undefined)
-      callbackServer = null
-    }
+    if (callbackServer) { await callbackServer.stop().catch(() => undefined); callbackServer = null }
     await manager.dispose()
   }
 }
 
 export async function deactivate(): Promise<void> {
-  if (activeDispose) {
-    const fn = activeDispose
-    activeDispose = null
-    await fn()
-  }
+  if (!activeDispose) return
+  const fn = activeDispose
+  activeDispose = null
+  await fn()
 }

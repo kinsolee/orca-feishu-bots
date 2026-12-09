@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { LocalOrcaBot } from '../types'
 import { isValidBotName } from './routes'
+import { isPlainObject } from './utils'
 
 export function defaultOrcaBotsDir(): string {
   return join(homedir(), '.orca', 'bots')
@@ -18,10 +19,6 @@ async function isDirectoryEntry(baseDir: string, entry: Dirent): Promise<boolean
   } catch {
     return false
   }
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**

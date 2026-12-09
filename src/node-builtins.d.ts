@@ -3,6 +3,7 @@
 
 declare const process: {
   readonly pid: number
+  readonly argv: string[]
   readonly env: Record<string, string | undefined>
   readonly stdin: unknown
   readonly stdout: { write(chunk: string): boolean }

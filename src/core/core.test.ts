@@ -161,6 +161,281 @@ describe('BoundedCollection & BridgeStore storage quota', () => {
     const loaded = await col2.load()
     assert.equal(loaded.length, 40)
   })
+
+  test('isolates per-bot dedupe buckets, coalesces intermediate request writes, and reloads cleanly after flush', async () => {
+    const storage = new MemoryStorage()
+    let setCalls = 0
+    const origSet = storage.set.bind(storage)
+    storage.set = async (k, v) => {
+      setCalls++
+      return origSet(k, v)
+    }
+
+    const store = new BridgeStore(storage)
+    await store.claimMessageId('bot_quiet', 'om_keep_1', 100)
+    for (let i = 0; i < 300; i++) {
+      await store.claimMessageId('bot_noisy', `om_spam_${i}`, 200 + i)
+    }
+    assert.equal(store.hasMessageId('bot_quiet', 'om_keep_1'), true)
+
+    await store.saveRequest({
+      requestId: 'req_coal_1',
+      botId: 'bot_quiet',
+      appId: 'cli_q',
+      tenantAppScope: 'https://open.feishu.cn|bot_quiet|cli_q|Bot',
+      conversationKey: 'conv_coal_1',
+      chatId: 'oc_1',
+      chatType: 'p2p',
+      messageId: 'om_keep_1',
+      senderOpenId: 'ou_1',
+      senderName: 'Owner',
+      rawText: 'hi',
+      promptText: 'hi',
+      targetBot: 'Bot',
+      status: 'received',
+      progressHistory: [],
+      createdAt: 100,
+      updatedAt: 100,
+      deadlineAt: 600_100
+    })
+
+    const beforeCoalesced = setCalls
+    await store.updateRequest('req_coal_1', (r) => ({ ...r, status: 'dispatched', updatedAt: 101 }))
+    await store.updateRequest('req_coal_1', (r) => ({
+      ...r,
+      progressHistory: [...r.progressHistory, { at: 102, text: 'step 1' }],
+      updatedAt: 102
+    }))
+    await store.updateRequest('req_coal_1', (r) => ({
+      ...r,
+      progressHistory: [...r.progressHistory, { at: 103, text: 'step 2' }],
+      updatedAt: 103
+    }))
+    // High-frequency intermediate writes are coalesced in RAM (zero immediate disk writes).
+    assert.equal(setCalls, beforeCoalesced)
+
+    await store.flush()
+    assert.ok(setCalls > beforeCoalesced)
+
+    const reloaded = new BridgeStore(storage)
+    await reloaded.load()
+    assert.equal(reloaded.hasMessageId('bot_quiet', 'om_keep_1'), true)
+    const rec = reloaded.getRequest('req_coal_1')
+    assert.equal(rec?.status, 'dispatched')
+    assert.equal(rec?.progressHistory.length, 2)
+  })
+
+  test('migrates legacy v0.1.3 v1 dedupe, multi-shard bindings, and active+posted requests without data loss', async () => {
+    const makeLegacyReq = (id: string, status: 'received' | 'dispatched' | 'posted', i: number) => ({
+      requestId: id,
+      botId: 'bot_a',
+      appId: 'cli_a',
+      tenantAppScope: 'https://open.feishu.cn|bot_a|cli_a|Bot',
+      conversationKey: `conv_${i}`,
+      chatId: `oc_${i}`,
+      chatType: 'p2p' as const,
+      messageId: `om_req_${id}`,
+      senderOpenId: 'ou_1',
+      senderName: 'Owner',
+      rawText: `q${i}`,
+      promptText: `q${i}`,
+      targetBot: 'Bot',
+      status,
+      progressHistory: [],
+      createdAt: 1000 + i,
+      updatedAt: 1000 + i,
+      deadlineAt: 600_000 + i,
+      ...(status === 'posted' ? { postedAt: 2000 + i } : {})
+    })
+
+    const seedLegacyV1 = async (): Promise<MemoryStorage> => {
+      const s = new MemoryStorage()
+      await s.set(STORAGE_KEYS.dedupe, [
+        { key: 'bot_a:om_a1', seenAt: 100 },
+        { key: 'bot_a:om_a2', seenAt: 101 },
+        { key: 'bot_b:om_b1', seenAt: 102 },
+        { key: 'bot_b:om_b2', seenAt: 103 },
+        { key: 'bot_c:om_c1', seenAt: 104 },
+        { key: 'bot_c:om_c2', seenAt: 105 }
+      ])
+      const bindings = Array.from({ length: 48 }, (_, i) => ({
+        conversationKey: `conv_legacy_${i}`,
+        botId: i % 2 === 0 ? 'bot_a' : 'bot_b',
+        appId: i % 2 === 0 ? 'cli_a' : 'cli_b',
+        tenantAppScope: `https://open.feishu.cn|${i % 2 === 0 ? 'bot_a|cli_a' : 'bot_b|cli_b'}|Bot`,
+        chatId: `oc_${i}`,
+        chatType: 'p2p' as const,
+        threadOrRootId: `om_root_${i}`,
+        targetBot: 'Bot',
+        lastRequestId: `req_bind_${i}`,
+        lastMessageId: `om_bind_${i}`,
+        createdAt: 500 + i,
+        updatedAt: 500 + i
+      }))
+      await new BoundedCollection(s, STORAGE_KEYS.bindings).save(bindings)
+      const requests = [
+        ...Array.from({ length: 24 }, (_, i) => makeLegacyReq(`req_hist_${i}`, 'posted', i)),
+        makeLegacyReq('req_act_1', 'received', 100),
+        makeLegacyReq('req_act_2', 'dispatched', 101)
+      ]
+      await new BoundedCollection(s, STORAGE_KEYS.requests).save(requests)
+      return s
+    }
+
+    // 1. Single claimMessageId(bot_a) must migrate all legacy bots' dedupe before flipping root to v2
+    {
+      const storage = await seedLegacyV1()
+      const store = new BridgeStore(storage)
+      await store.load()
+      assert.equal(await store.claimMessageId('bot_a', 'om_a_new', 9000), true)
+
+      const reloaded = new BridgeStore(storage)
+      await reloaded.load()
+      for (const [botId, msgId] of [
+        ['bot_a', 'om_a1'], ['bot_a', 'om_a2'], ['bot_a', 'om_a_new'],
+        ['bot_b', 'om_b1'], ['bot_b', 'om_b2'],
+        ['bot_c', 'om_c1'], ['bot_c', 'om_c2']
+      ]) {
+        assert.equal(reloaded.hasMessageId(botId, msgId), true, `missing migrated dedupe ${botId}:${msgId}`)
+      }
+      assert.equal(reloaded.dedupeCount(), 7)
+    }
+
+    // 2. Single upsertBinding + flush must migrate all legacy binding shards before flipping root to v2
+    {
+      const storage = await seedLegacyV1()
+      const store = new BridgeStore(storage)
+      await store.load()
+      await store.upsertBinding({
+        conversationKey: 'conv_brand_new',
+        botId: 'bot_a',
+        appId: 'cli_a',
+        tenantAppScope: 'https://open.feishu.cn|bot_a|cli_a|Bot',
+        chatId: 'oc_new',
+        chatType: 'p2p',
+        threadOrRootId: 'om_new_root',
+        targetBot: 'Bot',
+        lastRequestId: 'req_new',
+        lastMessageId: 'om_new',
+        createdAt: 9000,
+        updatedAt: 9000
+      })
+      await store.flush()
+
+      const reloaded = new BridgeStore(storage)
+      await reloaded.load()
+      assert.equal(reloaded.bindingCount(), 49)
+      for (let i = 0; i < 48; i++) {
+        assert.ok(reloaded.getBinding(`conv_legacy_${i}`), `missing migrated binding conv_legacy_${i}`)
+      }
+      assert.ok(reloaded.getBinding('conv_brand_new'))
+    }
+
+    // 3. Single saveRequest(received) must migrate all legacy posted history + active requests (never drop history)
+    {
+      const storage = await seedLegacyV1()
+      const store = new BridgeStore(storage)
+      await store.load()
+      await store.saveRequest(makeLegacyReq('req_act_new', 'received', 200))
+
+      const reloaded = new BridgeStore(storage)
+      await reloaded.load()
+      assert.equal(reloaded.listAllRequests().length, 27)
+      for (let i = 0; i < 24; i++) {
+        assert.equal(reloaded.getRequest(`req_hist_${i}`)?.status, 'posted', `missing migrated req_hist_${i}`)
+      }
+      assert.equal(reloaded.getRequest('req_act_1')?.status, 'received')
+      assert.equal(reloaded.getRequest('req_act_2')?.status, 'dispatched')
+      assert.equal(reloaded.getRequest('req_act_new')?.status, 'received')
+
+      // 4. Reloading v2 data must NOT mark anything dirty (flush after load performs 0 writes)
+      let writesAfterV2Load = 0
+      const origSet = storage.set.bind(storage)
+      storage.set = async (k, v) => {
+        writesAfterV2Load++
+        return origSet(k, v)
+      }
+      const v2Store = new BridgeStore(storage)
+      await v2Store.load()
+      await v2Store.flush()
+      assert.equal(writesAfterV2Load, 0)
+    }
+  })
+
+  test('recovers cleanly when v2 root writes fail transiently on dedupe, bindings, and requests', async () => {
+    const storage = new MemoryStorage()
+    const failOnceKeys = new Set<string>([STORAGE_KEYS.dedupe, STORAGE_KEYS.bindings, STORAGE_KEYS.requests])
+    const origSet = storage.set.bind(storage)
+    storage.set = async (k, v) => {
+      if (failOnceKeys.has(k)) {
+        failOnceKeys.delete(k)
+        throw new Error(`simulated transient write error on ${k}`)
+      }
+      return origSet(k, v)
+    }
+
+    const store = new BridgeStore(storage)
+    // Dedupe root fails once on claimMessageId -> subsequent flush() must still register bot_f1 in root
+    await assert.rejects(() => store.claimMessageId('bot_f1', 'om_f1', 100), /simulated transient/)
+    await store.flush()
+
+    // Simulate another transient dedupe root error for bot_f2 -> subsequent claimMessageId retries root cleanly
+    failOnceKeys.add(STORAGE_KEYS.dedupe)
+    await assert.rejects(() => store.claimMessageId('bot_f2', 'om_f2a', 200), /simulated transient/)
+    assert.equal(await store.claimMessageId('bot_f2', 'om_f2b', 201), true)
+
+    // Bindings & requests root fail once on flush -> retry flush recovers cleanly
+    await store.upsertBinding({
+      conversationKey: 'conv_retry',
+      botId: 'bot_f1',
+      appId: 'cli_f1',
+      tenantAppScope: 'https://open.feishu.cn|bot_f1|cli_f1|Bot',
+      chatId: 'oc_r',
+      chatType: 'p2p',
+      threadOrRootId: 'om_r',
+      targetBot: 'Bot',
+      lastRequestId: 'req_retry_1',
+      lastMessageId: 'om_f1',
+      createdAt: 300,
+      updatedAt: 300
+    })
+    await assert.rejects(() => store.flush(), /simulated transient/)
+    await store.flush()
+
+    await assert.rejects(
+      () =>
+        store.saveRequest({
+          requestId: 'req_retry_1',
+          botId: 'bot_f1',
+          appId: 'cli_f1',
+          tenantAppScope: 'https://open.feishu.cn|bot_f1|cli_f1|Bot',
+          conversationKey: 'conv_retry',
+          chatId: 'oc_r',
+          chatType: 'p2p',
+          messageId: 'om_f1',
+          senderOpenId: 'ou_1',
+          senderName: 'Owner',
+          rawText: 'hi',
+          promptText: 'hi',
+          targetBot: 'Bot',
+          status: 'received',
+          progressHistory: [],
+          createdAt: 300,
+          updatedAt: 300,
+          deadlineAt: 600_300
+        }),
+      /simulated transient/
+    )
+    await store.flush()
+
+    const reloaded = new BridgeStore(storage)
+    await reloaded.load()
+    assert.equal(reloaded.hasMessageId('bot_f1', 'om_f1'), true)
+    assert.equal(reloaded.hasMessageId('bot_f2', 'om_f2a'), true)
+    assert.equal(reloaded.hasMessageId('bot_f2', 'om_f2b'), true)
+    assert.ok(reloaded.getBinding('conv_retry'))
+    assert.equal(reloaded.getRequest('req_retry_1')?.status, 'received')
+  })
 })
 
 describe('BotManager: pairing, cross-bot union_id reuse, group modes, timeout late delivery, and notify boundaries', () => {

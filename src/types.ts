@@ -9,7 +9,6 @@ export type GroupReplyMode = 'in-place' | 'owner-dm'
 export type ConnectionState = 'offline' | 'connecting' | 'connected' | 'error'
 export type BotInfoStatus = 'idle' | 'ok' | 'retrying' | 'error'
 export type OwnerPairingStatus = 'unpaired' | 'awaiting_first_dm' | 'paired'
-
 export type RequestStatus = 'received' | 'dispatched' | 'completed' | 'failed' | 'timeout' | 'posted'
 export type RequestOutcome = 'completed' | 'failed' | 'timeout'
 
@@ -38,30 +37,23 @@ export interface BotRouteSummary {
   isDefault: boolean
 }
 
-/** Persisted per-bot profile stored in `storage:own`. App Secret is stored separately in `secrets:own`. */
-export interface BotProfile {
-  /** Stable internal identifier (e.g. `bot_<uuid>`). */
-  id: string
-  /** Display name shown in the panel. */
+/** Shared editable fields across BotProfile, snapshots, backup entries, RPC inputs, and form drafts. */
+export interface BotCoreFields {
   name: string
-  /** Feishu/Lark self-built app ID (e.g. `cli_xxxx`). */
   appId: string
-  /** Open API base URL (`https://open.feishu.cn` or `https://open.larksuite.com`). */
   domain: string
-  /** Bound local Orca Bot name. */
   targetBot: string
-  /** Persisted Orca Bot webhook URL; never exposed in plaintext in snapshots or logs. */
   webhookUrl: string
-  /** Optional secondary `/<BotName>` fallback routes (`BotName=URL` lines or JSON object). */
   botRoutes: string
-  /** Comma/newline separated opt-in group `chat_id`s. */
   allowedChatIds: string
-  /** Allow paired Owner to trigger `/<BotName>` in allowed groups without `@bot` (opt-in). */
   allowGroupPrefixWithoutMention: boolean
-  /** Where group-triggered progress & result cards go (`in-place` default, or `owner-dm`). */
   groupReplyMode: GroupReplyMode
-  /** Automatically connect this bot on startup / save. */
   autoConnect: boolean
+}
+
+/** Persisted per-bot profile stored in `storage:own`. App Secret is stored separately in `secrets:own`. */
+export interface BotProfile extends BotCoreFields {
+  id: string
   createdAt: number
   updatedAt: number
 }
@@ -81,11 +73,8 @@ export interface OwnerPairingState {
   ownerName?: string
   pairedAt?: number
   pendingCode?: PendingPairingCode
-  /** Pre-bound creator open_id from one-click creation, verified on first DM. */
   expectedOwnerOpenId?: string
-  /** Copied tenant union_id from another paired bot, verified on first DM. */
   expectedOwnerUnionId?: string
-  /** App ID that the pre-bound expectation applies to. */
   expectedOwnerAppId?: string
   expectedOwnerSetAt?: number
   expectedOwnerMismatchAt?: number
@@ -174,20 +163,14 @@ export interface BotStats {
 }
 
 /** Public, redacted view of a BotProfile sent to the panel. */
-export interface BotProfileSnapshot {
+export interface BotProfileSnapshot
+  extends Omit<BotCoreFields, 'webhookUrl' | 'botRoutes' | 'allowedChatIds'> {
   id: string
-  name: string
-  appId: string
-  domain: string
-  targetBot: string
   hasAppSecret: boolean
   webhookConfigured: boolean
   webhookUrlPreview: string
   routes: BotRouteSummary[]
   allowedChatIds: string[]
-  allowGroupPrefixWithoutMention: boolean
-  groupReplyMode: GroupReplyMode
-  autoConnect: boolean
   connection: BotConnectionSnapshot
   ownerStatus: OwnerPairingStatus
   ownerPairing: OwnerPairingState
@@ -218,28 +201,31 @@ export interface SetupSnapshot {
   mcpLastSeenAt?: number
 }
 
-export interface RequestSummary {
-  requestId: string
-  botId: string
+export interface RequestSummary
+  extends Pick<
+    BridgeRequestRecord,
+    | 'requestId'
+    | 'botId'
+    | 'messageId'
+    | 'chatId'
+    | 'chatType'
+    | 'threadId'
+    | 'conversationKey'
+    | 'targetBot'
+    | 'senderName'
+    | 'status'
+    | 'outcome'
+    | 'errorMessage'
+    | 'deliveryError'
+    | 'deliveredLate'
+    | 'createdAt'
+    | 'updatedAt'
+  > {
   botName: string
   kind: 'request' | 'notify'
-  messageId: string
-  chatId: string
-  chatType: FeishuChatType
-  threadId?: string
-  conversationKey: string
-  targetBot: string
-  senderName: string
-  status: RequestStatus
-  outcome?: RequestOutcome
   repliedToOwnerDm?: boolean
   promptSummary: string
   answerPreview?: string
-  errorMessage?: string
-  deliveryError?: string
-  deliveredLate?: boolean
-  createdAt: number
-  updatedAt: number
 }
 
 export interface LocalOrcaBot {
@@ -250,11 +236,8 @@ export interface LocalOrcaBot {
 }
 
 export interface KnownWebhookBotInfo {
-  /** Canonical Orca Bot name as saved in an existing Feishu bot or secondary route. */
   botName: string
-  /** Human-readable Feishu bot name holding the saved Webhook URL. */
   sourceLabel: string
-  /** Redacted preview (`protocol//host/…`); never a raw Webhook URL. */
   maskedUrl: string
 }
 
@@ -288,44 +271,23 @@ export function getOwnerPairingStatus(owner: OwnerPairingState): OwnerPairingSta
 export function maskFeishuId(value: string | undefined): string | undefined {
   const clean = value?.trim()
   if (!clean) return undefined
-  if (clean.length <= 8) return `${clean.slice(0, 2)}…${clean.slice(-2)}`
-  return `${clean.slice(0, 5)}…${clean.slice(-4)}`
+  return clean.length <= 8 ? `${clean.slice(0, 2)}…${clean.slice(-2)}` : `${clean.slice(0, 5)}…${clean.slice(-4)}`
 }
 
 // --- Config Backup / Restore Schema (v1) ---
 
 export const CONFIG_BACKUP_SCHEMA_VERSION = 1 as const
-
 export type ConfigBackupDomain = 'feishu' | 'lark'
+export type ConfigBackupRouteV1 = Pick<BotRouteEntry, 'name' | 'webhookUrl'>
+export type ConfigBackupOwnerV1 = Omit<
+  OwnerPairingState,
+  'pendingCode' | 'expectedOwnerMismatchAt' | 'copiedFromBotId'
+>
 
-export interface ConfigBackupRouteV1 {
-  name: string
-  webhookUrl: string
-}
-
-export interface ConfigBackupOwnerV1 {
-  ownerOpenId?: string
-  ownerDmChatId?: string
-  ownerUnionId?: string
-  ownerName?: string
-  pairedAt?: number
-  expectedOwnerOpenId?: string
-  expectedOwnerUnionId?: string
-  expectedOwnerAppId?: string
-  expectedOwnerSetAt?: number
-}
-
-export interface ConfigBackupBotV1 {
-  name: string
-  appId: string
+export interface ConfigBackupBotV1 extends Omit<BotCoreFields, 'domain' | 'botRoutes' | 'allowedChatIds'> {
   domain: ConfigBackupDomain
-  targetBot: string
-  webhookUrl: string
   botRoutes: ConfigBackupRouteV1[]
   allowedGroups: string[]
-  allowGroupPrefixWithoutMention: boolean
-  groupReplyMode: GroupReplyMode
-  autoConnect: boolean
   owner?: ConfigBackupOwnerV1 | null
 }
 
@@ -355,31 +317,15 @@ export type PanelTab = 'bots' | 'add' | 'requests' | 'backup'
 export type AddMode = 'one-click' | 'manual'
 export type DraftClearScope = 'all' | 'add' | 'edit' | 'import' | 'owner' | 'route'
 
-export interface EditBotDraft {
-  name: string
-  appId: string
+export interface EditBotDraft extends BotCoreFields {
   appSecret: string
-  domain: string
-  targetBot: string
   targetBotCustom?: boolean
-  webhookUrl: string
   clearWebhook: boolean
-  botRoutes: string
   clearBotRoutes: boolean
-  allowedChatIds: string
-  allowGroupPrefixWithoutMention: boolean
-  groupReplyMode: GroupReplyMode
-  autoConnect: boolean
 }
 
-export interface AddBotDraft {
-  name: string
-  appId: string
-  appSecret: string
-  domain: string
-  targetBot: string
-  targetBotCustom?: boolean
-  webhookUrl: string
+export interface AddBotDraft
+  extends Pick<EditBotDraft, 'name' | 'appId' | 'appSecret' | 'domain' | 'targetBot' | 'targetBotCustom' | 'webhookUrl'> {
   copyOwnerFromBotId: string
 }
 

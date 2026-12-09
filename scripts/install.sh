@@ -12,315 +12,195 @@ Usage: install.sh [OPTIONS]
 Install the Orca Feishu Bots plugin (yakwu/orca-feishu-bots) via the Orca CLI.
 
 Options:
-  --ref <tag|branch>  Install a specific tag or branch (e.g. --ref v0.1.0)
+  --ref <tag|branch>  Install a specific tag or branch (e.g. --ref v0.1.3)
   -y, --yes           Automatically approve the plugin permission fingerprint
   -h, --help          Show this help message
-
-Examples:
-  curl -fsSL https://raw.githubusercontent.com/yakwu/orca-feishu-bots/main/scripts/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/yakwu/orca-feishu-bots/v0.1.0/scripts/install.sh | bash -s -- --ref v0.1.0
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --ref)
-      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        printf 'Error: --ref requires a non-empty value.\n' >&2
-        exit 2
-      fi
-      REF="$2"
-      shift 2
-      ;;
-    --ref=*)
-      REF="${1#*=}"
-      if [ -z "$REF" ]; then
-        printf 'Error: --ref requires a non-empty value.\n' >&2
-        exit 2
-      fi
-      shift
-      ;;
-    -y|--yes)
-      AUTO_YES=1
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      printf 'Error: unknown option: %s\n\n' "$1" >&2
-      usage >&2
-      exit 2
-      ;;
+    --ref) [ "$#" -ge 2 ] && [ -n "$2" ] || { printf 'Error: --ref requires a non-empty value.\n' >&2; exit 2; }; REF="$2"; shift 2 ;;
+    --ref=*) REF="${1#*=}"; [ -n "$REF" ] || { printf 'Error: --ref requires a non-empty value.\n' >&2; exit 2; }; shift ;;
+    -y|--yes) AUTO_YES=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'Error: unknown option: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-TARGET="$REPO"
-if [ -n "$REF" ]; then
-  TARGET="${REPO}@${REF}"
-fi
+TARGET="$REPO${REF:+@$REF}"
 
-# 1. Check orca CLI availability
 if ! command -v orca >/dev/null 2>&1; then
-  printf 'Error: `orca` CLI not found in PATH.\n' >&2
-  printf 'Please install Orca and ensure the `orca` command is available in your PATH, then re-run this script.\n' >&2
+  printf 'Error: `orca` CLI not found in PATH. Please install Orca and re-run.\n' >&2
   exit 1
 fi
-
-# 2. Check bun availability (non-blocking)
 if ! command -v bun >/dev/null 2>&1; then
-  printf 'Note: `bun` was not found in PATH. Plugin installation will continue, but installing Bun (https://bun.sh) is recommended later for attaching the MCP bridge tools to your Orca Bot.\n\n'
+  printf 'Note: `bun` not found in PATH. Continuing, but Bun (https://bun.sh) is recommended for MCP tools.\n\n'
 fi
 
-# Detect available JSON parser runtime (bun > node > python3)
 JSON_RUNTIME=""
-if command -v bun >/dev/null 2>&1; then
-  JSON_RUNTIME="bun"
-elif command -v node >/dev/null 2>&1; then
-  JSON_RUNTIME="node"
-elif command -v python3 >/dev/null 2>&1; then
-  JSON_RUNTIME="python3"
-else
-  printf 'Error: one of `bun`, `node`, or `python3` is required to parse Orca JSON output.\n' >&2
-  exit 1
-fi
+for rt in bun node python3; do
+  if command -v "$rt" >/dev/null 2>&1; then JSON_RUNTIME="$rt"; break; fi
+done
+[ -n "$JSON_RUNTIME" ] || { printf 'Error: one of `bun`, `node`, or `python3` is required to parse Orca JSON output.\n' >&2; exit 1; }
 
-parse_json_field() {
-  local json_file="$1"
-  local mode="$2"
-  local target_arg="${3:-}"
-
+# Extracts error_code, error_message, fingerprint, approve_cmd, summary into $2/* in one pass.
+inspect_orca_json() {
+  local json_file="$1" out_dir="$2" target="$3"
   if [ "$JSON_RUNTIME" = "bun" ] || [ "$JSON_RUNTIME" = "node" ]; then
     "$JSON_RUNTIME" -e '
-      const fs = require("fs");
-      const [file, mode, target] = process.argv.slice(1);
-      let raw = "";
-      try { raw = fs.readFileSync(file, "utf8"); } catch {}
-      let data = null;
-      try { data = JSON.parse(raw); } catch {}
-
-      const err = data && typeof data === "object" ? (data.error || {}) : {};
-      const errData = err && typeof err.data === "object" && err.data ? err.data : {};
-
-      function findFingerprint() {
-        const direct = [
-          errData.fingerprint,
-          errData.approvalFingerprint,
-          err.fingerprint,
-          err.approvalFingerprint,
-          data && data.approval && data.approval.fingerprint,
-          data && data.fingerprint,
-        ].find((v) => typeof v === "string" && v.trim());
-        if (direct) return direct.trim();
-
-        const texts = [
-          errData.approveCommand,
-          errData.command,
-          err.approveCommand,
-          err.command,
-          err.message,
-          data && data.message,
-          raw,
-        ].filter((v) => typeof v === "string");
-        for (const t of texts) {
-          const m = t.match(/--approve\s+([A-Za-z0-9._:-]+)/);
-          if (m && m[1]) return m[1];
+      const fs = require("fs"), path = require("path");
+      const [file, outDir, target] = process.argv.slice(1);
+      const raw = (() => { try { return fs.readFileSync(file, "utf8"); } catch { return ""; } })();
+      const data = (() => { try { return JSON.parse(raw); } catch { return null; } })();
+      const err = data && typeof data === "object" && data.error && typeof data.error === "object" ? data.error : {};
+      const ed = err.data && typeof err.data === "object" ? err.data : {};
+      const firstStr = (xs) => xs.find((v) => typeof v === "string" && v.trim())?.trim() || "";
+      let fp = firstStr([ed.fingerprint, ed.approvalFingerprint, err.fingerprint, err.approvalFingerprint, data?.approval?.fingerprint, data?.fingerprint]);
+      if (!fp) {
+        for (const t of [ed.approveCommand, ed.command, err.approveCommand, err.command, err.message, data?.message, raw]) {
+          const m = typeof t === "string" && t.match(/--approve\s+([A-Za-z0-9._:-]+)/);
+          if (m?.[1]) { fp = m[1]; break; }
         }
-        return "";
       }
-
-      if (mode === "error_code") {
-        process.stdout.write(typeof err.code === "string" ? err.code : "");
-      } else if (mode === "error_message") {
-        const msg = err.message || (data && data.message) || "";
-        process.stdout.write(typeof msg === "string" ? msg : "");
-      } else if (mode === "fingerprint") {
-        process.stdout.write(findFingerprint());
-      } else if (mode === "approve_cmd") {
-        const cmd = [
-          errData.approveCommand,
-          errData.command,
-          err.approveCommand,
-          err.command,
-        ].find((v) => typeof v === "string" && v.includes("--approve"));
-        if (cmd) {
-          process.stdout.write(cmd.trim());
-        } else {
-          const fp = findFingerprint();
-          if (fp) {
-            process.stdout.write(`orca plugin install ${target} --approve ${fp} --json`);
-          }
-        }
-      } else if (mode === "summary") {
-        const plugin = errData.plugin || (data && data.plugin) || {};
-        const grants = errData.grants || err.grants || plugin.grants || (data && data.grants) || {};
-        const caps = Array.isArray(grants.capabilities)
-          ? grants.capabilities
-          : Array.isArray(errData.capabilities)
-            ? errData.capabilities
-            : [];
-        const contribs = Array.isArray(grants.contributions)
-          ? grants.contributions
-          : Array.isArray(errData.contributions)
-            ? errData.contributions
-            : [];
-        const lines = [];
-        const name = plugin.name || errData.name || "Feishu Bots";
-        const version = plugin.version || errData.version || "";
-        const publisher = errData.publisher || plugin.publisher || "";
-        const repo = errData.repository || plugin.repository || "";
-        lines.push(`Plugin: ${name}${version ? ` (${version})` : ""}`);
-        if (publisher) lines.push(`Publisher: ${publisher}`);
-        if (repo) lines.push(`Repository: ${repo}`);
-        if (grants.execution) {
-          lines.push(`Execution: ${grants.execution}${grants.executionDescription ? ` — ${grants.executionDescription}` : ""}`);
-        }
-        if (caps.length > 0) {
-          lines.push("Capabilities:");
-          for (const c of caps) {
-            if (typeof c === "string") {
-              lines.push(`  - ${c}`);
-            } else if (c && c.kind) {
-              lines.push(`  - ${c.kind}${c.description ? `: ${c.description}` : ""}`);
-            }
-          }
-        }
-        if (contribs.length > 0) {
-          lines.push("Contributions:");
-          for (const c of contribs) {
-            if (typeof c === "string") {
-              lines.push(`  - ${c}`);
-            } else if (c && c.kind) {
-              lines.push(`  - ${c.kind}${c.name ? `: ${c.name}` : ""}`);
-            }
-          }
-        }
-        const fp = findFingerprint();
-        if (fp) lines.push(`Approval fingerprint: ${fp}`);
-        process.stdout.write(lines.join("\n"));
+      const cmd = [ed.approveCommand, ed.command, err.approveCommand, err.command].find((v) => typeof v === "string" && v.includes("--approve"))?.trim()
+        || (fp ? `orca plugin install ${target} --approve ${fp} --json` : "");
+      const plugin = ed.plugin || data?.plugin || {};
+      const grants = ed.grants || err.grants || plugin.grants || data?.grants || {};
+      const list = (a, b) => (Array.isArray(a) ? a : Array.isArray(b) ? b : []);
+      const lines = [`Plugin: ${plugin.name || ed.name || "Feishu Bots"}${plugin.version || ed.version ? ` (${plugin.version || ed.version})` : ""}`];
+      if (ed.publisher || plugin.publisher) lines.push(`Publisher: ${ed.publisher || plugin.publisher}`);
+      if (ed.repository || plugin.repository) lines.push(`Repository: ${ed.repository || plugin.repository}`);
+      if (grants.execution) lines.push(`Execution: ${grants.execution}${grants.executionDescription ? ` — ${grants.executionDescription}` : ""}`);
+      for (const [label, items, sub] of [["Capabilities", list(grants.capabilities, ed.capabilities), "description"], ["Contributions", list(grants.contributions, ed.contributions), "name"]]) {
+        if (!items.length) continue;
+        lines.push(`${label}:`);
+        for (const c of items) lines.push(typeof c === "string" ? `  - ${c}` : c?.kind ? `  - ${c.kind}${c[sub] ? `: ${c[sub]}` : ""}` : "");
       }
-    ' "$json_file" "$mode" "$target_arg"
+      if (fp) lines.push(`Approval fingerprint: ${fp}`);
+      const w = (k, v) => fs.writeFileSync(path.join(outDir, k), typeof v === "string" ? v : "");
+      w("error_code", err.code); w("error_message", err.message || data?.message); w("fingerprint", fp); w("approve_cmd", cmd); w("summary", lines.filter(Boolean).join("\n"));
+    ' "$json_file" "$out_dir" "$target"
   else
-    python3 -c '
-import json, re, sys
+    python3 - "$json_file" "$out_dir" "$target" <<'PY'
+import json, os, re, sys
 
-file_path, mode, target = sys.argv[1], sys.argv[2], sys.argv[3]
-raw = ""
-try:
-    with open(file_path, "r", encoding="utf-8") as f:
-        raw = f.read()
-except Exception:
-    pass
-
-data = None
+f, out, target = sys.argv[1:4]
+raw = open(f, encoding="utf-8").read() if os.path.exists(f) else ""
 try:
     data = json.loads(raw)
 except Exception:
-    pass
+    data = {}
+d = data if isinstance(data, dict) else {}
+err = d.get("error") if isinstance(d.get("error"), dict) else {}
+ed = err.get("data") if isinstance(err.get("data"), dict) else {}
+approval = d.get("approval") if isinstance(d.get("approval"), dict) else {}
 
-err = data.get("error", {}) if isinstance(data, dict) else {}
-if not isinstance(err, dict):
-    err = {}
-err_data = err.get("data", {}) if isinstance(err.get("data"), dict) else {}
-
-def find_fingerprint():
-    for v in (
-        err_data.get("fingerprint"),
-        err_data.get("approvalFingerprint"),
-        err.get("fingerprint"),
-        err.get("approvalFingerprint"),
-        (data.get("approval") or {}).get("fingerprint") if isinstance(data, dict) and isinstance(data.get("approval"), dict) else None,
-        data.get("fingerprint") if isinstance(data, dict) else None,
-    ):
-        if isinstance(v, str) and v.strip():
-            return v.strip()
+fp = next(
+    (
+        v.strip()
+        for v in (
+            ed.get("fingerprint"),
+            ed.get("approvalFingerprint"),
+            err.get("fingerprint"),
+            err.get("approvalFingerprint"),
+            approval.get("fingerprint"),
+            d.get("fingerprint"),
+        )
+        if isinstance(v, str) and v.strip()
+    ),
+    "",
+)
+if not fp:
     for t in (
-        err_data.get("approveCommand"),
-        err_data.get("command"),
+        ed.get("approveCommand"),
+        ed.get("command"),
         err.get("approveCommand"),
         err.get("command"),
         err.get("message"),
-        data.get("message") if isinstance(data, dict) else None,
+        d.get("message"),
         raw,
     ):
-        if isinstance(t, str):
-            m = re.search(r"--approve\s+([A-Za-z0-9._:-]+)", t)
-            if m:
-                return m.group(1)
-    return ""
-
-if mode == "error_code":
-    sys.stdout.write(err.get("code", "") if isinstance(err.get("code"), str) else "")
-elif mode == "error_message":
-    msg = err.get("message") or (data.get("message") if isinstance(data, dict) else "") or ""
-    sys.stdout.write(msg if isinstance(msg, str) else "")
-elif mode == "fingerprint":
-    sys.stdout.write(find_fingerprint())
-elif mode == "approve_cmd":
-    cmd = None
-    for v in (
-        err_data.get("approveCommand"),
-        err_data.get("command"),
-        err.get("approveCommand"),
-        err.get("command"),
-    ):
-        if isinstance(v, str) and "--approve" in v:
-            cmd = v.strip()
+        m = re.search(r"--approve\s+([A-Za-z0-9._:-]+)", t) if isinstance(t, str) else None
+        if m:
+            fp = m.group(1)
             break
-    if cmd:
-        sys.stdout.write(cmd)
-    else:
-        fp = find_fingerprint()
-        if fp:
-            sys.stdout.write(f"orca plugin install {target} --approve {fp} --json")
-elif mode == "summary":
-    plugin = err_data.get("plugin") if isinstance(err_data.get("plugin"), dict) else {}
-    if not plugin and isinstance(data, dict) and isinstance(data.get("plugin"), dict):
-        plugin = data["plugin"]
-    grants = err_data.get("grants") or err.get("grants") or plugin.get("grants") or (data.get("grants") if isinstance(data, dict) else {}) or {}
-    if not isinstance(grants, dict):
-        grants = {}
-    caps = grants.get("capabilities") if isinstance(grants.get("capabilities"), list) else (err_data.get("capabilities") if isinstance(err_data.get("capabilities"), list) else [])
-    contribs = grants.get("contributions") if isinstance(grants.get("contributions"), list) else (err_data.get("contributions") if isinstance(err_data.get("contributions"), list) else [])
-    lines = []
-    name = plugin.get("name") or err_data.get("name") or "Feishu Bots"
-    version = plugin.get("version") or err_data.get("version") or ""
-    publisher = err_data.get("publisher") or plugin.get("publisher") or ""
-    repo = err_data.get("repository") or plugin.get("repository") or ""
-    lines.append(f"Plugin: {name}" + (f" ({version})" if version else ""))
-    if publisher:
-        lines.append(f"Publisher: {publisher}")
-    if repo:
-        lines.append(f"Repository: {repo}")
-    if grants.get("execution"):
-        exec_kind = grants["execution"]
-        desc = grants.get("executionDescription") or ""
-        lines.append(f"Execution: {exec_kind}" + (f" — {desc}" if desc else ""))
-    if caps:
-        lines.append("Capabilities:")
-        for c in caps:
+
+cmd = next(
+    (
+        v.strip()
+        for v in (
+            ed.get("approveCommand"),
+            ed.get("command"),
+            err.get("approveCommand"),
+            err.get("command"),
+        )
+        if isinstance(v, str) and "--approve" in v
+    ),
+    f"orca plugin install {target} --approve {fp} --json" if fp else "",
+)
+pl = ed.get("plugin") if isinstance(ed.get("plugin"), dict) else (d.get("plugin") if isinstance(d.get("plugin"), dict) else {})
+gr = next((x for x in (ed.get("grants"), err.get("grants"), pl.get("grants"), d.get("grants")) if isinstance(x, dict)), {})
+
+name = pl.get("name") or ed.get("name") or "Feishu Bots"
+ver = pl.get("version") or ed.get("version")
+lines = [f"Plugin: {name}" + (f" ({ver})" if ver else "")]
+pub = ed.get("publisher") or pl.get("publisher")
+if pub:
+    lines.append(f"Publisher: {pub}")
+repo = ed.get("repository") or pl.get("repository")
+if repo:
+    lines.append(f"Repository: {repo}")
+if gr.get("execution"):
+    desc = gr.get("executionDescription")
+    lines.append(f"Execution: {gr['execution']}" + (f" — {desc}" if desc else ""))
+for lbl, items, sub in (
+    ("Capabilities", gr.get("capabilities") or ed.get("capabilities"), "description"),
+    ("Contributions", gr.get("contributions") or ed.get("contributions"), "name"),
+):
+    if isinstance(items, list) and items:
+        lines.append(f"{lbl}:")
+        for c in items:
             if isinstance(c, str):
                 lines.append(f"  - {c}")
             elif isinstance(c, dict) and c.get("kind"):
-                cap_kind = c["kind"]
-                desc = c.get("description") or ""
-                lines.append(f"  - {cap_kind}" + (f": {desc}" if desc else ""))
-    if contribs:
-        lines.append("Contributions:")
-        for c in contribs:
-            if isinstance(c, str):
-                lines.append(f"  - {c}")
-            elif isinstance(c, dict) and c.get("kind"):
-                contrib_kind = c["kind"]
-                cname = c.get("name") or ""
-                lines.append(f"  - {contrib_kind}" + (f": {cname}" if cname else ""))
-    fp = find_fingerprint()
-    if fp:
-        lines.append(f"Approval fingerprint: {fp}")
-    sys.stdout.write("\n".join(lines))
-' "$json_file" "$mode" "$target_arg"
+                sub_val = c.get(sub)
+                lines.append(f"  - {c['kind']}" + (f": {sub_val}" if sub_val else ""))
+if fp:
+    lines.append(f"Approval fingerprint: {fp}")
+
+for k, v in (
+    ("error_code", err.get("code")),
+    ("error_message", err.get("message") or d.get("message")),
+    ("fingerprint", fp),
+    ("approve_cmd", cmd),
+    ("summary", "\n".join(lines)),
+):
+    with open(os.path.join(out, k), "w", encoding="utf-8") as fh:
+        fh.write(v if isinstance(v, str) else "")
+PY
   fi
+}
+
+pick_json() { [ -s "$1" ] && printf '%s' "$1" || printf '%s' "$2"; }
+
+confirm_approval() {
+  local approve_cmd="$1" reply=""
+  if [ "$AUTO_YES" -eq 1 ]; then printf 'Approving plugin automatically (--yes)...\n'; return 0; fi
+  if [ -t 0 ]; then
+    printf 'Approve these permissions and complete installation? [y/N] '
+    IFS= read -r reply || reply=""
+  elif [ -t 1 ] && (exec </dev/tty) 2>/dev/null; then
+    printf 'Approve these permissions and complete installation? [y/N] '
+    IFS= read -r reply </dev/tty || reply=""
+  else
+    printf 'Non-interactive shell detected and --yes was not specified.\nRun manually to approve:\n  %s\n' "$approve_cmd"
+    exit 3
+  fi
+  case "$reply" in
+    [Yy]|[Yy][Ee][Ss]) return 0 ;;
+    *) printf 'Installation cancelled. To approve manually later, run:\n  %s\n' "$approve_cmd"; exit 1 ;;
+  esac
 }
 
 print_next_steps() {
@@ -336,100 +216,43 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 printf 'Installing %s via Orca CLI...\n' "$TARGET"
-
 set +e
 orca plugin install "$TARGET" --json >"$TMP_DIR/stdout.json" 2>"$TMP_DIR/stderr.log"
 INSTALL_EXIT=$?
 set -e
+[ "$INSTALL_EXIT" -eq 0 ] && { print_next_steps; exit 0; }
 
-if [ "$INSTALL_EXIT" -eq 0 ]; then
-  print_next_steps
-  exit 0
-fi
-
-JSON_FILE="$TMP_DIR/stdout.json"
-if [ ! -s "$JSON_FILE" ] && [ -s "$TMP_DIR/stderr.log" ]; then
-  JSON_FILE="$TMP_DIR/stderr.log"
-fi
-
-ERROR_CODE="$(parse_json_field "$JSON_FILE" "error_code" "$TARGET")"
+JSON_FILE="$(pick_json "$TMP_DIR/stdout.json" "$TMP_DIR/stderr.log")"
+inspect_orca_json "$JSON_FILE" "$TMP_DIR" "$TARGET"
+ERROR_CODE="$(cat "$TMP_DIR/error_code")"
 
 if [ "$INSTALL_EXIT" -eq 3 ] && { [ "$ERROR_CODE" = "approval_required" ] || [ "$ERROR_CODE" = "approval_stale" ]; }; then
-  SUMMARY="$(parse_json_field "$JSON_FILE" "summary" "$TARGET")"
-  FINGERPRINT="$(parse_json_field "$JSON_FILE" "fingerprint" "$TARGET")"
-  APPROVE_CMD="$(parse_json_field "$JSON_FILE" "approve_cmd" "$TARGET")"
+  SUMMARY="$(cat "$TMP_DIR/summary")"
+  FINGERPRINT="$(cat "$TMP_DIR/fingerprint")"
+  APPROVE_CMD="$(cat "$TMP_DIR/approve_cmd")"
 
   printf '\nOrca requires your approval before installing this plugin:\n\n'
-  if [ -n "$SUMMARY" ]; then
-    printf '%s\n\n' "$SUMMARY"
-  fi
-  if [ -n "$APPROVE_CMD" ]; then
-    printf 'Approval command:\n  %s\n\n' "$APPROVE_CMD"
-  fi
+  [ -n "$SUMMARY" ] && printf '%s\n\n' "$SUMMARY"
+  [ -n "$APPROVE_CMD" ] && printf 'Approval command:\n  %s\n\n' "$APPROVE_CMD"
+  [ -n "$FINGERPRINT" ] || { printf 'Error: could not extract approval fingerprint from Orca output.\n' >&2; cat "$JSON_FILE" >&2; exit 3; }
 
-  if [ -z "$FINGERPRINT" ]; then
-    printf 'Error: could not extract approval fingerprint from Orca output.\n' >&2
-    cat "$JSON_FILE" >&2
-    exit 3
-  fi
-
-  if [ "$AUTO_YES" -eq 1 ]; then
-    printf 'Approving plugin automatically (--yes)...\n'
-  elif [ -t 0 ]; then
-    printf 'Approve these permissions and complete installation? [y/N] '
-    IFS= read -r REPLY || REPLY=""
-    case "$REPLY" in
-      [Yy]|[Yy][Ee][Ss]) ;;
-      *)
-        printf 'Installation cancelled. To approve manually later, run:\n  %s\n' "$APPROVE_CMD"
-        exit 1
-        ;;
-    esac
-  elif [ -t 1 ] && (exec </dev/tty) 2>/dev/null; then
-    printf 'Approve these permissions and complete installation? [y/N] '
-    IFS= read -r REPLY </dev/tty || REPLY=""
-    case "$REPLY" in
-      [Yy]|[Yy][Ee][Ss]) ;;
-      *)
-        printf 'Installation cancelled. To approve manually later, run:\n  %s\n' "$APPROVE_CMD"
-        exit 1
-        ;;
-    esac
-  else
-    printf 'Non-interactive shell detected and --yes was not specified.\n'
-    printf 'Review the permissions above and run the following command manually to approve installation:\n  %s\n' "$APPROVE_CMD"
-    exit 3
-  fi
+  confirm_approval "$APPROVE_CMD"
 
   set +e
   orca plugin install "$TARGET" --approve "$FINGERPRINT" --json >"$TMP_DIR/approve_stdout.json" 2>"$TMP_DIR/approve_stderr.log"
   APPROVE_EXIT=$?
   set -e
+  [ "$APPROVE_EXIT" -eq 0 ] && { print_next_steps; exit 0; }
 
-  if [ "$APPROVE_EXIT" -eq 0 ]; then
-    print_next_steps
-    exit 0
-  fi
-
-  APPROVE_JSON="$TMP_DIR/approve_stdout.json"
-  if [ ! -s "$APPROVE_JSON" ] && [ -s "$TMP_DIR/approve_stderr.log" ]; then
-    APPROVE_JSON="$TMP_DIR/approve_stderr.log"
-  fi
-  APPROVE_MSG="$(parse_json_field "$APPROVE_JSON" "error_message" "$TARGET")"
+  APPROVE_JSON="$(pick_json "$TMP_DIR/approve_stdout.json" "$TMP_DIR/approve_stderr.log")"
+  inspect_orca_json "$APPROVE_JSON" "$TMP_DIR" "$TARGET"
+  APPROVE_MSG="$(cat "$TMP_DIR/error_message")"
   printf 'Error: plugin approval/installation failed (exit %s).\n' "$APPROVE_EXIT" >&2
-  if [ -n "$APPROVE_MSG" ]; then
-    printf '%s\n' "$APPROVE_MSG" >&2
-  else
-    cat "$APPROVE_JSON" >&2
-  fi
+  [ -n "$APPROVE_MSG" ] && printf '%s\n' "$APPROVE_MSG" >&2 || cat "$APPROVE_JSON" >&2
   exit "$APPROVE_EXIT"
 fi
 
-ERROR_MSG="$(parse_json_field "$JSON_FILE" "error_message" "$TARGET")"
+ERROR_MSG="$(cat "$TMP_DIR/error_message")"
 printf 'Error: `orca plugin install %s` failed (exit %s).\n' "$TARGET" "$INSTALL_EXIT" >&2
-if [ -n "$ERROR_MSG" ]; then
-  printf '%s\n' "$ERROR_MSG" >&2
-else
-  cat "$JSON_FILE" >&2
-fi
+[ -n "$ERROR_MSG" ] && printf '%s\n' "$ERROR_MSG" >&2 || cat "$JSON_FILE" >&2
 exit "$INSTALL_EXIT"
