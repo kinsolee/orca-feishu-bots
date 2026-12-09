@@ -123,6 +123,8 @@ export interface GuardContext {
   now: number
 }
 
+const omitPendingCode = ({ pendingCode: _drop, ...rest }: OwnerPairingState): OwnerPairingState => rest
+
 function evaluatePairingVerification(msg: FeishuIncomingMessage, ownerState: OwnerPairingState, now: number, defaultBotName: string): GuardDecision {
   const attempt = extractPairingAttempt(msg.text), pending = ownerState.pendingCode
   if (!attempt) {
@@ -132,7 +134,7 @@ function evaluatePairingVerification(msg: FeishuIncomingMessage, ownerState: Own
     return { action: 'reply_only', reason: 'pairing_required', replyText: '当前没有有效的配对码。请先在 Orca「Feishu Bots」面板生成新的 6 位配对码后再发送。' }
   }
   if (now > pending.expiresAt) {
-    return { action: 'reply_only', reason: 'pairing_expired', nextOwnerState: { ...ownerState, pendingCode: undefined }, replyText: '该配对码已过期（有效期 10 分钟）。请在 Orca「Feishu Bots」面板重新生成配对码。' }
+    return { action: 'reply_only', reason: 'pairing_expired', nextOwnerState: omitPendingCode(ownerState), replyText: '该配对码已过期（有效期 10 分钟）。请在 Orca「Feishu Bots」面板重新生成配对码。' }
   }
   if (attempt === pending.code) {
     const isSameOwner = Boolean(ownerState.ownerOpenId && msg.senderOpenId === ownerState.ownerOpenId)
@@ -143,14 +145,14 @@ function evaluatePairingVerification(msg: FeishuIncomingMessage, ownerState: Own
       nextOwnerState: {
         ownerOpenId: msg.senderOpenId, ownerDmChatId: msg.chatId,
         ...(unionId ? { ownerUnionId: unionId } : {}), ...(ownerName ? { ownerName } : {}),
-        pairedAt: now, pendingCode: undefined
+        pairedAt: now
       },
       replyText: `配对成功！已将当前飞书账号绑定为本机 Orca Bot (${defaultBotName}) 的唯一 Owner。现在可直接私聊发送需求，或在白名单群内 \`@机器人\` 触发。`
     }
   }
   const nextAttempts = pending.attempts + 1
   if (nextAttempts >= pending.maxAttempts) {
-    return { action: 'reply_only', reason: 'pairing_locked', nextOwnerState: { ...ownerState, pendingCode: undefined }, replyText: `配对码错误次数已达上限（${pending.maxAttempts} 次），当前配对码已作废。请在 Orca 面板重新生成。` }
+    return { action: 'reply_only', reason: 'pairing_locked', nextOwnerState: omitPendingCode(ownerState), replyText: `配对码错误次数已达上限（${pending.maxAttempts} 次），当前配对码已作废。请在 Orca 面板重新生成。` }
   }
   return {
     action: 'reply_only', reason: 'pairing_invalid',

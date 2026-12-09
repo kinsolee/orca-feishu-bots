@@ -230,15 +230,19 @@ export class RequestEngine {
       domain: bot.domain, botId: bot.id, appId: bot.appId, targetBot: decision.targetBot,
       chatId: msg.chatId, chatType: msg.chatType, threadId: msg.threadId, rootId: msg.rootId, messageId: msg.messageId
     })
+    const ownerDm = ownerDmTargetFor(msg, bot.groupReplyMode, ownerState)
     return {
       conv, timeoutMs,
       record: {
         requestId: `req_${randomUUID()}`, botId: bot.id, appId: bot.appId, tenantAppScope: conv.tenantAppScope,
-        messageId: msg.messageId, chatId: msg.chatId, chatType: msg.chatType, rootId: msg.rootId, parentId: msg.parentId,
-        threadId: msg.threadId, conversationKey: conv.conversationKey, senderOpenId: msg.senderOpenId,
+        messageId: msg.messageId, chatId: msg.chatId, chatType: msg.chatType,
+        ...(msg.rootId !== undefined ? { rootId: msg.rootId } : {}),
+        ...(msg.parentId !== undefined ? { parentId: msg.parentId } : {}),
+        ...(msg.threadId !== undefined ? { threadId: msg.threadId } : {}),
+        conversationKey: conv.conversationKey, senderOpenId: msg.senderOpenId,
         senderName: msg.senderName?.trim() || ownerState.ownerName || 'Owner', rawText: msg.text,
         promptText: decision.promptText, targetBot: decision.targetBot, status: 'received' as const,
-        ownerDm: ownerDmTargetFor(msg, bot.groupReplyMode, ownerState), progressHistory: [],
+        ...(ownerDm !== undefined ? { ownerDm } : {}), progressHistory: [],
         createdAt: currentNow, updatedAt: currentNow, deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
       }
     }

@@ -26,7 +26,10 @@ interface TaskResult {
 function runTask(task: TaskSpec): Promise<TaskResult> {
   return new Promise((resolve) => {
     const start = performance.now()
-    const child = spawn(task.cmd, task.args, { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(task.cmd, task.args, {
+      env: { ...process.env, ORCA_FEISHU_BOTS_RUNTIME: process.env.ORCA_FEISHU_BOTS_RUNTIME ?? 'none' },
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8')

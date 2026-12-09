@@ -49,7 +49,9 @@ function utf8ByteLength(str: string): number {
   return bytes
 }
 
-export const serializedBytes = (value: unknown): number => utf8ByteLength(JSON.stringify(value))
+export const serializedBytes = (value: unknown): number => utf8ByteLength(JSON.stringify(value) ?? 'null')
+
+export const toStrictJson = <T>(value: T): JsonValue => JSON.parse(JSON.stringify(value) ?? 'null') as JsonValue
 
 const cloneBinding = (b: ConversationBinding): ConversationBinding => ({ ...b })
 const cloneRequest = (r: BridgeRequestRecord): BridgeRequestRecord => ({
@@ -64,8 +66,9 @@ export async function writeBoundedValue(
   value: unknown,
   knownBytes?: number
 ): Promise<void> {
-  if ((knownBytes ?? serializedBytes(value)) > STORAGE_VALUE_BYTES) throw new Error(`Storage budget exceeded for ${key}`)
-  await storage.set(key, value as JsonValue)
+  const json = JSON.stringify(value) ?? 'null'
+  if ((knownBytes ?? utf8ByteLength(json)) > STORAGE_VALUE_BYTES) throw new Error(`Storage budget exceeded for ${key}`)
+  await storage.set(key, JSON.parse(json) as JsonValue)
 }
 
 function shardOf(key: string): number {
@@ -108,7 +111,7 @@ export class BoundedCollection {
     const previousPages = this.activePages
     const totalBytes = knownBytes ?? serializedBytes(records)
     if (totalBytes <= STORAGE_VALUE_BYTES) {
-      await this.storage.set(this.key, records as JsonValue)
+      await writeBoundedValue(this.storage, this.key, records, totalBytes)
       this.activePages = []
     } else {
       const slot = previousPages[0]?.startsWith(`${this.pagePrefix}0:`) ? 1 : 0
@@ -153,18 +156,23 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
   const preview = (text: string | undefined, limit: number): string | undefined =>
     text === undefined ? undefined : truncateRunes(text.trim(), limit)
   const progressHistory = !record.outcome && !posted
-    ? (record.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries).map((e) => ({
-        at: e.at, stage: preview(e.stage, CARD_TEXT_LIMITS.progressStage), text: preview(e.text, CARD_TEXT_LIMITS.progressText) ?? ''
-      }))
+    ? (record.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries).map((e) => {
+        const stage = preview(e.stage, CARD_TEXT_LIMITS.progressStage)
+        return { at: e.at, ...(stage !== undefined ? { stage } : {}), text: preview(e.text, CARD_TEXT_LIMITS.progressText) ?? '' }
+      })
     : []
+  const { finalAnswer: rawFinal, errorMessage: rawError, deliveryError: rawDelivery, ...rest } = record
+  const finalAnswer = preview(rawFinal, posted ? 120 : CARD_TEXT_LIMITS.answer)
+  const errorMessage = preview(rawError, posted ? 200 : CARD_TEXT_LIMITS.error)
+  const deliveryError = preview(rawDelivery, 240)
   return {
-    ...record,
+    ...rest,
     rawText: posted ? '' : (preview(record.rawText, CARD_TEXT_LIMITS.prompt) ?? ''),
     promptText: preview(record.promptText || record.rawText, posted ? 80 : CARD_TEXT_LIMITS.prompt) ?? '',
     progressHistory,
-    finalAnswer: preview(record.finalAnswer, posted ? 120 : CARD_TEXT_LIMITS.answer),
-    errorMessage: preview(record.errorMessage, posted ? 200 : CARD_TEXT_LIMITS.error),
-    deliveryError: preview(record.deliveryError, 240)
+    ...(finalAnswer !== undefined ? { finalAnswer } : {}),
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
+    ...(deliveryError !== undefined ? { deliveryError } : {})
   }
 }
 
@@ -786,15 +794,57 @@ export class BridgeStore {
     }
   }
 
+  private snapshotRequestState() {
+    return {
+      requestsMap: new Map(this.requestsMap),
+      requestBytes: new Map(this.requestBytes),
+      totalRequestBytes: this.totalRequestBytes,
+      activeRequestIds: new Set(this.activeRequestIds),
+      postedOrder: new Map(this.postedOrder),
+      historyShards: this.historyShards.map((s) => new Set(s)),
+      messageRequestKeys: new Set(this.messageRequestKeys),
+      activeBindingRefs: new Map(this.activeBindingRefs),
+      dirtyActive: this.dirtyActive,
+      dirtyHistoryShards: new Set(this.dirtyHistoryShards),
+      dirtyRequestsRoot: this.dirtyRequestsRoot
+    }
+  }
+
+  private restoreRequestState(snap: ReturnType<BridgeStore['snapshotRequestState']>): void {
+    this.requestsMap = snap.requestsMap
+    this.requestBytes = snap.requestBytes
+    this.totalRequestBytes = snap.totalRequestBytes
+    this.activeRequestIds = snap.activeRequestIds
+    this.postedOrder = snap.postedOrder
+    this.historyShards = snap.historyShards
+    this.messageRequestKeys = snap.messageRequestKeys
+    this.activeBindingRefs = snap.activeBindingRefs
+    this.dirtyActive = snap.dirtyActive
+    this.dirtyHistoryShards = snap.dirtyHistoryShards
+    this.dirtyRequestsRoot = snap.dirtyRequestsRoot
+  }
+
   async saveRequest(record: BridgeRequestRecord): Promise<BridgeRequestRecord> {
     return this.enqueue(async () => {
       await this.load()
+      const snap = this.snapshotRequestState()
       const compacted = compactRequest(cloneRequest(record))
       this.indexRequestInMemory(compacted, true)
       if (!this.requestsRootIsV2) this.dirtyRequestsRoot = true
-      // Durable boundary: immediately flush new received/notify record (and complete v1->v2 migration if pending).
-      if (compacted.status === 'posted' || this.dirtyHistoryShards.size > 0) await this.flushLocked()
-      else await this.flushActiveOnly()
+      const hadDirtyActive = this.dirtyActive
+      try {
+        // Durable boundary: immediately flush new received/notify record (and complete v1->v2 migration if pending).
+        if (compacted.status === 'posted' || this.dirtyHistoryShards.size > 0) await this.flushLocked()
+        else await this.flushActiveOnly()
+      } catch (err) {
+        const activeFlushed = hadDirtyActive && !this.dirtyActive
+        const payloadPersisted = !this.dirtyActive && this.dirtyHistoryShards.size === 0
+        const pendingRoot = payloadPersisted && this.dirtyRequestsRoot && !this.requestsRootIsV2
+        this.restoreRequestState(snap)
+        if (pendingRoot) this.dirtyRequestsRoot = true
+        else if (activeFlushed) this.dirtyActive = true
+        throw err
+      }
       return cloneRequest(compacted)
     })
   }

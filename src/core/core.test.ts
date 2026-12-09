@@ -1,3 +1,7 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type { JsonValue } from 'orca/host'
 import { assert, describe, test } from 'orca/testing'
 import type {
@@ -17,17 +21,41 @@ import {
   buildAutomationCommand,
   buildMcpToolCommand,
   buildStreamableHttpMcpEndpoint,
-  resolvePluginDir
+  resolvePluginDir,
+  syncStableMcpBridge
 } from './setup-guide'
 import { BoundedCollection, BridgeStore, STORAGE_KEYS, STORAGE_VALUE_BYTES, type KeyValueStorage } from './store'
 import { buildCacheFriendlyPayload, OrcaWebhookDispatcher, type BotDispatchPayload } from './webhook'
 
+/** Mirrors Orca's zod `z.json()` IPC check: rejects any `undefined` property/element or non-finite number. */
+function assertStrictJsonValue(value: unknown): void {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('value: Invalid input')
+    return
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) assertStrictJsonValue(value[i])
+    return
+  }
+  if (typeof value === 'object') {
+    for (const k of Object.keys(value as Record<string, unknown>)) {
+      assertStrictJsonValue((value as Record<string, unknown>)[k])
+    }
+    return
+  }
+  throw new Error('value: Invalid input')
+}
+
 class MemoryStorage implements KeyValueStorage {
   readonly data = new Map<string, JsonValue>()
+  onSet?: (key: string, value: JsonValue) => void | Promise<void>
   async get(key: string): Promise<JsonValue | null> {
     return this.data.has(key) ? structuredClone(this.data.get(key)!) : null
   }
   async set(key: string, value: JsonValue): Promise<void> {
+    assertStrictJsonValue(value)
+    if (this.onSet) await this.onSet(key, value)
     const bytes = new TextEncoder().encode(JSON.stringify(value)).length
     if (bytes > 262_144) throw new Error('Orca storage value too large')
     this.data.set(key, structuredClone(value))
@@ -1462,5 +1490,241 @@ describe('Phase 3: lazy context loading, zero-token slash commands, and tiered f
     assert.equal(calls[4].url, 'https://hooks.local/flagship-secret')
 
     await manager.dispose()
+  })
+})
+
+describe('v0.2.3 regressions: strict JSON storage writes, saveRequest rollback, and stable MCP bridge', () => {
+  test('RequestEngine dispatches inbound DM/group messages with omitted optional fields under strict z.json() storage', async () => {
+    const storage = new MemoryStorage()
+    const secrets = new MemorySecrets()
+    const store = new BridgeStore(storage)
+    const dispatched: BotDispatchPayload[] = []
+    let now = 1_700_000_000_000
+
+    const manager = new BotManager({
+      store,
+      secrets,
+      dispatcher: {
+        dispatch: async (payload) => {
+          dispatched.push(payload)
+          return { accepted: true, statusCode: 200 }
+        }
+      },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS }),
+      clientFactory: (bot) => new MockFeishuClient(`ou_bot_${bot.appId}`),
+      now: () => now
+    })
+
+    const bot = await manager.createBot({
+      name: 'StrictBot',
+      appId: 'cli_strict',
+      appSecret: 'sec_strict',
+      targetBot: 'StrictOrca',
+      webhookUrl: 'https://hooks.local/strict',
+      allowedChatIds: 'oc_grp_strict'
+    })
+
+    // 1. Pairing expiry clears pendingCode without passing `undefined` keys to storage.set
+    const expired = await manager.createPairingCode(bot.id)
+    now += PAIRING_TTL_MS + 1_000
+    const expRes = await manager.handleIncomingMessage(
+      bot.id,
+      makeMsg({ chatId: 'oc_dm_strict', text: `/pair ${expired.code}` })
+    )
+    assert.equal(expRes.handled, true)
+    assert.equal(expRes.reason, 'pairing_expired')
+    assert.equal('pendingCode' in store.getOwnerState(bot.id), false)
+
+    // 2. Pairing lockout clears pendingCode cleanly under strict storage validation
+    const lockCode = await manager.createPairingCode(bot.id)
+    const wrong = lockCode.code === '000000' ? '111111' : '000000'
+    for (let i = 0; i < PAIRING_MAX_ATTEMPTS; i++) {
+      await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_strict', text: `/pair ${wrong}` }))
+    }
+    assert.equal('pendingCode' in store.getOwnerState(bot.id), false)
+
+    // 3. Successful pairing clears pendingCode cleanly
+    const valid = await manager.createPairingCode(bot.id)
+    const pairRes = await manager.handleIncomingMessage(
+      bot.id,
+      makeMsg({ chatId: 'oc_dm_strict', text: `/pair ${valid.code}` })
+    )
+    assert.equal(pairRes.reason, 'pair_success')
+    assert.equal('pendingCode' in store.getOwnerState(bot.id), false)
+
+    // 4. Inbound DM with omitted rootId/parentId/threadId/ownerDm persists cleanly and dispatches webhook
+    const dmRes = await manager.handleIncomingMessage(
+      bot.id,
+      makeMsg({
+        messageId: 'om_strict_dm_1',
+        chatId: 'oc_dm_strict',
+        rootId: undefined,
+        parentId: undefined,
+        threadId: undefined,
+        text: 'hello strict storage'
+      })
+    )
+    assert.equal(dmRes.handled, true)
+    assert.equal(dmRes.reason, 'dispatched')
+    assert.equal(dispatched.length, 1)
+    assert.equal(dispatched[0].text, 'hello strict storage')
+
+    // 5. Completing the request also persists without undefined deliveryError/errorMessage fields
+    const done = await manager.handleBotComplete({ requestId: dmRes.requestId!, answer: 'all good' })
+    assert.equal(done.ok, true)
+    await store.flush()
+    assert.equal(store.getRequest(dmRes.requestId!)?.status, 'posted')
+
+    await manager.dispose()
+  })
+
+  test('BridgeStore.saveRequest rolls back in-memory indexes on storage.set error (new and overwrite) so Feishu redelivery succeeds', async () => {
+    const storage = new MemoryStorage()
+    const secrets = new MemorySecrets()
+    const store = new BridgeStore(storage)
+    const dispatched: BotDispatchPayload[] = []
+
+    const manager = new BotManager({
+      store,
+      secrets,
+      dispatcher: {
+        dispatch: async (payload) => {
+          dispatched.push(payload)
+          return { accepted: true, statusCode: 200 }
+        }
+      },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS }),
+      clientFactory: (bot) => new MockFeishuClient(`ou_bot_${bot.appId}`)
+    })
+
+    const bot = await manager.createBot({
+      name: 'RollbackBot',
+      appId: 'cli_rollback',
+      appSecret: 'sec_rollback',
+      targetBot: 'RollbackOrca',
+      webhookUrl: 'https://hooks.local/rollback'
+    })
+    const { code } = await manager.createPairingCode(bot.id)
+    await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_rb', text: `/pair ${code}` }))
+
+    // Inject transient failure on requests:active write
+    let failActiveWrites = true
+    storage.onSet = (key) => {
+      if (failActiveWrites && key === `${STORAGE_KEYS.requests}:active`) {
+        throw new Error('simulated storage write failure')
+      }
+    }
+
+    const msg = makeMsg({ messageId: 'om_retry_same_id', chatId: 'oc_dm_rb', text: 'please run this' })
+    await assert.rejects(
+      () => manager.handleIncomingMessage(bot.id, msg),
+      /simulated storage write failure/
+    )
+
+    // Both dedupe and request indexes must be completely rolled back!
+    assert.equal(store.hasMessageId(bot.id, msg.messageId), false)
+    assert.equal(store.hasRequestForMessage(bot.id, msg.messageId), false)
+    assert.equal(store.listAllRequests().length, 0)
+    assert.equal(dispatched.length, 0)
+
+    // Once storage recovers, Feishu redelivering the exact same messageId is accepted and dispatched!
+    failActiveWrites = false
+    const redelivered = await manager.handleIncomingMessage(bot.id, msg)
+    assert.equal(redelivered.handled, true)
+    assert.equal(redelivered.reason, 'dispatched')
+    assert.equal(dispatched.length, 1)
+    assert.equal(store.hasRequestForMessage(bot.id, msg.messageId), true)
+
+    // Overwrite rollback: saving an overwrite that fails restores the prior record intact
+    const existing = store.getRequest(redelivered.requestId!)!
+    failActiveWrites = true
+    await assert.rejects(
+      () => store.saveRequest({ ...existing, messageId: 'om_overwrite_failed', promptText: 'mutated' }),
+      /simulated storage write failure/
+    )
+    assert.equal(store.getRequest(existing.requestId)?.promptText, existing.promptText)
+    assert.equal(store.hasRequestForMessage(bot.id, existing.messageId), true)
+    assert.equal(store.hasRequestForMessage(bot.id, 'om_overwrite_failed'), false)
+
+    await manager.dispose()
+  })
+
+  test('syncStableMcpBridge atomically mirrors scripts/mcp-bridge.ts and updates on change without polluting ~/.orca-feishu-bots', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-mcp-sync-'))
+    try {
+      const srcFile = join(dir, 'source-mcp-bridge.ts')
+      const targetFile = join(dir, 'stable', 'mcp-bridge.ts')
+      const realSource = await readFile(join(process.cwd(), 'scripts', 'mcp-bridge.ts'), 'utf8')
+      await writeFile(srcFile, realSource, { encoding: 'utf8' })
+
+      const synced1 = await syncStableMcpBridge(srcFile, targetFile)
+      assert.equal(synced1, targetFile)
+      assert.equal(await readFile(targetFile, 'utf8'), realSource)
+
+      // Idempotent second sync with identical content
+      const synced2 = await syncStableMcpBridge(srcFile, targetFile)
+      assert.equal(synced2, targetFile)
+
+      // Source update atomically refreshes the stable entry
+      const updatedSource = `${realSource}\n// v0.2.3 updated\n`
+      await writeFile(srcFile, updatedSource, { encoding: 'utf8' })
+      await syncStableMcpBridge(srcFile, targetFile)
+      assert.equal(await readFile(targetFile, 'utf8'), updatedSource)
+
+      const cmd = buildMcpToolCommand(synced1, '主理人')
+      assert.equal(cmd, `orca bot tools add "bun '${targetFile}'" --name feishu-bots --bot '主理人' --json`)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('resolvePluginDir locates plugin root from bundled <hash>/dist/worker.js (and root worker.js) under unrelated cwd and syncs MCP bridge', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-bundled-layout-'))
+    try {
+      const pluginRoot = join(dir, '8d4a2c6e923c1e31')
+      const unrelatedCwd = join(dir, 'unrelated-cwd')
+      const stableTarget = join(dir, 'home-orca-feishu-bots', 'mcp-bridge.ts')
+      const realSource = await readFile(join(process.cwd(), 'scripts', 'mcp-bridge.ts'), 'utf8')
+
+      await mkdir(join(pluginRoot, 'dist'), { recursive: true })
+      await mkdir(join(pluginRoot, 'scripts'), { recursive: true })
+      await mkdir(join(pluginRoot, 'src', 'core'), { recursive: true })
+      await mkdir(unrelatedCwd, { recursive: true })
+      await writeFile(join(pluginRoot, 'orca-plugin.json'), JSON.stringify({ id: 'feishu-bots', version: '0.2.3' }), { encoding: 'utf8' })
+      await writeFile(join(pluginRoot, 'scripts', 'mcp-bridge.ts'), realSource, { encoding: 'utf8' })
+      await writeFile(join(pluginRoot, 'dist', 'worker.js'), '// bundled worker\n', { encoding: 'utf8' })
+      await writeFile(join(pluginRoot, 'worker.js'), '// root worker\n', { encoding: 'utf8' })
+      await writeFile(join(pluginRoot, 'src', 'core', 'setup-guide.ts'), '// source module\n', { encoding: 'utf8' })
+
+      const expectedRoot = resolve(pluginRoot)
+      const expectedBridge = join(expectedRoot, 'scripts', 'mcp-bridge.ts')
+
+      // 1. Bundled installed layout: <install>/<hash>/dist/worker.js + non-plugin cwd
+      const fromDist = await resolvePluginDir({
+        moduleUrl: pathToFileURL(join(pluginRoot, 'dist', 'worker.js')).href,
+        cwd: unrelatedCwd
+      })
+      assert.equal(fromDist.pluginDirSource, 'module')
+      assert.equal(fromDist.pluginDir, expectedRoot)
+      assert.equal(fromDist.mcpBridgePath, expectedBridge)
+
+      // 2. Syncs stable MCP bridge from resolved bundled path
+      const synced = await syncStableMcpBridge(fromDist.mcpBridgePath!, stableTarget)
+      assert.equal(synced, resolve(stableTarget))
+      assert.equal(await readFile(stableTarget, 'utf8'), realSource)
+
+      // 3. Root-level worker.js and source src/core/setup-guide.ts layouts also resolve cleanly
+      for (const rel of ['worker.js', join('src', 'core', 'setup-guide.ts')]) {
+        const info = await resolvePluginDir({
+          moduleUrl: pathToFileURL(join(pluginRoot, rel)).href,
+          cwd: unrelatedCwd
+        })
+        assert.equal(info.pluginDirSource, 'module')
+        assert.equal(info.pluginDir, expectedRoot)
+        assert.equal(info.mcpBridgePath, expectedBridge)
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

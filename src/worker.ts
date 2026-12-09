@@ -3,8 +3,15 @@ import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { defaultRuntimeDescriptorPath, LocalCallbackServer } from './bridge/callback-server'
 import { BotManager, type FeishuClientFactory } from './core/bot-manager'
 import { PanelDraftStore } from './core/draft-store'
-import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './core/setup-guide'
-import { BridgeStore } from './core/store'
+import {
+  currentModuleUrl,
+  defaultStableMcpBridgePath,
+  resolvePluginDir,
+  syncStableMcpBridge,
+  UNRESOLVED_PLUGIN_DIR,
+  type PluginDirInfo
+} from './core/setup-guide'
+import { BridgeStore, toStrictJson, type KeyValueStorage } from './core/store'
 import { errText, unrefTimer } from './core/utils'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './core/webhook'
 import { AppRegistrationClient, AppRegistrationError, buildMinimalAddons, openBaseForBrand } from './feishu/registration'
@@ -14,7 +21,7 @@ import { DEFAULT_GLOBAL_SETTINGS, type BridgeSnapshot, type GlobalSettings, type
 
 export interface WorkerTestOverrides {
   clientFactory?: FeishuClientFactory; dispatcher?: BotDispatcher; registrationClient?: AppRegistrationClient
-  discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>; runtimeFilePath?: string | null; now?: () => number
+  discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>; runtimeFilePath?: string | null; mcpBridgeTargetPath?: string | null; now?: () => number
 }
 
 const TIMEOUT_SWEEP_INTERVAL_MS = 60_000
@@ -38,17 +45,33 @@ const resolveRuntimeFilePath = (): string | null => {
   return env === 'none' ? null : env?.trim() || defaultRuntimeDescriptorPath()
 }
 
+const resolveMcpBridgeTargetPath = (): string | null => {
+  if (testOverrides && 'mcpBridgeTargetPath' in testOverrides) return testOverrides.mcpBridgeTargetPath ?? null
+  if (testOverrides && 'runtimeFilePath' in testOverrides && testOverrides.runtimeFilePath === null) return null
+  const env = process.env.ORCA_FEISHU_BOTS_MCP_BRIDGE
+  if (env === 'none') return null
+  if (env?.trim()) return env.trim()
+  if (process.env.ORCA_FEISHU_BOTS_RUNTIME === 'none') return null
+  return defaultStableMcpBridgePath()
+}
+
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   if (activeDispose) { await activeDispose().catch(() => undefined); activeDispose = null }
 
-  // Orca validates panel answers with zod `z.json()` over advanced-serialization IPC, so an object holding
-  // `undefined` fails the whole RPC. Every panel-bound value crosses this one JSON round-trip.
+  // Orca validates panel answers and storage writes with zod `z.json()` over advanced-serialization IPC,
+  // so an object holding `undefined` fails the call. Every panel-bound and storage-bound value crosses JSON sanitization.
   const jsonSafe = <T>(v: T): T => (v === undefined ? v : JSON.parse(JSON.stringify(v)))
   const panels = {
     handle: ((name: string, fn: (...a: unknown[]) => unknown) =>
       orca.panels.handle(name as never, (async (...a: unknown[]) => jsonSafe(await fn(...a))) as never)) as OrcaWorkerApi['panels']['handle'],
     post: ((event: string, payload?: unknown) =>
       orca.panels.post(event as never, jsonSafe(payload) as never)) as OrcaWorkerApi['panels']['post']
+  }
+  const storage: KeyValueStorage = {
+    get: (key) => orca.storage.get(key),
+    set: (key, value) => orca.storage.set(key, toStrictJson(value)),
+    delete: (key) => orca.storage.delete(key),
+    keys: () => orca.storage.keys()
   }
 
   const disposables: Disposable[] = []
@@ -60,8 +83,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let registrationAbort: AbortController | null = null
   let callbackServer: LocalCallbackServer | null = null
 
-  const store = new BridgeStore(orca.storage)
-  const draftStore = new PanelDraftStore(orca.storage, { now, log })
+  const store = new BridgeStore(storage)
+  const draftStore = new PanelDraftStore(storage, { now, log })
   const dispatcher = testOverrides?.dispatcher ?? new OrcaWebhookDispatcher({ log })
   const registrationClient = testOverrides?.registrationClient ?? new AppRegistrationClient({ log, now })
 
@@ -218,6 +241,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   pluginDirInfo = await resolvePluginDir({ moduleUrl: currentModuleUrl(), cwd: process.cwd() })
+  const stableMcpTarget = resolveMcpBridgeTargetPath()
+  if (pluginDirInfo.mcpBridgePath && stableMcpTarget) {
+    try {
+      const syncedPath = await syncStableMcpBridge(pluginDirInfo.mcpBridgePath, stableMcpTarget)
+      pluginDirInfo = { ...pluginDirInfo, mcpBridgePath: syncedPath }
+    } catch (err) {
+      log(`stable mcp-bridge sync skipped: ${errText(err)}`)
+    }
+  }
   await startCallbackServer(settings.callbackPort).catch((err) => log(`callback server start failed: ${errText(err)}`))
   await draftStore.load()
   await manager.initialize()

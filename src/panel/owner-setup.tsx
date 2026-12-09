@@ -91,7 +91,7 @@ export function OwnerAndSetup(props: {
           </Row>
           <CodeView label="1. 挂载 MCP 回传工具（极简 stdio 代理）" language="bash" code={buildMcpToolCommand(setup.mcpBridgePath, bot.targetBot)} wrap />
           <Text size="xs" muted>
-            也可直连本机 Streamable HTTP {buildStreamableHttpMcpEndpoint(setup.callbackUrl)}（Bearer Token 见 ~/.orca-feishu-bots/runtime.json）以消除 stdio 冷启动。
+            脚本自动同步至固定路径 ~/.orca-feishu-bots/mcp-bridge.ts（插件升级不断链）；也可直连本机 Streamable HTTP {buildStreamableHttpMcpEndpoint(setup.callbackUrl)}（Bearer Token 见 ~/.orca-feishu-bots/runtime.json）以消除 stdio 冷启动。
           </Text>
           <CodeView label="2. 创建 Webhook Automation" language="bash" code={buildAutomationCommand(bot.targetBot, bot.sessionMode)} wrap />
         </Stack>

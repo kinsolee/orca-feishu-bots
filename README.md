@@ -92,10 +92,10 @@ orca plugin uninstall yakwu.feishu-bots --json
 
 ### 2. 为目标 Orca Bot 挂载 Bun MCP 工具
 
-面板的「接入向导」会自动探测插件目录并生成可直接复制的命令（也可手动运行）：
+面板的「接入向导」会在插件激活时自动将 `scripts/mcp-bridge.ts` 同步到固定路径 `~/.orca-feishu-bots/mcp-bridge.ts`（插件升级换哈希目录不断链）并生成可直接复制的命令（也可手动运行）：
 
 ```bash
-orca bot tools add "bun '<PLUGIN_DIR>/scripts/mcp-bridge.ts'" \
+orca bot tools add "bun '$HOME/.orca-feishu-bots/mcp-bridge.ts'" \
   --name feishu-bots \
   --bot MyBot \
   --json

@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import { AppRegistrationClient } from './feishu/registration'
 import type { FeishuClient, FeishuMessageHandler, FeishuStatusHandler } from './feishu/types'
@@ -537,5 +540,96 @@ describe('worker activation, RPCs, commands, and registration', () => {
     for (const a of answers) assert.equal(bad(a), null)
     for (const p of worker.posts) assert.equal(bad(p.payload), null, p.event)
     assert.deepEqual(worker.refusals, [])
+  })
+
+  test('syncs stable mcp-bridge.ts on activation and writes strictly JSON-clean values to orca.storage', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-worker-mcp-'))
+    const stablePath = join(dir, 'mcp-bridge.ts')
+    const messageHandlers: FeishuMessageHandler[] = []
+    try {
+      workerModule.setWorkerTestOverrides({
+        runtimeFilePath: null,
+        mcpBridgeTargetPath: stablePath,
+        clientFactory: () =>
+          new StubFeishuClient('ou_bot_stable', (onMessage) => {
+            messageHandlers.push(onMessage)
+          }),
+        dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) }
+      })
+      const host = mockHost({
+        capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+        settings: { callbackPort: 0, requestTimeoutSec: 300, autoConnect: true }
+      })
+      worker = await mountWorker(workerModule, { host })
+
+      const snap0 = await worker.request('bridge.getSnapshot')
+      assert.equal(snap0.setup.mcpBridgePath, stablePath)
+      const syncedContent = await readFile(stablePath, 'utf8')
+      const repoContent = await readFile(join(process.cwd(), 'scripts', 'mcp-bridge.ts'), 'utf8')
+      assert.equal(syncedContent, repoContent)
+
+      const created = await worker.request('bot.create', {
+        name: 'WorkerStrict',
+        appId: 'cli_ws_strict',
+        appSecret: 'sec_ws_strict',
+        targetBot: 'StrictBot',
+        webhookUrl: 'https://hooks.local/strict-worker'
+      })
+      const botId = created.bots[0].id
+      const { code } = await worker.request('owner.generateCode', { botId })
+      const onMessageHandler = messageHandlers[0]
+      assert.ok(onMessageHandler)
+
+      const pairAccepted = await onMessageHandler({
+        messageId: 'om_worker_pair',
+        chatId: 'oc_worker_dm',
+        chatType: 'p2p',
+        senderOpenId: 'ou_worker_owner',
+        senderType: 'user',
+        messageType: 'text',
+        rawContent: JSON.stringify({ text: `/pair ${code}` }),
+        text: `/pair ${code}`,
+        mentions: [],
+        createTimeMs: Date.now()
+      })
+      if (pairAccepted && 'completion' in pairAccepted && pairAccepted.completion) await pairAccepted.completion
+
+      const msgAccepted = await onMessageHandler({
+        messageId: 'om_worker_msg',
+        chatId: 'oc_worker_dm',
+        chatType: 'p2p',
+        senderOpenId: 'ou_worker_owner',
+        senderType: 'user',
+        messageType: 'text',
+        rawContent: JSON.stringify({ text: 'ping from worker' }),
+        text: 'ping from worker',
+        mentions: [],
+        createTimeMs: Date.now()
+      })
+      if (msgAccepted && 'completion' in msgAccepted && msgAccepted.completion) {
+        const res = await msgAccepted.completion
+        assert.equal((res as { reason?: string }).reason, 'dispatched')
+      }
+
+      const findUndefined = (v: unknown, path = '$'): string | null => {
+        if (v === undefined) return path
+        if (typeof v === 'number') return Number.isFinite(v) ? null : path
+        if (Array.isArray(v)) {
+          for (let i = 0; i < v.length; i++) { const b = findUndefined(v[i], `${path}[${i}]`); if (b) return b }
+          return null
+        }
+        if (v && typeof v === 'object') {
+          for (const k of Object.keys(v as Record<string, unknown>)) {
+            const b = findUndefined((v as Record<string, unknown>)[k], `${path}.${k}`)
+            if (b) return b
+          }
+        }
+        return null
+      }
+      assert.equal(findUndefined(host.data().storage), null)
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

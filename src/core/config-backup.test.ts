@@ -16,12 +16,21 @@ import { PanelDraftStore, stripDraftSecretsForStorage } from './draft-store'
 import { parseExtraBotRoutes } from './routes'
 import { BridgeStore, STORAGE_KEYS, type KeyValueStorage } from './store'
 
+function assertStrictJson(value: unknown): void {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return
+  if (typeof value === 'number') { if (!Number.isFinite(value)) throw new Error('value: Invalid input'); return }
+  if (Array.isArray(value)) { for (let i = 0; i < value.length; i++) assertStrictJson(value[i]); return }
+  if (typeof value === 'object') { for (const k of Object.keys(value as Record<string, unknown>)) assertStrictJson((value as Record<string, unknown>)[k]); return }
+  throw new Error('value: Invalid input')
+}
+
 class MemoryStorage implements KeyValueStorage {
   readonly data = new Map<string, JsonValue>()
   async get(key: string): Promise<JsonValue | null> {
     return this.data.has(key) ? structuredClone(this.data.get(key)!) : null
   }
   async set(key: string, value: JsonValue): Promise<void> {
+    assertStrictJson(value)
     this.data.set(key, structuredClone(value))
   }
   async delete(key: string): Promise<void> {
