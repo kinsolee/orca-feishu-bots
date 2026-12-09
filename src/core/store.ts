@@ -68,6 +68,7 @@ const cloneBinding = (b: ConversationBinding): ConversationBinding => ({ ...b })
 const cloneRequest = (r: BridgeRequestRecord): BridgeRequestRecord => ({
   ...r,
   ...(r.ownerDm ? { ownerDm: { ...r.ownerDm } } : {}),
+  ...(r.relayChain ? { relayChain: [...r.relayChain] } : {}),
   ...(r.usage ? { usage: structuredClone(r.usage) } : {}),
   progressHistory: r.progressHistory.length ? r.progressHistory.map((e) => ({ ...e })) : []
 })
@@ -173,11 +174,12 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
         return { at: e.at, ...(stage !== undefined ? { stage } : {}), text: preview(e.text, CARD_TEXT_LIMITS.progressText) ?? '' }
       })
     : []
-  const { finalAnswer: rawFinal, errorMessage: rawError, deliveryError: rawDelivery, ...rest } = record
+  const { finalAnswer: rawFinal, errorMessage: rawError, deliveryError: rawDelivery, relayError: rawRelayError, ...rest } = record
   const isDeepCompact = Boolean(record.compacted)
   const finalAnswer = preview(rawFinal, isDeepCompact ? 48 : posted ? 120 : CARD_TEXT_LIMITS.answer)
   const errorMessage = preview(rawError, isDeepCompact ? 80 : posted ? 200 : CARD_TEXT_LIMITS.error)
   const deliveryError = preview(rawDelivery, isDeepCompact ? 120 : 240)
+  const relayError = preview(rawRelayError, isDeepCompact ? 120 : 240)
   return {
     ...rest,
     rawText: posted || isDeepCompact ? '' : (preview(record.rawText, CARD_TEXT_LIMITS.prompt) ?? ''),
@@ -185,7 +187,8 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
     progressHistory: isDeepCompact ? [] : progressHistory,
     ...(finalAnswer !== undefined ? { finalAnswer } : {}),
     ...(errorMessage !== undefined ? { errorMessage } : {}),
-    ...(deliveryError !== undefined ? { deliveryError } : {})
+    ...(deliveryError !== undefined ? { deliveryError } : {}),
+    ...(relayError !== undefined ? { relayError } : {})
   }
 }
 

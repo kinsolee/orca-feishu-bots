@@ -6,6 +6,7 @@ import { buildNotifyCard, buildStageCard, type BuildStageCardParams } from '../f
 import type { FeishuClient, FeishuIncomingMessage, FeishuReplyResult } from '../feishu/types'
 import type { BotProfile, BridgeRequestRecord, ConversationBinding, FeishuChatType, OwnerPairingState } from '../types'
 import { buildBotScope, evaluateNotifyTarget, parseAllowedChatIds, type NotifyTargetDecision } from './guard'
+import { formatRelayCardNote } from './group-relay'
 import type { BridgeStore } from './store'
 import { errText } from './utils'
 
@@ -121,14 +122,18 @@ export const buildRecordCard = (
   bot: BotProfile | undefined,
   params: Omit<BuildStageCardParams, 'botName' | 'requestId' | 'promptPreview' | 'source'>,
   ownerDmOverride?: BridgeRequestRecord['ownerDm']
-): Record<string, unknown> =>
-  buildStageCard({
+): Record<string, unknown> => {
+  const relayNote = formatRelayCardNote(record)
+  const note = relayNote && params.note?.trim() ? `${relayNote}\n${params.note.trim()}` : (params.note ?? relayNote)
+  return buildStageCard({
     ...params,
+    ...(note ? { note } : {}),
     botName: record.targetBot,
     requestId: record.requestId,
     promptPreview: record.promptText,
     source: (ownerDmOverride ?? record.ownerDm) ? { chatId: record.chatId, domain: bot?.domain ?? 'https://open.feishu.cn' } : undefined
   })
+}
 
 export async function sendOwnerDmCard(
   client: FeishuClient,

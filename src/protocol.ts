@@ -76,6 +76,7 @@ declare module 'orca' {
     'usage.report': { input: UsageReportInput; output: UsageReportResult }
     'usage.refresh': { input: { windowHours?: number }; output: UsageRefreshResult }
     'settings.setUsageAttribution': { input: { enabled: boolean }; output: BridgeSnapshot }
+    'settings.setGroupRelay': { input: { enabled?: boolean; maxRounds?: number }; output: BridgeSnapshot }
     'history.stats': { output: StorageStats }
     'history.compact': { output: HistoryMaintenanceResult }
     'history.prune': { input: { retention: HistoryPruneRetention }; output: HistoryMaintenanceResult }

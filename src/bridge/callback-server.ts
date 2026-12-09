@@ -8,6 +8,19 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { errText, isPlainObject } from '../core/utils'
 
+export interface RelayCallbackResult {
+  ok: boolean
+  code?: string
+  message?: string
+  request_id?: string
+  root_request_id?: string
+  target_bot?: string
+  bot_name?: string
+  relay_depth?: number
+  max_rounds?: number
+  relay_chain?: string[]
+}
+
 export interface CallbackOutcome {
   ok: boolean
   code?: 'not_found' | 'already_settled' | 'invalid_params' | 'forbidden' | 'unavailable' | 'delivery_failed'
@@ -17,11 +30,12 @@ export interface CallbackOutcome {
   notify_id?: string
   request_id?: string
   context?: string
+  relay?: RelayCallbackResult
 }
 
 export interface CallbackHandlers {
   onProgress(input: { requestId: string; text: string; stage?: string }): Promise<CallbackOutcome>
-  onComplete(input: { requestId: string; answer: string }): Promise<CallbackOutcome>
+  onComplete(input: { requestId: string; answer: string; relayTo?: unknown; relayPrompt?: string }): Promise<CallbackOutcome>
   onFail(input: { requestId: string; error: string }): Promise<CallbackOutcome>
   onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
   onContext?(input: { requestId: string }): Promise<CallbackOutcome>
@@ -68,7 +82,7 @@ const OP_TO_KIND: Record<string, CallbackKind> = {
 export const COMPACT_MCP_TOOLS = [
   {
     name: 'feishu',
-    description: 'Feishu bridge: done/fail/prog/ctx(id,t?,st?) or notify(ck,t).',
+    description: 'done/fail/prog/ctx(id,t?,st?,to?,msg?)|notify(ck,t)',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -76,7 +90,9 @@ export const COMPACT_MCP_TOOLS = [
         id: { type: 'string' as const },
         ck: { type: 'string' as const },
         t: { type: 'string' as const },
-        st: { type: 'string' as const }
+        st: { type: 'string' as const },
+        to: { type: 'string' as const },
+        msg: { type: 'string' as const }
       },
       required: ['op'] as const
     }
@@ -89,9 +105,11 @@ const LEGACY_TOOL_SPECS = [
     text: 'Concise progress update shown on the Feishu card.',
     stage: 'Optional short stage label (e.g. Analyzing, Testing).'
   }, ['request_id', 'text']],
-  ['feishu_bots_complete', 'Deliver the final Markdown answer to the Feishu message bound to `request_id`. If timed out, delivers once as a new message.', {
+  ['feishu_bots_complete', 'Deliver the final Markdown answer to the Feishu message bound to `request_id`. Optionally hand off a group follow-up to one peer bot via `relay_to`/`relay_prompt`.', {
     request_id: 'Opaque request_id from the Feishu webhook payload.',
-    answer: 'Final Markdown answer to post back to Feishu.'
+    answer: 'Final Markdown answer to post back to Feishu.',
+    relay_to: 'Optional single peer bot name for controlled group relay (ignored if omitted).',
+    relay_prompt: 'Optional handoff task/instruction for the target peer bot.'
   }, ['request_id', 'answer']],
   ['feishu_bots_fail', 'Mark a Feishu request as failed and show the error on its bound Feishu card. If timed out, delivers once as a new message.', {
     request_id: 'Opaque request_id from the Feishu webhook payload.',
@@ -279,7 +297,21 @@ export class LocalCallbackServer {
     }
     if (kind === 'complete') {
       const answer = reqAnyField(body, ['answer', 't'], false)
-      return typeof answer === 'string' ? this.handlers.onComplete({ requestId, answer }) : answer
+      if (typeof answer !== 'string') return answer
+      const rawTo =
+        Object.prototype.hasOwnProperty.call(body, 'to') && body.to !== undefined && body.to !== null
+          ? body.to
+          : Object.prototype.hasOwnProperty.call(body, 'relay_to') && body.relay_to !== undefined && body.relay_to !== null
+            ? body.relay_to
+            : undefined
+      const relayTo = typeof rawTo === 'string' ? (rawTo.trim() ? rawTo : undefined) : rawTo
+      const relayPrompt = optAnyField(body, ['msg', 'relay_prompt', 'handoff'])
+      return this.handlers.onComplete({
+        requestId,
+        answer,
+        ...(relayTo !== undefined ? { relayTo } : {}),
+        ...(relayPrompt !== undefined ? { relayPrompt } : {})
+      })
     }
     return this.handlers.onFail({ requestId, error: optAnyField(body, ['error', 't']) ?? 'Unknown error' })
   }

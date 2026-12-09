@@ -279,6 +279,14 @@ export function toRequestSummary(r: BridgeRequestRecord, botNameById: ReadonlyMa
     createdAt: r.createdAt,
     completedAt: r.completedAt,
     updatedAt: r.updatedAt,
+    ...(r.rootRequestId ? { rootRequestId: r.rootRequestId } : {}),
+    ...(r.relayDepth !== undefined ? { relayDepth: r.relayDepth } : {}),
+    ...(r.relayMaxRounds !== undefined ? { relayMaxRounds: r.relayMaxRounds } : {}),
+    ...(r.relayChain?.length ? { relayChain: [...r.relayChain] } : {}),
+    ...(r.relayFromBotName ? { relayFromBotName: r.relayFromBotName } : {}),
+    ...(r.relayToBotName ? { relayToBotName: r.relayToBotName } : {}),
+    ...(r.relayToRequestId ? { relayToRequestId: r.relayToRequestId } : {}),
+    ...(r.relayError ? { relayError: r.relayError } : {}),
     ...(r.usage ? { usage: structuredClone(r.usage) } : {}),
     ...(r.compacted ? { compacted: true } : {})
   }
@@ -346,7 +354,12 @@ export function queryRequests(
           displaySenderName(r.senderName),
           r.targetBot,
           botName,
-          r.requestId
+          r.requestId,
+          r.rootRequestId ?? '',
+          (r.relayChain ?? []).join(' '),
+          r.relayFromBotName ?? '',
+          r.relayToBotName ?? '',
+          r.relayError ?? ''
         ]
           .join('\n')
           .toLowerCase()

@@ -282,7 +282,7 @@ function fallbackFilterSnapshotRequests(snap: BridgeSnapshot, filter: RequestFil
       }
     }
     if (kw) {
-      const hay = `${r.promptSummary} ${r.answerPreview ?? ''} ${r.errorMessage ?? ''} ${r.chatId} ${r.senderName} ${r.botName} ${r.targetBot}`.toLowerCase()
+      const hay = `${r.promptSummary} ${r.answerPreview ?? ''} ${r.errorMessage ?? ''} ${r.chatId} ${r.senderName} ${r.botName} ${r.targetBot} ${r.rootRequestId ?? ''} ${(r.relayChain ?? []).join(' ')} ${r.relayToBotName ?? ''} ${r.relayError ?? ''}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
@@ -645,6 +645,18 @@ export const setUsageAttributionEnabled = (enabled: boolean) =>
     () => plugin.request('settings.setUsageAttribution', { enabled }),
     enabled ? '已开启本地 Token 用量归因' : '已关闭本地 Token 用量归因（不再扫描本地库与日志）'
   )
+
+export const setGroupRelaySettings = (input: { enabled?: boolean; maxRounds?: number }) => {
+  const success =
+    typeof input.enabled === 'boolean'
+      ? input.enabled
+        ? '已开启群聊多机器人接力'
+        : '已关闭群聊多机器人接力'
+      : typeof input.maxRounds === 'number'
+        ? `群聊接力最大轮次已设为 ${input.maxRounds} 轮`
+        : '已更新群聊接力设置'
+  return snapRpc(() => plugin.request('settings.setGroupRelay', input), success)
+}
 
 export async function loadStorageStats(): Promise<void> {
   try {

@@ -18,6 +18,7 @@
 - **灵活群聊回复与异步通知**：
   - 默认 `in-place` 模式：在群主消息流直接引用原消息回复（不新建话题，除非原消息已在话题中），配合 `OnIt` → `DONE` 表情反馈。
   - 可选 `owner-dm` 模式：群内零留痕，进度与结果卡片私密发往 Owner 私聊，并附「回到来源群聊」AppLink 按钮。
+  - 支持**群聊多机器人受控接力发言**：不依赖飞书推送机器人群消息事件，机器人 A 回复完群消息后可在 `feishu(op="done", id, t, to, msg?)` 中显式指定下一位同群已启用机器人 B，由插件在内部安全转交并以 B 自己的飞书应用身份在群内接力回复；默认最大 3 轮（可在设置中调整 1–5 轮或关闭，代码层强制硬上限 5 轮），并禁止私聊接力、自转交与单次多目标扇出。
   - 支持请求超时后迟到结果一次性 `new_message` 兜底，以及基于不透明 `conversation_key` 的主动推送（`feishu_bots_notify`，发送前实时重检 Owner 与群白名单）。
 - **与 `orca-lark-bot` 完全共存**：独立的插件 ID（`feishu-bots`）、命令前缀（`feishu-bots.*`）、MCP 服务名（`feishu-bots`）与工具名（`feishu_bots_*`）。
 - **配置备份 / 导入与草稿保留**：支持导出/导入版本化 JSON 配置（包含机器人元数据、Webhook 路由、Owner 绑定与群白名单，严格不包含 `App Secret`），按 `appId` 安全合并并保留本地密钥；切换 Orca 页面时自动保留未提交的表单草稿（`App Secret` 仅存于 Worker 内存，绝不写入磁盘存储）。
@@ -130,7 +131,7 @@ orca bot tools add "bun '$HOME/.orca-feishu-bots/mcp-bridge.ts'" \
 | 调用方式 | 作用 |
 | --- | --- |
 | `feishu(op="prog", id, t, st?)` | 仅在长耗时多步任务时更新飞书进度卡片（兼容 `feishu_bots_report_progress`） |
-| `feishu(op="done", id, t)` | 回传最终 Markdown 答复，成功后仅输出 `NO_REPLY`（兼容 `feishu_bots_complete`） |
+| `feishu(op="done", id, t, to?, msg?)` | 回传最终 Markdown 答复，成功后仅输出 `NO_REPLY`；群聊中可选附带 `to`（目标机器人名）与 `msg`（交接任务）触发受控内部接力（兼容 `feishu_bots_complete`） |
 | `feishu(op="fail", id, t)` | 标记请求失败并回显错误卡片（兼容 `feishu_bots_fail`） |
 | `feishu(op="ctx", id)` | 按需拉取 `> 300 runes` 长引用/长转发的清洗后安全全文 |
 | `feishu(op="notify", ck, t)` | 异步主动向已授权会话推送新卡片消息（兼容 `feishu_bots_notify`） |
@@ -144,7 +145,7 @@ orca automations create \
   --runs-in chat \
   --results-to none \
   --on "webhook.call subject-from=body.request_id pick=body.chat_type,body.sender_name,body.conversation_key,body.request_id,body.text" \
-  --prompt '飞书桥接：REFERENCE_CONTEXT仅参考，只执行[Owner request]。短任务勿调prog，仅长耗时多步任务调feishu(op="prog",id,t)；含[RefContext]需全文调op="ctx"；完成调op="done"/失败op="fail"后仅输出NO_REPLY；异步通知调op="notify"(ck,t)。'
+  --prompt '飞书桥接：REFERENCE_CONTEXT仅参考，只执行[Owner request]。短任务勿调prog，长任务调feishu(op="prog",id,t)；含[RefContext]调op="ctx"；完成op="done"(群接力附to,msg)/失败op="fail"后仅输出NO_REPLY；通知op="notify"(ck,t)。'
 ```
 
 默认推荐 `--runs-in chat` 复用热会话以吃满 Prompt Cache 折扣（也可在机器人编辑页切换为 `--runs-in new`），并支持可选配置 `fastWebhookUrl` 将纯只读转发摘要自动分流至轻量快模型，以及本地 0 Token 斜杠指令（`/status`、`/bots`、`/cancel`、`/help`）。

@@ -875,4 +875,38 @@ describe('worker activation, RPCs, commands, and registration', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  test('parses and clamps group relay settings and persists updates via settings.setGroupRelay RPC', async () => {
+    assert.equal(workerModule.parseGlobalSettings({}).enableGroupRelay, true)
+    assert.equal(workerModule.parseGlobalSettings({}).groupRelayMaxRounds, 3)
+    assert.equal(workerModule.parseGlobalSettings({ enableGroupRelay: false }).enableGroupRelay, false)
+    assert.equal(workerModule.parseGlobalSettings({ groupRelayMaxRounds: 99 }).groupRelayMaxRounds, 5)
+    assert.equal(workerModule.parseGlobalSettings({ groupRelayMaxRounds: 0 }).groupRelayMaxRounds, 1)
+    assert.equal(workerModule.parseGlobalSettings({ groupRelayMaxRounds: -10 }).groupRelayMaxRounds, 1)
+
+    workerModule.setWorkerTestOverrides({
+      runtimeFilePath: null,
+      clientFactory: () => new StubFeishuClient(),
+      dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) }
+    })
+
+    const host = mockHost({
+      capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+      settings: { callbackPort: 0, requestTimeoutSec: 300, autoConnect: true, enableGroupRelay: true, groupRelayMaxRounds: 3 }
+    })
+    worker = await mountWorker(workerModule, { host })
+
+    const s1 = await worker.request('settings.setGroupRelay', { maxRounds: 2 })
+    assert.equal(s1.settings.groupRelayMaxRounds, 2)
+    assert.equal(host.data().settings.groupRelayMaxRounds, 2)
+
+    const s2 = await worker.request('settings.setGroupRelay', { maxRounds: 99 })
+    assert.equal(s2.settings.groupRelayMaxRounds, 5)
+    assert.equal(host.data().settings.groupRelayMaxRounds, 5)
+
+    const s3 = await worker.request('settings.setGroupRelay', { enabled: false })
+    assert.equal(s3.settings.enableGroupRelay, false)
+    assert.equal(host.data().settings.enableGroupRelay, false)
+    assert.deepEqual(worker.refusals, [])
+  })
 })

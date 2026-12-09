@@ -18,7 +18,16 @@ import { OrcaWebhookDispatcher, type BotDispatcher } from './core/webhook'
 import { AppRegistrationClient, AppRegistrationError, buildMinimalAddons, openBaseForBrand } from './feishu/registration'
 import './protocol'
 import type { StartRegistrationInput } from './protocol'
-import { DEFAULT_GLOBAL_SETTINGS, type BridgeSnapshot, type GlobalSettings, type LocalOrcaBot, type RegistrationSnapshot } from './types'
+import {
+  DEFAULT_GLOBAL_SETTINGS,
+  DEFAULT_GROUP_RELAY_MAX_ROUNDS,
+  HARD_MAX_GROUP_RELAY_ROUNDS,
+  MIN_GROUP_RELAY_MAX_ROUNDS,
+  type BridgeSnapshot,
+  type GlobalSettings,
+  type LocalOrcaBot,
+  type RegistrationSnapshot
+} from './types'
 
 export interface WorkerTestOverrides {
   clientFactory?: FeishuClientFactory; dispatcher?: BotDispatcher; registrationClient?: AppRegistrationClient
@@ -42,7 +51,18 @@ export function parseGlobalSettings(raw: Record<string, unknown>): GlobalSetting
     enableUsageAttribution:
       typeof raw.enableUsageAttribution === 'boolean'
         ? raw.enableUsageAttribution
-        : DEFAULT_GLOBAL_SETTINGS.enableUsageAttribution
+        : DEFAULT_GLOBAL_SETTINGS.enableUsageAttribution,
+    enableGroupRelay:
+      typeof raw.enableGroupRelay === 'boolean'
+        ? raw.enableGroupRelay
+        : DEFAULT_GLOBAL_SETTINGS.enableGroupRelay,
+    groupRelayMaxRounds: clamp(
+      raw.groupRelayMaxRounds,
+      MIN_GROUP_RELAY_MAX_ROUNDS,
+      HARD_MAX_GROUP_RELAY_ROUNDS,
+      DEFAULT_GROUP_RELAY_MAX_ROUNDS,
+      true
+    )
   }
 }
 
@@ -242,6 +262,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const changed = settings.enableUsageAttribution !== nextEnabled
       settings = { ...settings, enableUsageAttribution: nextEnabled }
       if (changed) manager.syncUsageAttributionSetting()
+      manager.emitSnapshot({ immediate: true })
+      return manager.getSnapshot()
+    }),
+    panels.handle('settings.setGroupRelay', async (input) => {
+      const next: GlobalSettings = { ...settings }
+      if (typeof input.enabled === 'boolean') {
+        await orca.settings.set('enableGroupRelay', input.enabled)
+        next.enableGroupRelay = input.enabled
+      }
+      if (typeof input.maxRounds === 'number' && Number.isFinite(input.maxRounds)) {
+        const clamped = Math.max(MIN_GROUP_RELAY_MAX_ROUNDS, Math.min(HARD_MAX_GROUP_RELAY_ROUNDS, Math.round(input.maxRounds)))
+        await orca.settings.set('groupRelayMaxRounds', clamped)
+        next.groupRelayMaxRounds = clamped
+      }
+      settings = next
       manager.emitSnapshot({ immediate: true })
       return manager.getSnapshot()
     }),

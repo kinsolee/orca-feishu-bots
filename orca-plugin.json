@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "feishu-bots",
   "name": "Feishu Bots",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Bridge multiple Feishu/Lark self-built bots over persistent WebSocket to your local Orca Bots, with optional local-only token usage and cost attribution.",
   "repository": "https://github.com/yakwu/orca-feishu-bots",
   "license": "MIT",
@@ -86,6 +86,22 @@
         "description": "Locally attribute per-request token usage and estimated cost by reading Orca SQLite databases and local agent transcripts in strictly read-only mode. Disable if you only need the Feishu bridge.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "enableGroupRelay",
+        "title": "Group Multi-Bot Relay",
+        "description": "Allow bots in whitelisted groups to hand off follow-up turns internally to another enabled bot (bounded by max relay rounds).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "groupRelayMaxRounds",
+        "title": "Max Group Relay Rounds",
+        "description": "Maximum internal handoff rounds per group message chain (default 3, hard limit 5).",
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 5
       }
     ]
   },

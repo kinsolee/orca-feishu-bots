@@ -67,7 +67,25 @@ function requestBadge(req: RequestSummary): { label: string; tone: Tone } {
 function sceneLabel(req: RequestSummary): string {
   if (req.kind === 'notify') return '主动推送'
   if (req.chatType === 'p2p') return '私聊'
-  return req.repliedToOwnerDm ? '群聊→私聊' : '群聊'
+  if (req.repliedToOwnerDm) return '群聊→私聊'
+  if (req.relayDepth && req.relayDepth > 0) {
+    const cap = req.relayMaxRounds ? `${req.relayDepth}/${req.relayMaxRounds}` : String(req.relayDepth)
+    return `群聊 · 接力 ${cap}`
+  }
+  return '群聊'
+}
+
+function relayTraceText(req: RequestSummary): string | null {
+  const parts: string[] = []
+  if (req.relayDepth && req.relayDepth > 0 && req.relayChain?.length) {
+    parts.push(`接力链路：${req.relayChain.join(' → ')}`)
+  } else if (req.relayToBotName) {
+    parts.push(`已转交 → ${req.relayToBotName}`)
+  }
+  if (req.rootRequestId && (req.relayDepth || req.relayToRequestId)) {
+    parts.push(`根请求 ${req.rootRequestId.slice(0, 12)}`)
+  }
+  return parts.length > 0 ? parts.join(' · ') : null
 }
 
 function RequestUsageDetails(props: { req: RequestSummary }) {
@@ -299,6 +317,11 @@ export function RequestFeed(props: { snapshot: BridgeSnapshot }) {
                     </Row>
                   </Row>
                   {req.promptSummary ? <Text size="xs" truncate>{req.promptSummary}</Text> : null}
+                  {(() => {
+                    const trace = relayTraceText(req)
+                    return trace ? <Text size="xs" muted truncate>{trace}</Text> : null
+                  })()}
+                  {req.relayError ? <Text size="xs" tone="warning" truncate>{`转交未触发：${req.relayError}`}</Text> : null}
                   {req.errorMessage ? (
                     <Text size="xs" tone="danger" truncate>{req.errorMessage}</Text>
                   ) : req.deliveryError ? (

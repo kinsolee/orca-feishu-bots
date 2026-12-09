@@ -1,5 +1,6 @@
 // Transient `⚙` Data & Connection Tools subpage: connection service, history compact/prune/clear, backup/import.
-import { Button, Callout, Card, Heading, KeyValue, read, Row, set, Stack, Switch, Text, type KeyValueItem } from 'orca'
+import { Button, Callout, Card, Heading, KeyValue, read, Row, Select, set, Stack, Switch, Text, type KeyValueItem } from 'orca'
+import { isGroupRelayEnabled, resolveGroupRelayMaxRounds } from '../core/group-relay'
 import type { BridgeSnapshot } from '../types'
 import { BackupImportView } from './backup-import'
 import {
@@ -11,10 +12,19 @@ import {
   runClearHistory,
   runCompactHistory,
   runPruneHistory,
+  setGroupRelaySettings,
   setUsageAttributionEnabled,
   storageStatsAtom,
   type ConfirmHistoryAction
 } from './state'
+
+const GROUP_RELAY_ROUND_OPTIONS = [
+  { value: '1', label: '1 轮' },
+  { value: '2', label: '2 轮' },
+  { value: '3', label: '3 轮（默认）' },
+  { value: '4', label: '4 轮' },
+  { value: '5', label: '5 轮（上限）' }
+] as const
 
 const CONFIRM_COPY: Readonly<Record<ConfirmHistoryAction, { title: string; tone: 'warning' | 'danger'; button: string }>> = {
   compact: {
@@ -117,6 +127,21 @@ export function ToolsView(props: { snapshot: BridgeSnapshot }) {
             disabled={busy}
             onChange={(checked) => void setUsageAttributionEnabled(checked)}
           />
+          <Switch
+            label="群聊多机器人接力"
+            checked={isGroupRelayEnabled(snapshot.settings)}
+            disabled={busy}
+            onChange={(checked) => void setGroupRelaySettings({ enabled: checked })}
+          />
+          {isGroupRelayEnabled(snapshot.settings) ? (
+            <Select
+              label="接力最大轮次"
+              value={String(resolveGroupRelayMaxRounds(snapshot.settings))}
+              options={GROUP_RELAY_ROUND_OPTIONS}
+              disabled={busy}
+              onChange={(v) => void setGroupRelaySettings({ maxRounds: Number(v) })}
+            />
+          ) : null}
           <Row justify="end">
             <Button
               size="xs"

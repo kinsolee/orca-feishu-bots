@@ -1212,4 +1212,86 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
   })
+
+  test('renders group relay trace in Activity feed and updates group relay settings in Tools subpage', async () => {
+    const relayReq: RequestSummary = {
+      requestId: 'req_relay_child_1',
+      botId: 'bot_1',
+      botName: 'Reviewer',
+      kind: 'request',
+      messageId: 'om_bot_a_reply',
+      chatId: 'oc_grp_1',
+      chatType: 'group',
+      conversationKey: 'conv_relay_1',
+      targetBot: 'ReviewBot',
+      senderName: 'Yak',
+      status: 'posted',
+      outcome: 'completed',
+      promptSummary: '请审查并发锁与错误降级路径',
+      answerPreview: '审查通过，无阻塞问题。',
+      rootRequestId: 'req_root_abc123456',
+      relayDepth: 1,
+      relayMaxRounds: 3,
+      relayChain: ['Coder', 'Reviewer'],
+      relayFromBotName: 'Coder',
+      createdAt: NOW - 5_000,
+      updatedAt: NOW - 1_000
+    }
+    let snap = makeSnapshot({
+      bots: [SAMPLE_BOT],
+      settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true, enableUsageAttribution: true, enableGroupRelay: true, groupRelayMaxRounds: 3 },
+      recentRequests: [relayReq],
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1, retainedRequests: 1 }
+    })
+    const relayUpdates: Array<{ enabled?: boolean; maxRounds?: number }> = []
+
+    const host = mockHost({
+      requests: {
+        ...createMockDraftHandlers().requests,
+        'bridge.getSnapshot': () => snap,
+        'requests.query': () => ({
+          items: [relayReq],
+          total: 1,
+          hasMore: false,
+          summary: { count: 1, totalTokens: 0, primaryTokens: 0, downstreamTokens: 0, costUsd: 0, hasUnpricedModels: false, unattributedCount: 0 }
+        }),
+        'settings.setGroupRelay': (input) => {
+          relayUpdates.push(input)
+          snap = {
+            ...snap,
+            settings: {
+              ...snap.settings,
+              ...(typeof input.enabled === 'boolean' ? { enableGroupRelay: input.enabled } : {}),
+              ...(typeof input.maxRounds === 'number' ? { groupRelayMaxRounds: input.maxRounds } : {})
+            }
+          }
+          return snap
+        }
+      }
+    })
+
+    panel = await mount(panelModule, { host })
+
+    // Activity feed shows relay round & chain cleanly.
+    await panel.select({ label: '主视图' }, 'activity')
+    assert.ok(panel.find({ text: '群聊 · 接力 1/3' }))
+    assert.ok(panel.find({ text: /接力链路：Coder → Reviewer/ }))
+
+    // Tools subpage toggles group relay and adjusts max rounds via RPC.
+    await panel.press({ role: 'button', label: '数据与连接工具' })
+    assert.equal(panel.valueOf({ label: '群聊多机器人接力' }), true)
+    assert.equal(panel.valueOf({ label: '接力最大轮次' }), '3')
+    await panel.select({ label: '接力最大轮次' }, '2')
+    assert.deepEqual(relayUpdates[0], { maxRounds: 2 })
+    assert.equal(panel.valueOf({ label: '接力最大轮次' }), '2')
+
+    await panel.toggle({ label: '群聊多机器人接力' })
+    assert.deepEqual(relayUpdates[1], { enabled: false })
+    assert.equal(panel.valueOf({ label: '群聊多机器人接力' }), false)
+    assert.equal(panel.find({ label: '接力最大轮次' }), null)
+
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
 })

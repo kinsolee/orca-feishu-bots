@@ -1,10 +1,10 @@
 // Request state machine: Phase 1 durable acceptance, Phase 2 context & webhook dispatch,
 // Bot progress/complete/fail/notify callbacks, timeout sweeping, and reconnect delivery flush.
 import { randomUUID } from 'node:crypto'
-import type { CallbackOutcome } from '../bridge/callback-server'
+import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { buildLocalCommandCard, buildNoticeCard } from '../feishu/cards'
 import { buildMessageContext, CONTEXT_LIMITS, preparePromptWithContext } from '../feishu/context'
-import type { FeishuClient, FeishuIncomingMessage } from '../feishu/types'
+import type { FeishuClient, FeishuIncomingMessage, FeishuReplyResult } from '../feishu/types'
 import {
   DEFAULT_SESSION_MODE,
   maskFeishuId,
@@ -14,6 +14,12 @@ import {
   type GlobalSettings,
   type OwnerPairingState
 } from '../types'
+import {
+  attachGroupRelayPromptContext,
+  buildRelayHandoffPrompt,
+  validateGroupRelayRequest,
+  type RelayBotLookupEnv
+} from './group-relay'
 import { buildConversationKey, evaluateIncomingMessage, parseAllowedChatIds, type LocalCommandName } from './guard'
 import {
   alreadySettledOutcome,
@@ -23,6 +29,7 @@ import {
   deliverLateResult,
   deliverTerminalCard,
   ownerDmTargetFor,
+  postNewCard,
   sendOwnerDmCard,
   type DeliveryEnv
 } from './request-flow'
@@ -98,6 +105,17 @@ export class RequestEngine {
       store: this.env.store, getBot: (id) => this.env.store.getBot(id), getClient: this.env.getClient,
       emitSnapshot: this.env.emitSnapshot, now: this.env.now, log: this.env.log,
       trackBackground: (t) => this.trackBackground(t), getPendingReaction: (id) => this.pendingReactions.get(id)
+    }
+  }
+
+  private relayLookupEnv(): RelayBotLookupEnv {
+    return {
+      bots: this.env.store.listBots(),
+      getOwnerState: (botId) => this.env.store.getOwnerState(botId),
+      isBotOnline: (botId) => {
+        const client = this.env.getClient(botId)
+        return Boolean(client && client.getStatus().state === 'connected')
+      }
     }
   }
 
@@ -308,10 +326,19 @@ export class RequestEngine {
 
     const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
     const useFastRoute = Boolean(fastUrl && !decision.routeExplicit && msg.messageType === 'merge_forward')
+    const withRelay = attachGroupRelayPromptContext({
+      record,
+      sourceBot: bot,
+      sourceOwnerState: this.env.store.getOwnerState(bot.id),
+      promptBody: promptForBot,
+      settings: this.env.getSettings(),
+      env: this.relayLookupEnv()
+    })
     const dispatchRes = await this.env.dispatcher.dispatch({
       target_bot: targetBot, chat_type: msg.chatType, sender_name: displaySenderName(record.senderName),
       thread_id: msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
-      conversation_key: record.conversationKey, request_id: requestId, text: promptForBot
+      ...(withRelay.relay ? { relay: withRelay.relay } : {}),
+      conversation_key: record.conversationKey, request_id: requestId, text: withRelay.text
     }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl })
 
     if (!dispatchRes.accepted) {
@@ -362,9 +389,351 @@ export class RequestEngine {
     return result
   }
 
-  async handleBotComplete(input: { requestId: string; answer: string }): Promise<CallbackOutcome> {
+  async handleBotComplete(input: {
+    requestId: string
+    answer: string
+    relayTo?: unknown
+    relayPrompt?: string
+  }): Promise<CallbackOutcome> {
     await this.env.store.load()
-    return this.transitionTerminal(input.requestId, 'completed', () => ({ finalAnswer: input.answer }))
+    const beforeSettle = this.env.store.getRequest(input.requestId)
+    const rootPromptHint = (() => {
+      if (!beforeSettle) return undefined
+      const rootRec =
+        beforeSettle.rootRequestId && beforeSettle.rootRequestId !== beforeSettle.requestId
+          ? this.env.store.getRequest(beforeSettle.rootRequestId)
+          : beforeSettle
+      return rootRec?.promptText || beforeSettle.promptText
+    })()
+
+    const outcome = await this.transitionTerminal(input.requestId, 'completed', () => ({ finalAnswer: input.answer }))
+    if (!outcome.ok || input.relayTo === undefined) return outcome
+
+    const settled = this.env.store.getRequest(input.requestId)
+    if (settled?.deliveredLate) {
+      const relay: RelayCallbackResult = {
+        ok: false,
+        code: 'relay_skipped_late',
+        message: '请求已超时后迟到送达，不自动触发群聊接力。'
+      }
+      await this.env.store
+        .updateRequest(input.requestId, (cur) => ({ ...cur, relayError: relay.message, updatedAt: this.env.now() }))
+        .catch(() => undefined)
+      this.env.emitSnapshot()
+      return { ...outcome, relay }
+    }
+
+    const relay = await this.executeGroupRelay({
+      sourceRequestId: input.requestId,
+      previousAnswer: input.answer,
+      rawTo: input.relayTo,
+      handoffPrompt: input.relayPrompt,
+      rootPromptHint
+    })
+    return { ...outcome, relay }
+  }
+
+  private async executeGroupRelay(input: {
+    sourceRequestId: string
+    previousAnswer: string
+    rawTo: unknown
+    handoffPrompt?: string
+    rootPromptHint?: string
+  }): Promise<RelayCallbackResult> {
+    const setup = await this.withRequestLock(input.sourceRequestId, async () => {
+      const sourceRecord = this.env.store.getRequest(input.sourceRequestId)
+      if (!sourceRecord || sourceRecord.kind === 'notify') {
+        return { ok: false as const, result: { ok: false, code: 'not_found', message: `Unknown request_id: ${input.sourceRequestId}` } }
+      }
+      const sourceBot = this.env.store.getBot(sourceRecord.botId)
+      if (!sourceBot) {
+        const result: RelayCallbackResult = { ok: false, code: 'relay_unauthorized', message: '来源机器人不存在，无法接力。' }
+        return { ok: false as const, result }
+      }
+      const sourceOwnerState = this.env.store.getOwnerState(sourceBot.id)
+      const validation = validateGroupRelayRequest({
+        sourceRecord,
+        sourceBot,
+        sourceOwnerState,
+        rawTo: input.rawTo,
+        settings: this.env.getSettings(),
+        env: this.relayLookupEnv()
+      })
+      if (!validation.ok) {
+        this.env.log(`group relay rejected for ${sourceRecord.requestId} (${validation.code}): ${validation.message}`)
+        await this.env.store
+          .updateRequest(sourceRecord.requestId, (cur) => ({ ...cur, relayError: validation.message, updatedAt: this.env.now() }))
+          .catch(() => undefined)
+        this.env.emitSnapshot()
+        return { ok: false as const, result: { ok: false, code: validation.code, message: validation.message } }
+      }
+
+      const currentNow = this.env.now()
+      const timeoutMs = Math.max(5, this.env.getSettings().requestTimeoutSec) * 1000
+      const anchorMessageId = sourceRecord.replyMessageId || sourceRecord.messageId
+      const { targetBot, targetOwnerState, targetRouteName, targetWebhookUrl, nextDepth, maxRounds, rootRequestId, nextChain } = validation
+      const conv = buildConversationKey({
+        domain: targetBot.domain,
+        botId: targetBot.id,
+        appId: targetBot.appId,
+        targetBot: targetRouteName,
+        chatId: sourceRecord.chatId,
+        chatType: 'group',
+        threadId: sourceRecord.threadId,
+        rootId: sourceRecord.rootId ?? sourceRecord.messageId,
+        messageId: anchorMessageId
+      })
+      const handoffSummary = (input.handoffPrompt ?? '').trim() || '请基于上一位机器人的群聊回复继续接力处理。'
+      const relayRecord: BridgeRequestRecord = {
+        requestId: `req_${randomUUID()}`,
+        botId: targetBot.id,
+        appId: targetBot.appId,
+        tenantAppScope: conv.tenantAppScope,
+        messageId: anchorMessageId,
+        chatId: sourceRecord.chatId,
+        chatType: 'group',
+        rootId: sourceRecord.rootId ?? sourceRecord.messageId,
+        parentId: anchorMessageId,
+        ...(sourceRecord.threadId !== undefined ? { threadId: sourceRecord.threadId } : {}),
+        conversationKey: conv.conversationKey,
+        senderOpenId: targetOwnerState.ownerOpenId!,
+        senderName: displaySenderName(sourceRecord.senderName),
+        rawText: handoffSummary,
+        promptText: handoffSummary,
+        targetBot: targetRouteName,
+        status: 'received',
+        progressHistory: [],
+        rootRequestId,
+        relayParentRequestId: sourceRecord.requestId,
+        relayDepth: nextDepth,
+        relayMaxRounds: maxRounds,
+        relayChain: nextChain,
+        relayFromBotId: sourceBot.id,
+        relayFromBotName: sourceBot.name,
+        createdAt: currentNow,
+        updatedAt: currentNow,
+        deadlineAt: currentNow + timeoutMs
+      }
+
+      this.preparingRequestIds.add(relayRecord.requestId)
+      try {
+        await this.env.store.saveRequest(relayRecord)
+      } catch (err) {
+        this.preparingRequestIds.delete(relayRecord.requestId)
+        const msg = `保存接力请求失败：${errText(err)}`
+        this.env.log(`group relay saveRequest failed for ${sourceRecord.requestId}: ${errText(err)}`)
+        return { ok: false as const, result: { ok: false, code: 'relay_save_failed', message: msg } }
+      }
+
+      await this.env.store
+        .updateRequest(sourceRecord.requestId, (cur) => ({
+          ...cur,
+          rootRequestId: cur.rootRequestId ?? rootRequestId,
+          relayChain: cur.relayChain ?? [sourceBot.name],
+          relayToBotName: targetBot.name,
+          relayToRequestId: relayRecord.requestId,
+          relayError: undefined,
+          updatedAt: currentNow
+        }))
+        .catch(() => undefined)
+
+      const existingBinding = this.env.store.getBinding(conv.conversationKey)
+      await this.env.store
+        .upsertBinding({
+          conversationKey: conv.conversationKey,
+          botId: targetBot.id,
+          appId: targetBot.appId,
+          tenantAppScope: conv.tenantAppScope,
+          chatId: sourceRecord.chatId,
+          chatType: 'group',
+          threadOrRootId: conv.threadOrRootId,
+          targetBot: targetRouteName,
+          lastRequestId: relayRecord.requestId,
+          lastMessageId: anchorMessageId,
+          createdAt: existingBinding?.createdAt ?? currentNow,
+          updatedAt: currentNow
+        })
+        .catch((err) => this.env.log(`relay binding update failed for ${relayRecord.requestId}: ${errText(err)}`))
+
+      this.scheduleTimeout(relayRecord.requestId, timeoutMs)
+      this.env.emitSnapshot()
+      return {
+        ok: true as const,
+        sourceRecord,
+        sourceBot,
+        targetBot,
+        targetOwnerState,
+        targetRouteName,
+        targetWebhookUrl,
+        relayRecord,
+        anchorMessageId,
+        timeoutMs,
+        currentNow,
+        nextDepth,
+        maxRounds,
+        rootRequestId,
+        nextChain
+      }
+    })
+
+    if (!setup.ok) return setup.result
+
+    const {
+      sourceRecord,
+      sourceBot,
+      targetBot,
+      targetOwnerState,
+      targetRouteName,
+      targetWebhookUrl,
+      relayRecord,
+      anchorMessageId,
+      timeoutMs,
+      currentNow,
+      nextDepth,
+      maxRounds,
+      rootRequestId,
+      nextChain
+    } = setup
+
+    const meta = {
+      request_id: relayRecord.requestId,
+      root_request_id: rootRequestId,
+      target_bot: targetRouteName,
+      bot_name: targetBot.name,
+      relay_depth: nextDepth,
+      max_rounds: maxRounds,
+      relay_chain: nextChain
+    }
+
+    try {
+      const targetClient = this.env.getClient(targetBot.id)
+      if (!targetClient || targetClient.getStatus().state !== 'connected') {
+        const msg = `目标机器人（${targetBot.name}）已离线，无法向群内发送接力进度卡。`
+        await this.abortRelayBeforeDispatch(sourceRecord.requestId, relayRecord.requestId, msg)
+        return { ok: false, code: 'relay_target_offline', message: msg, ...meta }
+      }
+
+      const initialCard = buildRecordCard(relayRecord, targetBot, { stage: 'received' })
+      let sentReply: FeishuReplyResult
+      try {
+        sentReply = await postNewCard(
+          targetClient,
+          { chatId: relayRecord.chatId, anchorMessageId, replyInThread: Boolean(sourceRecord.threadId) },
+          initialCard,
+          relayRecord.requestId,
+          this.env.log
+        )
+        if (!sentReply.messageId) throw new Error('Feishu returned no message_id')
+      } catch (err) {
+        const detail = errText(err)
+        const msg = `目标机器人（${targetBot.name}）无法向该群发送消息（可能未加入群聊或缺少权限）：${detail}`
+        this.env.log(`group relay initial card failed for ${relayRecord.requestId}: ${detail}`)
+        await this.abortRelayBeforeDispatch(sourceRecord.requestId, relayRecord.requestId, msg)
+        return { ok: false, code: 'relay_feishu_send_failed', message: msg, ...meta }
+      }
+
+      await this.withRequestLock(relayRecord.requestId, async () => {
+        if (this.isSettled(relayRecord.requestId)) return
+        await this.env.store.updateRequest(relayRecord.requestId, (cur) => ({
+          ...cur,
+          progressMessageId: sentReply.messageId,
+          threadId: sentReply.threadId ?? cur.threadId,
+          repliedInThread: sentReply.repliedInThread,
+          updatedAt: this.env.now()
+        }))
+      })
+
+      const promptBody = buildRelayHandoffPrompt({
+        rootPrompt: input.rootPromptHint,
+        fromBotName: sourceBot.name,
+        previousAnswer: input.previousAnswer,
+        handoffTask: input.handoffPrompt
+      })
+      const withRelay = attachGroupRelayPromptContext({
+        record: relayRecord,
+        sourceBot: targetBot,
+        sourceOwnerState: targetOwnerState,
+        promptBody,
+        settings: this.env.getSettings(),
+        env: this.relayLookupEnv()
+      })
+
+      const dispatchRes = await this.env.dispatcher.dispatch(
+        {
+          target_bot: targetRouteName,
+          chat_type: 'group',
+          sender_name: displaySenderName(relayRecord.senderName),
+          thread_id: sentReply.threadId ?? relayRecord.threadId,
+          message_id: anchorMessageId,
+          received_at: new Date(currentNow).toISOString(),
+          ...(withRelay.relay ? { relay: withRelay.relay } : {}),
+          conversation_key: relayRecord.conversationKey,
+          request_id: relayRecord.requestId,
+          text: withRelay.text
+        },
+        { webhookUrl: targetWebhookUrl }
+      )
+
+      if (!dispatchRes.accepted) {
+        const failOutcome = await this.withRequestLock(relayRecord.requestId, async () => {
+          const current = this.env.store.getRequest(relayRecord.requestId)
+          if (!current || current.outcome || current.status === 'posted') return { alreadyDispatched: true as const }
+          if (current.status === 'dispatched' || current.progressHistory.length > 0) {
+            await this.markDispatchedLocked(relayRecord.requestId, timeoutMs, current.dispatchedAt ?? this.env.now())
+            this.env.emitSnapshot()
+            return { alreadyDispatched: true as const }
+          }
+          const errMsg = dispatchRes.error ?? `派发接力任务给 ${targetBot.name} 失败`
+          await this.transitionTerminalLocked(relayRecord.requestId, 'failed', () => ({ errorMessage: errMsg }))
+          return { alreadyDispatched: false as const, errMsg }
+        })
+        if (!failOutcome.alreadyDispatched) {
+          await this.env.store
+            .updateRequest(sourceRecord.requestId, (cur) => ({ ...cur, relayError: failOutcome.errMsg, updatedAt: this.env.now() }))
+            .catch(() => undefined)
+          this.env.emitSnapshot()
+          return { ok: false, code: 'relay_dispatch_failed', message: failOutcome.errMsg, ...meta }
+        }
+      } else {
+        const dispatchedAt = this.env.now()
+        await this.withRequestLock(relayRecord.requestId, async () => {
+          if (!this.isSettled(relayRecord.requestId)) await this.markDispatchedLocked(relayRecord.requestId, timeoutMs, dispatchedAt)
+        })
+        this.env.emitSnapshot()
+      }
+
+      this.env.log(
+        `group relay dispatched: ${sourceBot.name} (${sourceRecord.requestId}) -> ${targetBot.name} (${relayRecord.requestId}) ` +
+          `[depth=${nextDepth}/${maxRounds}, root=${rootRequestId}, chain=${nextChain.join(' -> ')}]`
+      )
+      return { ok: true, ...meta }
+    } finally {
+      this.preparingRequestIds.delete(relayRecord.requestId)
+    }
+  }
+
+  private async abortRelayBeforeDispatch(sourceRequestId: string, relayRequestId: string, errorMessage: string): Promise<void> {
+    await this.withRequestLock(relayRequestId, async () => {
+      this.clearTimer(relayRequestId)
+      const at = this.env.now()
+      await this.env.store
+        .updateRequest(relayRequestId, (cur) => ({
+          ...cur,
+          status: 'posted',
+          outcome: 'failed',
+          errorMessage,
+          deliveryError: errorMessage,
+          deliveryBlocked: true,
+          completedAt: at,
+          postedAt: at,
+          updatedAt: at
+        }))
+        .catch(() => undefined)
+    })
+    await this.env.store
+      .updateRequest(sourceRequestId, (cur) => ({ ...cur, relayError: errorMessage, updatedAt: this.env.now() }))
+      .catch(() => undefined)
+    this.env.emitSnapshot()
   }
 
   async handleBotFail(input: { requestId: string; error: string }): Promise<CallbackOutcome> {

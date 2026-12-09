@@ -24,7 +24,7 @@ const BASE_SNAPSHOT: BridgeSnapshot = {
   bots: [],
   localOrcaBots: [],
   knownWebhookBots: {},
-  settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true, enableUsageAttribution: true },
+  settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true, enableUsageAttribution: true, enableGroupRelay: true, groupRelayMaxRounds: 3 },
   registration: { state: 'idle' },
   setup: {
     pluginDir: '/Users/demo/orca-feishu-bots',

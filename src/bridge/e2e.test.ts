@@ -145,14 +145,16 @@ describe('LocalCallbackServer + scripts/mcp-bridge.ts end-to-end', () => {
           { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'prog', id: 'req_42', t: 'Running tests', st: 'Test' } } },
           { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'ctx', id: 'req_lazy_1' } } },
           { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'ctx', id: 'req_nope' } } },
-          { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'done', id: 'req_42', t: 'All passed!' } } },
+          { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'done', id: 'req_42', t: 'All passed!', to: 'Reviewer', msg: 'Please review' } } },
           { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'fail', id: 'req_43', t: 'Boom' } } },
           { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'notify', ck: 'conv_abc', t: 'Nightly build ok' } } },
           // 100% backwards-compatible legacy 4 tool names & legacy field names:
           { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'feishu_bots_report_progress', arguments: { request_id: 'req_old', text: 'Legacy prog', stage: 'Build' } } },
-          { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'feishu_bots_complete', arguments: { request_id: 'req_old', answer: 'Legacy done' } } },
+          { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'feishu_bots_complete', arguments: { request_id: 'req_old', answer: 'Legacy done', relay_to: 'Architect', relay_prompt: 'Check arch' } } },
           { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'feishu_bots_fail', arguments: { request_id: 'req_old2', error: 'Legacy fail' } } },
-          { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'feishu_bots_notify', arguments: { conversation_key: 'conv_old', text: 'Legacy notify' } } }
+          { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'feishu_bots_notify', arguments: { conversation_key: 'conv_old', text: 'Legacy notify' } } },
+          // Non-string fanout `to` is forwarded to handler so RequestEngine can reject fanout gracefully without dropping answer:
+          { jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'done', id: 'req_fan', t: 'Done', to: ['Reviewer', 'Architect'] } } }
         ],
         { ORCA_FEISHU_BOTS_RUNTIME: runtimeFile }
       )
@@ -173,10 +175,19 @@ describe('LocalCallbackServer + scripts/mcp-bridge.ts end-to-end', () => {
       assert.equal(parseCall(6).body.ok, true)
       assert.equal(parseCall(7).body.ok, true)
       assert.equal(parseCall(8).body.notify_id, 'ntf_e2e')
-      for (const id of [9, 10, 11, 12]) {
+      for (const id of [9, 10, 11, 12, 13]) {
         assert.equal(parseCall(id).isError, false)
         assert.equal(parseCall(id).body.ok, true)
       }
+      const completeByReq = new Map(
+        seenCalls
+          .filter((c) => c.kind === 'complete')
+          .map((c) => c.payload as Record<string, unknown>)
+          .map((p) => [String(p.requestId), p])
+      )
+      assert.deepEqual(completeByReq.get('req_42'), { requestId: 'req_42', answer: 'All passed!', relayTo: 'Reviewer', relayPrompt: 'Please review' })
+      assert.deepEqual(completeByReq.get('req_old'), { requestId: 'req_old', answer: 'Legacy done', relayTo: 'Architect', relayPrompt: 'Check arch' })
+      assert.deepEqual(completeByReq.get('req_fan'), { requestId: 'req_fan', answer: 'Done', relayTo: ['Reviewer', 'Architect'] })
 
       // ORCA_FEISHU_LEGACY_TOOLS=1 fallback lists all 4 legacy tool names in tools/list.
       const prevEnv = process.env.ORCA_FEISHU_LEGACY_TOOLS

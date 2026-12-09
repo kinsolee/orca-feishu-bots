@@ -14,18 +14,26 @@ export type OwnerPairingStatus = 'unpaired' | 'awaiting_first_dm' | 'paired'
 export type RequestStatus = 'received' | 'dispatched' | 'completed' | 'failed' | 'timeout' | 'posted'
 export type RequestOutcome = 'completed' | 'failed' | 'timeout'
 
+export const DEFAULT_GROUP_RELAY_MAX_ROUNDS = 3
+export const MIN_GROUP_RELAY_MAX_ROUNDS = 1
+export const HARD_MAX_GROUP_RELAY_ROUNDS = 5
+
 export interface GlobalSettings {
   callbackPort: number
   requestTimeoutSec: number
   autoConnect: boolean
   enableUsageAttribution: boolean
+  enableGroupRelay?: boolean
+  groupRelayMaxRounds?: number
 }
 
 export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   callbackPort: 0,
   requestTimeoutSec: 600,
   autoConnect: true,
-  enableUsageAttribution: true
+  enableUsageAttribution: true,
+  enableGroupRelay: true,
+  groupRelayMaxRounds: DEFAULT_GROUP_RELAY_MAX_ROUNDS
 }
 
 export interface BotRouteEntry {
@@ -340,6 +348,16 @@ export interface BridgeRequestRecord {
   postedAt?: number
   deadlineAt: number
   updatedAt: number
+  rootRequestId?: string
+  relayParentRequestId?: string
+  relayDepth?: number
+  relayMaxRounds?: number
+  relayChain?: string[]
+  relayFromBotId?: string
+  relayFromBotName?: string
+  relayToBotName?: string
+  relayToRequestId?: string
+  relayError?: string
   usage?: RequestUsageAttribution
   compacted?: boolean
 }
@@ -432,6 +450,14 @@ export interface RequestSummary
   promptSummary: string
   answerPreview?: string
   completedAt?: number
+  rootRequestId?: string
+  relayDepth?: number
+  relayMaxRounds?: number
+  relayChain?: string[]
+  relayFromBotName?: string
+  relayToBotName?: string
+  relayToRequestId?: string
+  relayError?: string
   usage?: RequestUsageAttribution
   compacted?: boolean
 }
