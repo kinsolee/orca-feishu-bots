@@ -508,4 +508,34 @@ describe('worker activation, RPCs, commands, and registration', () => {
     assert.ok(!JSON.stringify(finalSnap).includes('secret-primary-dev-999'))
     assert.deepEqual(worker.refusals, [])
   })
+  test('panel RPC answers and posts are strict JSON (no undefined values, finite numbers only)', async () => {
+    workerModule.setWorkerTestOverrides({
+      runtimeFilePath: null,
+      clientFactory: () => new StubFeishuClient(),
+      dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) }
+    })
+    worker = await mountWorker(workerModule, {
+      host: mockHost({
+        capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+        settings: { callbackPort: 0, requestTimeoutSec: 300, autoConnect: true }
+      })
+    })
+    // Orca forks the host with `serialization: 'advanced'` and validates answers with zod `z.json()`,
+    // which rejects `undefined` object values ("answered with a non-JSON value").
+    const bad = (v: unknown, path = '$'): string | null => {
+      if (v === undefined) return path
+      if (typeof v === 'number') return Number.isFinite(v) ? null : path
+      if (Array.isArray(v)) { for (const [i, x] of v.entries()) { const b = bad(x, `${path}[${i}]`); if (b) return b } return null }
+      if (v && typeof v === 'object') { for (const [k, x] of Object.entries(v)) { const b = bad(x, `${path}.${k}`); if (b) return b } }
+      return null
+    }
+    const created = await worker.request('bot.create', { name: 'J', appId: 'cli_j', appSecret: 's', targetBot: 'JBot', webhookUrl: 'https://hooks.local/j' })
+    const botId = created.bots[0].id
+    const pair = await worker.request('owner.generateCode', { botId })
+    await worker.request('owner.revoke', { botId })
+    const answers = [created, pair, await worker.request('bridge.getSnapshot'), await worker.request('registration.cancel')]
+    for (const a of answers) assert.equal(bad(a), null)
+    for (const p of worker.posts) assert.equal(bad(p.payload), null, p.event)
+    assert.deepEqual(worker.refusals, [])
+  })
 })

@@ -41,6 +41,16 @@ const resolveRuntimeFilePath = (): string | null => {
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   if (activeDispose) { await activeDispose().catch(() => undefined); activeDispose = null }
 
+  // Orca validates panel answers with zod `z.json()` over advanced-serialization IPC, so an object holding
+  // `undefined` fails the whole RPC. Every panel-bound value crosses this one JSON round-trip.
+  const jsonSafe = <T>(v: T): T => (v === undefined ? v : JSON.parse(JSON.stringify(v)))
+  const panels = {
+    handle: ((name: string, fn: (...a: unknown[]) => unknown) =>
+      orca.panels.handle(name as never, (async (...a: unknown[]) => jsonSafe(await fn(...a))) as never)) as OrcaWorkerApi['panels']['handle'],
+    post: ((event: string, payload?: unknown) =>
+      orca.panels.post(event as never, jsonSafe(payload) as never)) as OrcaWorkerApi['panels']['post']
+  }
+
   const disposables: Disposable[] = []
   const now = testOverrides?.now ?? Date.now
   const log = (m: string): void => orca.log(m)
@@ -71,7 +81,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     clientFactory: testOverrides?.clientFactory, discoverLocalOrcaBots: testOverrides?.discoverLocalOrcaBots,
     getRegistrationSnapshot: () => ({ ...registrationState }),
     getSetupSnapshot: () => ({ ...pluginDirInfo, callbackUrl: callbackServer?.getCallbackUrl() ?? undefined }),
-    onSnapshotChanged: (snap) => { orca.panels.post('bridge.snapshot', snap); updateStatusBar(snap) },
+    onSnapshotChanged: (snap) => { panels.post('bridge.snapshot', snap); updateStatusBar(snap) },
     onNotify: (title, body) => void orca.host.call('notifications.show', { title, body }).catch(() => undefined),
     now, log
   })
@@ -160,10 +170,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   const snapRpc = <K extends keyof import('orca').PluginRequests>(method: K, fn: (input: never) => Promise<unknown>): Disposable =>
-    orca.panels.handle(method, (async (input: never) => { await fn(input); return manager.getSnapshot() }) as never)
+    panels.handle(method, (async (input: never) => { await fn(input); return manager.getSnapshot() }) as never)
 
   disposables.push(
-    orca.panels.handle('bridge.getSnapshot', () => manager.getSnapshot()),
+    panels.handle('bridge.getSnapshot', () => manager.getSnapshot()),
     snapRpc('orcaBots.refresh', () => manager.refreshLocalOrcaBots({ emit: true })),
     snapRpc('bot.create', (i) => manager.createBot(i)),
     snapRpc('bot.update', (i) => manager.updateBot(i)),
@@ -176,14 +186,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     snapRpc('owner.revoke', ({ botId }: { botId: string }) => manager.revokeOwnerPairing(botId)),
     snapRpc('owner.copyFrom', ({ fromBotId, toBotId }: { fromBotId: string; toBotId: string }) => manager.copyOwnerFromBot(fromBotId, toBotId)),
     snapRpc('owner.updateName', ({ botId, ownerName }: { botId: string; ownerName: string }) => manager.updateOwnerName(botId, ownerName)),
-    orca.panels.handle('owner.generateCode', async ({ botId }) => ({ ...(await manager.createPairingCode(botId)), snapshot: manager.getSnapshot() })),
-    orca.panels.handle('registration.start', (i) => startRegistration(i)),
-    orca.panels.handle('registration.cancel', () => cancelRegistration()),
-    orca.panels.handle('config.export', () => manager.exportConfig()),
-    orca.panels.handle('config.import', ({ json }) => manager.importConfig(json)),
-    orca.panels.handle('draft.get', () => draftStore.get()),
-    orca.panels.handle('draft.save', async (i) => { await draftStore.save(i); return { ok: true as const } }),
-    orca.panels.handle('draft.clear', async (i) => { await draftStore.clear(i?.scope); return { ok: true as const } }),
+    panels.handle('owner.generateCode', async ({ botId }) => ({ ...(await manager.createPairingCode(botId)), snapshot: manager.getSnapshot() })),
+    panels.handle('registration.start', (i) => startRegistration(i)),
+    panels.handle('registration.cancel', () => cancelRegistration()),
+    panels.handle('config.export', () => manager.exportConfig()),
+    panels.handle('config.import', ({ json }) => manager.importConfig(json)),
+    panels.handle('draft.get', () => draftStore.get()),
+    panels.handle('draft.save', async (i) => { await draftStore.save(i); return { ok: true as const } }),
+    panels.handle('draft.clear', async (i) => { await draftStore.clear(i?.scope); return { ok: true as const } }),
     orca.commands.register('feishu-bots.reconnect', async () => {
       await manager.reconnectAll()
       const s = manager.getSnapshot().stats
