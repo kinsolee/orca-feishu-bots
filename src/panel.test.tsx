@@ -21,7 +21,7 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
     bots: [],
     localOrcaBots: [],
     knownWebhookBots: {},
-    settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true },
+    settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true, enableUsageAttribution: true },
     registration: { state: 'idle' },
     setup: {
       pluginDir: '/Users/demo/orca-feishu-bots',
@@ -1113,6 +1113,100 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     await panel.press({ role: 'button', text: '确认清空' })
     assert.equal(clearCalls, 1)
     assert.ok(panel.find({ text: /机器人配置与 Owner 认主不受影响/ }))
+
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('shows clean disabled state in Activity/Usage views and toggles enableUsageAttribution in Tools subpage', async () => {
+    let snap = makeSnapshot({
+      bots: [SAMPLE_BOT],
+      settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true, enableUsageAttribution: false },
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
+    })
+    const emptyReport: UsageReportResult = {
+      pricingVersion: PRICING_TABLE_VERSION,
+      currency: 'USD',
+      totals: {
+        requests: 0,
+        completed: 0,
+        failedOrTimeout: 0,
+        notifications: 0,
+        tokens: makeTokenCounts({}),
+        primaryTokens: 0,
+        downstreamTokens: 0,
+        costUsd: 0,
+        unpricedTokens: 0,
+        hasUnpricedModels: false
+      },
+      byBot: [],
+      byTargetBot: [],
+      byScene: [],
+      byModel: [],
+      byDay: [],
+      storage: {
+        requestCount: 0,
+        activeRequestCount: 0,
+        compactedRequestCount: 0,
+        requestsBytes: 0,
+        rollupDays: 0,
+        rollupBuckets: 0,
+        rollupBytes: 0,
+        dedupeCount: 0,
+        dedupeBytes: 0,
+        bindingsCount: 0,
+        bindingsBytes: 0,
+        totalBytes: 0
+      }
+    }
+    const toggleCalls: boolean[] = []
+    let refreshCalls = 0
+
+    const host = mockHost({
+      requests: {
+        ...createMockDraftHandlers().requests,
+        'bridge.getSnapshot': () => snap,
+        'requests.query': () => ({
+          items: [],
+          total: 0,
+          hasMore: false,
+          summary: { count: 0, totalTokens: 0, primaryTokens: 0, downstreamTokens: 0, costUsd: 0, hasUnpricedModels: false, unattributedCount: 0 }
+        }),
+        'usage.report': () => emptyReport,
+        'usage.refresh': () => {
+          refreshCalls++
+          return { updated: 0, scanned: 0, disabled: true, report: emptyReport, snapshot: snap }
+        },
+        'settings.setUsageAttribution': ({ enabled }) => {
+          toggleCalls.push(enabled)
+          snap = { ...snap, settings: { ...snap.settings, enableUsageAttribution: enabled } }
+          return snap
+        }
+      }
+    })
+
+    panel = await mount(panelModule, { host })
+
+    // In Activity -> RequestFeed: no `补算` button, concise disabled status in summary bar.
+    await panel.select({ label: '主视图' }, 'activity')
+    assert.equal(panel.find({ role: 'button', text: '补算' }), null)
+    assert.ok(panel.find({ text: '用量归因已关闭' }))
+
+    // In Activity -> UsageView: `刷新补算` disabled, concise EmptyState shown.
+    await panel.press({ role: 'button', text: '用量统计' })
+    const refreshBtn = panel.find({ role: 'button', text: '刷新补算' })
+    assert.equal(refreshBtn?.disabled, true)
+    assert.ok(panel.find({ type: 'EmptyState', label: '本地用量归因已关闭' }))
+    assert.equal(refreshCalls, 0)
+
+    // In Tools subpage: Switch reflects current state and toggles setting via RPC.
+    await panel.press({ role: 'button', label: '数据与连接工具' })
+    assert.equal(panel.valueOf({ label: '本地 Token 用量归因' }), false)
+    await panel.toggle({ label: '本地 Token 用量归因' })
+    assert.deepEqual(toggleCalls, [true])
+    assert.equal(panel.valueOf({ label: '本地 Token 用量归因' }), true)
+    assert.ok(panel.find({ text: '已开启本地 Token 用量归因' }))
 
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])

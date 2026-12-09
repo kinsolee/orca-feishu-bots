@@ -22,6 +22,7 @@ declare module 'orca/worker' {
     }
     settings: {
       get(): Promise<Record<string, unknown>>
+      set(key: string, value: JsonValue): Promise<void>
       onDidChange(cb: () => void | Promise<void>): Disposable
     }
     panels: {

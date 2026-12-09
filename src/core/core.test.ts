@@ -676,7 +676,7 @@ describe('BotManager: pairing, cross-bot union_id reuse, group modes, timeout la
           return { accepted: true, statusCode: 200 }
         }
       },
-      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 30, autoConnect: true }),
+      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 30, autoConnect: true, enableUsageAttribution: true }),
       clientFactory: (bot) => {
         const c = new MockFeishuClient(`ou_bot_${bot.appId}`)
         clients.set(bot.id, c)
@@ -749,7 +749,7 @@ describe('BotManager: pairing, cross-bot union_id reuse, group modes, timeout la
       store,
       secrets,
       dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) },
-      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 20, autoConnect: true }),
+      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 20, autoConnect: true, enableUsageAttribution: true }),
       clientFactory: (bot) => new MockFeishuClient(`ou_bot_${bot.appId}`),
       now: () => clock
     })
@@ -786,7 +786,7 @@ describe('BotManager: pairing, cross-bot union_id reuse, group modes, timeout la
       store: reloadedStore,
       secrets,
       dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) },
-      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 20, autoConnect: true }),
+      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 20, autoConnect: true, enableUsageAttribution: true }),
       clientFactory: (bot) => new MockFeishuClient(`ou_bot_${bot.appId}`),
       now: () => clock
     })
@@ -842,7 +842,7 @@ describe('BotManager: pairing, cross-bot union_id reuse, group modes, timeout la
           return { accepted: true, statusCode: 200 }
         }
       },
-      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 30, autoConnect: true }),
+      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 30, autoConnect: true, enableUsageAttribution: true }),
       clientFactory: (bot) => {
         const c = new MockFeishuClient(`ou_bot_${bot.appId}`)
         clients.set(bot.id, c)
@@ -1071,7 +1071,7 @@ describe('BotManager: pairing, cross-bot union_id reuse, group modes, timeout la
           return { accepted: true, statusCode: 200 }
         }
       },
-      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 30, autoConnect: true }),
+      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 30, autoConnect: true, enableUsageAttribution: true }),
       clientFactory: (bot) => new MockFeishuClient(`ou_bot_${bot.appId}`)
     })
     const b3 = await mgr3.createBot({

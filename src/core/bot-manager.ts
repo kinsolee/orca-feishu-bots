@@ -59,7 +59,7 @@ export type FeishuClientFactory = (bot: BotProfile, appSecret: string) => Feishu
 export interface BotManagerOptions {
   store: BridgeStore; secrets: SecretStore; dispatcher: BotDispatcher; getSettings: () => GlobalSettings
   clientFactory?: FeishuClientFactory; discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>
-  usageTracker?: UsageTracker | null
+  usageTracker?: UsageTracker | null; startupUsageRefreshDelayMs?: number
   getRegistrationSnapshot?: () => RegistrationSnapshot; getSetupSnapshot?: () => SetupSnapshot
   onSnapshotChanged?: (snapshot: BridgeSnapshot) => void; onNotify?: (title: string, body: string) => void
   now?: () => number; log?: (msg: string) => void
@@ -92,6 +92,7 @@ export class BotManager {
   private readonly clientFactory: FeishuClientFactory
   private readonly discoverOrcaBotsImpl: () => Promise<LocalOrcaBot[]>
   private readonly usageTracker: UsageTracker | null
+  private readonly startupUsageRefreshDelayMs: number
   private readonly getRegistrationSnapshot: () => RegistrationSnapshot
   private readonly getSetupSnapshot: () => SetupSnapshot
   private readonly onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
@@ -107,6 +108,7 @@ export class BotManager {
   private localOrcaBots: LocalOrcaBot[] = []
   private readonly engine: RequestEngine
   private disposed = false
+  private usageGeneration = 0
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null
   private startupUsageTimer: ReturnType<typeof setTimeout> | null = null
   private lastSnapshotEmitAt = 0
@@ -116,6 +118,7 @@ export class BotManager {
     this.store = opts.store; this.secrets = opts.secrets; this.getSettings = opts.getSettings
     this.discoverOrcaBotsImpl = opts.discoverLocalOrcaBots ?? (() => discoverLocalOrcaBots())
     this.usageTracker = opts.usageTracker ?? null
+    this.startupUsageRefreshDelayMs = Math.max(0, opts.startupUsageRefreshDelayMs ?? STARTUP_USAGE_REFRESH_DELAY_MS)
     this.getRegistrationSnapshot = opts.getRegistrationSnapshot ?? (() => IDLE_REGISTRATION)
     this.getSetupSnapshot = opts.getSetupSnapshot ?? (() => UNRESOLVED_SETUP)
     this.onSnapshotChanged = opts.onSnapshotChanged; this.now = opts.now ?? Date.now; this.log = opts.log ?? (() => undefined)
@@ -140,21 +143,17 @@ export class BotManager {
       await Promise.allSettled(bots.filter((b) => b.autoConnect && this.secretPresence.get(b.id)).map((b) => this.connectBot(b.id)))
     }
     this.emitSnapshot({ immediate: true })
-    if (this.usageTracker) {
+    if (this.usageTracker && this.isUsageAttributionEnabled()) {
       // Defer background attribution slightly so startup WS connect & panel paint stay responsive.
-      this.startupUsageTimer = unrefTimer(setTimeout(() => {
-        this.startupUsageTimer = null
-        if (this.disposed) return
-        void this.refreshUsageInternal({ windowHours: 24, isStartup: true })
-          .catch((err) => this.log(`startup usage refresh skipped: ${errText(err)}`))
-      }, STARTUP_USAGE_REFRESH_DELAY_MS))
+      this.scheduleStartupUsageRefresh()
     }
   }
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.usageGeneration++
     if (this.snapshotTimer) { clearTimeout(this.snapshotTimer); this.snapshotTimer = null }
-    if (this.startupUsageTimer) { clearTimeout(this.startupUsageTimer); this.startupUsageTimer = null }
+    this.cancelStartupUsageTimer()
     for (const id of new Set([...this.runtimes.keys(), ...this.connectGeneration.keys()])) this.bumpBotGeneration(id)
     this.engine.dispose()
     const stops = Array.from(this.runtimes.values()).map((rt) => rt.client.stop().catch(() => undefined))
@@ -167,6 +166,39 @@ export class BotManager {
   hasLazyContext = (requestId: string): boolean => this.engine.hasLazyContext(requestId)
   lazyContextCount = (): number => this.engine.lazyContextCount()
   hasRuntime = (botId: string): boolean => this.runtimes.has(botId)
+  hasPendingStartupUsageTimer = (): boolean => this.startupUsageTimer !== null
+
+  /** Reacts to runtime `enableUsageAttribution` setting changes by cancelling pending timers and invalidating in-flight scans. */
+  syncUsageAttributionSetting(): void {
+    this.usageGeneration++
+    if (!this.isUsageAttributionEnabled()) {
+      this.cancelStartupUsageTimer()
+      this.usageTracker?.clearCache()
+    }
+  }
+
+  private isUsageAttributionEnabled(): boolean {
+    return this.getSettings().enableUsageAttribution !== false
+  }
+
+  private cancelStartupUsageTimer(): void {
+    if (this.startupUsageTimer) {
+      clearTimeout(this.startupUsageTimer)
+      this.startupUsageTimer = null
+    }
+  }
+
+  private scheduleStartupUsageRefresh(): void {
+    this.cancelStartupUsageTimer()
+    if (!this.usageTracker || this.disposed || !this.isUsageAttributionEnabled()) return
+    const gen = this.usageGeneration
+    this.startupUsageTimer = unrefTimer(setTimeout(() => {
+      this.startupUsageTimer = null
+      if (this.disposed || !this.isUsageAttributionEnabled() || this.usageGeneration !== gen) return
+      void this.refreshUsageInternal({ windowHours: 24, isStartup: true })
+        .catch((err) => this.log(`startup usage refresh skipped: ${errText(err)}`))
+    }, this.startupUsageRefreshDelayMs))
+  }
 
   async refreshLocalOrcaBots(options?: { emit?: boolean }): Promise<LocalOrcaBot[]> {
     try { this.localOrcaBots = await this.discoverOrcaBotsImpl() }
@@ -528,7 +560,7 @@ export class BotManager {
   // --- Request Query, Usage Attribution & History Maintenance ---
 
   private scheduleUsageAttribution(requestId: string): void {
-    if (!this.usageTracker || this.disposed || this.attributingIds.has(requestId)) return
+    if (!this.usageTracker || this.disposed || !this.isUsageAttributionEnabled() || this.attributingIds.has(requestId)) return
     this.attributingIds.add(requestId)
     void this.attributeSingleRequest(requestId)
       .catch((err) => this.log(`usage attribution skipped for ${requestId}: ${errText(err)}`))
@@ -536,7 +568,8 @@ export class BotManager {
   }
 
   private async attributeSingleRequest(requestId: string, opts?: { skipFallbackScan?: boolean }): Promise<boolean> {
-    if (!this.usageTracker || this.disposed) return false
+    if (!this.usageTracker || this.disposed || !this.isUsageAttributionEnabled()) return false
+    const gen = this.usageGeneration
     const rec = this.store.getRequest(requestId)
     if (!rec || rec.kind === 'notify') return false
     const nextUsage = await this.usageTracker.attributeRequest({
@@ -549,7 +582,7 @@ export class BotManager {
       previousAttributedAt: rec.usage?.attributedAt,
       skipFallbackScan: opts?.skipFallbackScan
     })
-    if (this.disposed) return false
+    if (this.disposed || !this.isUsageAttributionEnabled() || this.usageGeneration !== gen) return false
     const latestPrev = this.store.getRequest(requestId)?.usage ?? rec.usage
     // Guard against regressing already-attributed non-zero usage back to pending/zero (e.g. log rotation/lock).
     if (latestPrev && latestPrev.total.total > 0 && (nextUsage.status === 'pending' || nextUsage.total.total === 0)) {
@@ -599,13 +632,14 @@ export class BotManager {
 
   private async refreshUsageInternal(input: { windowHours?: number; isStartup: boolean }): Promise<UsageRefreshResult> {
     await this.store.load()
+    const enabled = this.isUsageAttributionEnabled()
     const windowHours = Math.max(1, Math.min(168, input.windowHours ?? 24))
     const now = this.now()
     const cutoff = now - windowHours * 3_600_000
     let scanned = 0
     let updated = 0
 
-    if (this.usageTracker) {
+    if (this.usageTracker && enabled) {
       this.usageTracker.clearCache()
       const candidates = this.store.listAllRequests().filter((r) => {
         if (r.kind === 'notify' || r.createdAt < cutoff) return false
@@ -648,7 +682,7 @@ export class BotManager {
     const snapshot = this.getSnapshot()
     if (updated > 0) this.onSnapshotChanged?.(snapshot)
     const report = await this.getUsageReport()
-    return { updated, scanned, report, snapshot }
+    return { updated, scanned, ...(enabled ? {} : { disabled: true }), report, snapshot }
   }
 
   async getStorageStats(): Promise<StorageStats> {

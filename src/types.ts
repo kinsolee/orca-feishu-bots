@@ -18,12 +18,14 @@ export interface GlobalSettings {
   callbackPort: number
   requestTimeoutSec: number
   autoConnect: boolean
+  enableUsageAttribution: boolean
 }
 
 export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   callbackPort: 0,
   requestTimeoutSec: 600,
-  autoConnect: true
+  autoConnect: true,
+  enableUsageAttribution: true
 }
 
 export interface BotRouteEntry {
@@ -270,6 +272,7 @@ export interface UsageReportResult {
 export interface UsageRefreshResult {
   updated: number
   scanned: number
+  disabled?: boolean
   report: UsageReportResult
   snapshot: BridgeSnapshot
 }

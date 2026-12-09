@@ -609,6 +609,10 @@ export function updateUsageFilter(patch: Partial<UsageFilterState>): void {
 
 export async function refreshUsageAttribution(): Promise<void> {
   if (read(usageRefreshingAtom)) return
+  if (read(snapshotAtom)?.settings.enableUsageAttribution === false) {
+    set(noticeAtom, { tone: 'warning', text: '本地用量归因已关闭，可在「数据与连接工具」或插件设置中重新开启' })
+    return
+  }
   set(usageRefreshingAtom, true)
   set(noticeAtom, null)
   try {
@@ -620,16 +624,27 @@ export async function refreshUsageAttribution(): Promise<void> {
       if (read(activitySubViewAtom) === 'usage') await loadUsageReport()
       else await queryRequestsPage({ append: false })
     }
-    set(noticeAtom, {
-      tone: 'success',
-      text: res.updated > 0 ? `已刷新补算：更新 ${res.updated}/${res.scanned} 条近 24h 请求用量` : `已检查近 24h 共 ${res.scanned} 条请求，当前用量均为最新`
-    })
+    set(
+      noticeAtom,
+      res.disabled
+        ? { tone: 'warning', text: '本地用量归因已关闭，未扫描本地库与日志' }
+        : {
+            tone: 'success',
+            text: res.updated > 0 ? `已刷新补算：更新 ${res.updated}/${res.scanned} 条近 24h 请求用量` : `已检查近 24h 共 ${res.scanned} 条请求，当前用量均为最新`
+          }
+    )
   } catch (err) {
     set(noticeAtom, { tone: 'danger', text: errText(err) })
   } finally {
     set(usageRefreshingAtom, false)
   }
 }
+
+export const setUsageAttributionEnabled = (enabled: boolean) =>
+  snapRpc(
+    () => plugin.request('settings.setUsageAttribution', { enabled }),
+    enabled ? '已开启本地 Token 用量归因' : '已关闭本地 Token 用量归因（不再扫描本地库与日志）'
+  )
 
 export async function loadStorageStats(): Promise<void> {
   try {

@@ -684,7 +684,7 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
           store: reloadedStore,
           secrets: r.secrets,
           dispatcher: { dispatch: async () => ({ accepted: true }) },
-          getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 20, autoConnect: true }),
+          getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 20, autoConnect: true, enableUsageAttribution: true }),
           clientFactory: (b) => new MockFeishuClient(`ou_bot_${b.appId}`),
           now: () => r.clock
         })
@@ -758,7 +758,7 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
           store,
           secrets,
           dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) },
-          getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 20, autoConnect: true }),
+          getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 20, autoConnect: true, enableUsageAttribution: true }),
           clientFactory: (b) => {
             const c = new MockFeishuClient(`ou_bot_${b.appId}`)
             clients.set(b.id, c)
@@ -1517,7 +1517,7 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
               return { accepted: true, statusCode: 200 }
             }
           },
-          getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 30, autoConnect: true }),
+          getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 30, autoConnect: true, enableUsageAttribution: true }),
           clientFactory: () => client,
           now: () => real.clock
         })
@@ -1679,7 +1679,7 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
       store: ce6Store,
       secrets: new MemorySecrets(),
       dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) },
-      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 20, autoConnect: true }),
+      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 20, autoConnect: true, enableUsageAttribution: true }),
       clientFactory: () => ce6Client,
       now: () => ce6Clock
     })

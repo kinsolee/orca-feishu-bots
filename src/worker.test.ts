@@ -750,4 +750,129 @@ describe('worker activation, RPCs, commands, and registration', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  test('enforces enableUsageAttribution default=true, blocks local scans when false, and toggles cleanly at runtime', async () => {
+    // parseGlobalSettings defaults enableUsageAttribution to true when omitted.
+    assert.equal(workerModule.parseGlobalSettings({}).enableUsageAttribution, true)
+    assert.equal(workerModule.parseGlobalSettings({ enableUsageAttribution: false }).enableUsageAttribution, false)
+
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-worker-toggle-'))
+    const now = Date.parse('2026-12-09T06:00:00Z')
+    try {
+      const claudeProj = join(dir, 'claude', 'projects', '-Users-demo--orca-bots-bot-1')
+      await mkdir(claudeProj, { recursive: true })
+
+      let dispatchedRequestId = ''
+      const handlers: FeishuMessageHandler[] = []
+      workerModule.setWorkerTestOverrides({
+        runtimeFilePath: null,
+        startupUsageRefreshDelayMs: 25,
+        now: () => now,
+        usageTracker: new UsageTracker({
+          orcaAppDataDir: join(dir, 'appdata'),
+          orcaBotsDir: join(dir, 'bots'),
+          claudeConfigDir: join(dir, 'claude'),
+          codexHomeDir: join(dir, 'codex'),
+          agySessionsDir: join(dir, 'appdata', 'agy-sessions'),
+          now: () => now
+        }),
+        clientFactory: () => new StubFeishuClient('ou_toggle_bot', (h) => { handlers.push(h) }),
+        dispatcher: {
+          dispatch: async (payload) => {
+            dispatchedRequestId = payload.request_id
+            return { accepted: true, statusCode: 200 }
+          }
+        }
+      })
+
+      const host = mockHost({
+        capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+        settings: { callbackPort: 0, requestTimeoutSec: 300, autoConnect: true, enableUsageAttribution: false }
+      })
+      worker = await mountWorker(workerModule, { host })
+
+      const snap0 = await worker.request('bridge.getSnapshot')
+      assert.equal(snap0.settings.enableUsageAttribution, false)
+
+      const created = await worker.request('bot.create', {
+        name: 'ToggleBot',
+        appId: 'cli_toggle',
+        appSecret: 'sec_toggle',
+        targetBot: 'ToggleOrca',
+        webhookUrl: 'https://hooks.local/toggle'
+      })
+      const botId = created.bots[0].id
+      const { code } = await worker.request('owner.generateCode', { botId })
+      const onMsg = handlers[0]
+      const pairRes = await onMsg({
+        messageId: 'om_pair_t',
+        chatId: 'oc_dm_t',
+        chatType: 'p2p',
+        senderOpenId: 'ou_owner_t',
+        senderType: 'user',
+        messageType: 'text',
+        rawContent: JSON.stringify({ text: `/pair ${code}` }),
+        text: `/pair ${code}`,
+        mentions: [],
+        createTimeMs: now
+      })
+      if (pairRes && 'completion' in pairRes && pairRes.completion) await pairRes.completion
+
+      const reqRes = await onMsg({
+        messageId: 'om_req_t',
+        chatId: 'oc_dm_t',
+        chatType: 'p2p',
+        senderOpenId: 'ou_owner_t',
+        senderType: 'user',
+        messageType: 'text',
+        rawContent: JSON.stringify({ text: 'test usage toggle' }),
+        text: 'test usage toggle',
+        mentions: [],
+        createTimeMs: now
+      })
+      if (reqRes && 'completion' in reqRes && reqRes.completion) await reqRes.completion
+
+      // Put a matching Claude log on disk while attribution is disabled.
+      const claudeLogPath = join(claudeProj, 'native-toggle.jsonl')
+      await writeFile(
+        claudeLogPath,
+        [
+          JSON.stringify({ type: 'user', timestamp: '2026-12-09T06:00:00Z', message: { role: 'user', content: `request_id: ${dispatchedRequestId} test usage toggle` } }),
+          JSON.stringify({ type: 'assistant', timestamp: '2026-12-09T06:00:02Z', message: { id: 'm_t1', model: 'claude-sonnet-4-5', usage: { input_tokens: 1000, output_tokens: 500 } } })
+        ].join('\n'),
+        'utf8'
+      )
+      await utimes(claudeLogPath, new Date(now + 2000), new Date(now + 2000))
+
+      // While disabled: usage.refresh MUST NOT read the log and returns disabled=true.
+      const blocked = await worker.request('usage.refresh', { windowHours: 24 })
+      assert.equal(blocked.disabled, true)
+      assert.equal(blocked.scanned, 0)
+      assert.equal(blocked.updated, 0)
+      assert.equal(blocked.report.totals.tokens.total, 0)
+
+      // Enable at runtime via RPC -> persists to orca.settings and resumes attribution.
+      const enabledSnap = await worker.request('settings.setUsageAttribution', { enabled: true })
+      assert.equal(enabledSnap.settings.enableUsageAttribution, true)
+      assert.equal(host.data().settings.enableUsageAttribution, true)
+
+      const resumed = await worker.request('usage.refresh', { windowHours: 24 })
+      assert.equal(resumed.disabled, undefined)
+      assert.equal(resumed.updated, 1)
+      assert.equal(resumed.report.totals.tokens.total, 1500)
+
+      // Disable again at runtime -> preserves historical rollup in storage:own, blocks further scans.
+      const disabledSnap = await worker.request('settings.setUsageAttribution', { enabled: false })
+      assert.equal(disabledSnap.settings.enableUsageAttribution, false)
+      assert.equal(host.data().settings.enableUsageAttribution, false)
+
+      const blockedAgain = await worker.request('usage.refresh', { windowHours: 24 })
+      assert.equal(blockedAgain.disabled, true)
+      assert.equal(blockedAgain.scanned, 0)
+      assert.equal(blockedAgain.report.totals.tokens.total, 1500)
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

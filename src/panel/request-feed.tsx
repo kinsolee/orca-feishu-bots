@@ -141,6 +141,7 @@ export function RequestFeed(props: { snapshot: BridgeSnapshot }) {
   const queryRes = read(requestQueryResultAtom)
   const loading = read(requestQueryLoadingAtom)
   const refreshing = read(usageRefreshingAtom)
+  const usageEnabled = props.snapshot.settings.enableUsageAttribution !== false
 
   const items = queryRes ? queryRes.items : props.snapshot.recentRequests
   const summary = queryRes?.summary ?? (() => {
@@ -236,25 +237,31 @@ export function RequestFeed(props: { snapshot: BridgeSnapshot }) {
           {hasActiveFilter ? (
             <Button size="xs" variant="ghost" onPress={resetRequestFilter}>重置</Button>
           ) : null}
-          <Button size="xs" variant="outline" icon="refresh" disabled={refreshing} onPress={refreshUsageAttribution}>
-            {refreshing ? '补算中…' : '补算'}
-          </Button>
+          {usageEnabled ? (
+            <Button size="xs" variant="outline" icon="refresh" disabled={refreshing} onPress={refreshUsageAttribution}>
+              {refreshing ? '补算中…' : '补算'}
+            </Button>
+          ) : null}
         </Row>
       </Stack>
 
       <Box paddingX="sm" paddingY="xs" border radius="md" background="muted">
         <Row justify="between" align="center" gap="xs" wrap>
           <Text size="xs" weight="medium">{`共 ${summary.count} 条`}</Text>
-          <Row gap="sm" align="center" wrap>
-            <Text size="xs" muted>
-              {summary.downstreamTokens > 0
-                ? `Token ${formatTokenCount(summary.totalTokens)}（主 ${formatTokenCount(summary.primaryTokens)} / 下游 ${formatTokenCount(summary.downstreamTokens)}）`
-                : `Token ${formatTokenCount(summary.totalTokens)}`}
-            </Text>
-            <Text size="xs" weight="semibold" tone={summary.hasUnpricedModels ? 'warning' : 'accent'}>
-              {`估算 ${formatCostUsd(summary.costUsd === 0 && summary.hasUnpricedModels ? null : summary.costUsd, summary.hasUnpricedModels)}`}
-            </Text>
-          </Row>
+          {!usageEnabled && summary.totalTokens === 0 ? (
+            <Text size="xs" muted>用量归因已关闭</Text>
+          ) : (
+            <Row gap="sm" align="center" wrap>
+              <Text size="xs" muted>
+                {summary.downstreamTokens > 0
+                  ? `Token ${formatTokenCount(summary.totalTokens)}（主 ${formatTokenCount(summary.primaryTokens)} / 下游 ${formatTokenCount(summary.downstreamTokens)}）`
+                  : `Token ${formatTokenCount(summary.totalTokens)}`}
+              </Text>
+              <Text size="xs" weight="semibold" tone={summary.hasUnpricedModels ? 'warning' : 'accent'}>
+                {`估算 ${formatCostUsd(summary.costUsd === 0 && summary.hasUnpricedModels ? null : summary.costUsd, summary.hasUnpricedModels)}`}
+              </Text>
+            </Row>
+          )}
         </Row>
       </Box>
 

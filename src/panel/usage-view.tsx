@@ -52,6 +52,7 @@ export function UsageView(props: { snapshot: BridgeSnapshot }) {
   const report = read(usageReportAtom)
   const loading = read(usageLoadingAtom)
   const refreshing = read(usageRefreshingAtom)
+  const usageEnabled = props.snapshot.settings.enableUsageAttribution !== false
 
   const botOptions = [
     { value: 'all', label: '全部机器人' },
@@ -78,7 +79,7 @@ export function UsageView(props: { snapshot: BridgeSnapshot }) {
           size="xs"
           variant="outline"
           icon="refresh"
-          disabled={refreshing}
+          disabled={refreshing || !usageEnabled}
           onPress={refreshUsageAttribution}
         >
           {refreshing ? '补算中…' : '刷新补算'}
@@ -107,9 +108,20 @@ export function UsageView(props: { snapshot: BridgeSnapshot }) {
           <Spinner label="正在加载用量统计" />
         </Stack>
       ) : !report || (report.totals.requests === 0 && report.totals.notifications === 0 && report.totals.tokens.total === 0) ? (
-        <EmptyState title="当前范围内暂无用量记录" description="可切换更长时间范围或点击「刷新补算」归因近 24h 本地日志。" icon="bar-chart-3" />
+        usageEnabled ? (
+          <EmptyState title="当前范围内暂无用量记录" description="可切换更长时间范围或点击「刷新补算」归因近 24h 本地日志。" icon="bar-chart-3" />
+        ) : (
+          <EmptyState
+            title="本地用量归因已关闭"
+            description="当前仅运行飞书桥接，不扫描 Orca 数据库与本地会话日志。可在插件设置或「数据与连接工具」中开启。"
+            icon="bar-chart-3"
+          />
+        )
       ) : (
         <Stack gap="sm">
+          {!usageEnabled ? (
+            <Text size="xs" muted>本地用量归因已关闭，以下仅展示历史已保存统计。</Text>
+          ) : null}
           <Card title="核心汇总">
             <Stack gap="xs">
               <KeyValue

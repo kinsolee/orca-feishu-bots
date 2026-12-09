@@ -21,6 +21,30 @@
   - 支持请求超时后迟到结果一次性 `new_message` 兜底，以及基于不透明 `conversation_key` 的主动推送（`feishu_bots_notify`，发送前实时重检 Owner 与群白名单）。
 - **与 `orca-lark-bot` 完全共存**：独立的插件 ID（`feishu-bots`）、命令前缀（`feishu-bots.*`）、MCP 服务名（`feishu-bots`）与工具名（`feishu_bots_*`）。
 - **配置备份 / 导入与草稿保留**：支持导出/导入版本化 JSON 配置（包含机器人元数据、Webhook 路由、Owner 绑定与群白名单，严格不包含 `App Secret`），按 `appId` 安全合并并保留本地密钥；切换 Orca 页面时自动保留未提交的表单草稿（`App Secret` 仅存于 Worker 内存，绝不写入磁盘存储）。
+- **本地全链路 Token 用量与费用归因（可选，v0.3.0 引入）**：自动按请求追踪主 Bot 与下游子 Agent / Worker / 跨 Bot 编排链路的 Token 消耗，结合官方公开 API 价目表估算 USD 参考费用并按天汇总；100% 本地只读计算，支持通过 `enableUsageAttribution` 一键关闭。
+
+---
+
+## 本地 Token 用量归因与只读数据访问说明
+
+> **Local-only & Read-only Disclosure (v0.3.0+)**：本插件的 Token 用量与费用归因功能完全在本机运行，绝不修改任何 Orca 私有数据库或会话日志，也绝不会将数据库或会话日志内容发送到飞书或任何外部服务器。
+
+由于 Orca 尚未提供面向插件的公开 Host API 来查询单次请求与编排链路的 Token 明细，在 `enableUsageAttribution` 开启（默认 `true`）时，插件会在启动后延迟 1.5 秒、每次飞书请求结束后以及用户手动点击「刷新补算」时，以**严格只读模式**（SQLite `{ readonly: true, create: false }` / `{ readOnly: true }` 参数化 `SELECT` 查询，以及有界只读文件读取）访问以下 6 个本地数据源：
+
+| 本地数据源 | 访问模式 | 用途说明 |
+| --- | --- | --- |
+| `<orcaAppData>/agent-session-domain.db` | 严格只读 SQLite | 查询请求对应的本地 Agent 会话元数据与原生会话 ID |
+| `<orcaAppData>/orchestration.db` | 严格只读 SQLite | 追踪同一请求触发的下游 Orca Worker / 跨 Bot 编排链路 |
+| `~/.claude/projects` | 严格只读文件 | 读取 Claude Code 本地 JSONL 会话日志中的 Token 用量字段 |
+| `<orcaAppData>/agy-sessions` | 严格只读文件 | 读取 Antigravity 本地会话日志中的 Token 用量字段 |
+| `~/.codex/sessions` | 严格只读文件 | 读取 Codex 本地会话日志中的 Token 用量字段 |
+| `~/.orca/bots` | 严格只读文件 | 解析本地 Orca Bot 目录与配置映射（同时用于面板添加机器人时的本地 Bot 下拉选择） |
+
+**隐私与安全边界**：
+- **100% 本机运行**：所有归因计算均在本地 Worker 内完成，不引入任何额外外部网络请求或子进程。
+- **仅写入插件自有存储**：聚合后的用量统计与按天账本仅保存在插件私有 `storage:own` 中，绝不写入或修改上述任何 Orca 数据库或会话日志文件。
+- **绝不外传日志或数据库内容**：数据库记录与本地会话日志内容永远不会发送到飞书、Lark 或任何第三方服务器。
+- **可随时彻底关闭（`enableUsageAttribution`）**：默认开启（`true`）。如果您仅需要飞书消息桥接功能，可在 **Settings → Plugins → Feishu Bots → Local Token Usage Attribution (`enableUsageAttribution`)** 或面板右上角 **「⚙ 数据与连接工具」** 中关闭该开关；关闭后会立即取消待执行的启动扫描定时器，并彻底阻断启动扫描、请求结束自动归因与手动刷新对上述本地库与会话日志的读取。待后续 Orca 开放对应公开 Host API 后，插件也将及时迁移替换直接只读 SQLite 的方式。
 
 ---
 

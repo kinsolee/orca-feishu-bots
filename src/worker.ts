@@ -23,6 +23,7 @@ import { DEFAULT_GLOBAL_SETTINGS, type BridgeSnapshot, type GlobalSettings, type
 export interface WorkerTestOverrides {
   clientFactory?: FeishuClientFactory; dispatcher?: BotDispatcher; registrationClient?: AppRegistrationClient
   discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>; usageTracker?: UsageTracker | null
+  startupUsageRefreshDelayMs?: number
   runtimeFilePath?: string | null; mcpBridgeTargetPath?: string | null; now?: () => number
 }
 
@@ -31,13 +32,17 @@ let activeDispose: (() => Promise<void>) | null = null
 let testOverrides: WorkerTestOverrides | null = null
 export const setWorkerTestOverrides = (overrides: WorkerTestOverrides | null): void => { testOverrides = overrides }
 
-function parseGlobalSettings(raw: Record<string, unknown>): GlobalSettings {
+export function parseGlobalSettings(raw: Record<string, unknown>): GlobalSettings {
   const clamp = (v: unknown, lo: number, hi: number, fb: number, round = false): number =>
     typeof v === 'number' && Number.isFinite(v) && (round || Number.isInteger(v)) ? Math.max(lo, Math.min(hi, round ? Math.round(v) : v)) : fb
   return {
     callbackPort: clamp(raw.callbackPort, 0, 65535, DEFAULT_GLOBAL_SETTINGS.callbackPort),
     requestTimeoutSec: clamp(raw.requestTimeoutSec, 5, 3600, DEFAULT_GLOBAL_SETTINGS.requestTimeoutSec, true),
-    autoConnect: typeof raw.autoConnect === 'boolean' ? raw.autoConnect : DEFAULT_GLOBAL_SETTINGS.autoConnect
+    autoConnect: typeof raw.autoConnect === 'boolean' ? raw.autoConnect : DEFAULT_GLOBAL_SETTINGS.autoConnect,
+    enableUsageAttribution:
+      typeof raw.enableUsageAttribution === 'boolean'
+        ? raw.enableUsageAttribution
+        : DEFAULT_GLOBAL_SETTINGS.enableUsageAttribution
   }
 }
 
@@ -112,6 +117,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     store, secrets: orca.secrets, dispatcher, getSettings: () => settings,
     clientFactory: testOverrides?.clientFactory, discoverLocalOrcaBots: testOverrides?.discoverLocalOrcaBots,
     usageTracker,
+    startupUsageRefreshDelayMs: testOverrides?.startupUsageRefreshDelayMs,
     getRegistrationSnapshot: () => ({ ...registrationState }),
     getSetupSnapshot: () => ({ ...pluginDirInfo, callbackUrl: callbackServer?.getCallbackUrl() ?? undefined }),
     onSnapshotChanged: (snap) => { panels.post('bridge.snapshot', snap); updateStatusBar(snap) },
@@ -230,6 +236,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     panels.handle('requests.query', (i) => manager.queryRequests(i)),
     panels.handle('usage.report', (i) => manager.getUsageReport(i)),
     panels.handle('usage.refresh', (i) => manager.refreshUsage(i)),
+    panels.handle('settings.setUsageAttribution', async ({ enabled }) => {
+      const nextEnabled = Boolean(enabled)
+      await orca.settings.set('enableUsageAttribution', nextEnabled)
+      const changed = settings.enableUsageAttribution !== nextEnabled
+      settings = { ...settings, enableUsageAttribution: nextEnabled }
+      if (changed) manager.syncUsageAttributionSetting()
+      manager.emitSnapshot({ immediate: true })
+      return manager.getSnapshot()
+    }),
     panels.handle('history.stats', () => manager.getStorageStats()),
     panels.handle('history.compact', () => manager.compactHistory()),
     panels.handle('history.prune', ({ retention }) => manager.pruneHistory(retention)),
@@ -251,8 +266,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.settings.onDidChange(async () => {
       const next = parseGlobalSettings((await orca.settings.get()) as Record<string, unknown>)
       const portChanged = next.callbackPort !== settings.callbackPort
+      const usageChanged = next.enableUsageAttribution !== settings.enableUsageAttribution
       settings = next
       if (portChanged) await startCallbackServer(settings.callbackPort).catch((err) => log(`callback server restart failed: ${errText(err)}`))
+      if (usageChanged) manager.syncUsageAttributionSetting()
       manager.emitSnapshot()
     })
   )

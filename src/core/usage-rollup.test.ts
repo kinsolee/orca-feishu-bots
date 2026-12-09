@@ -419,4 +419,249 @@ describe('Daily usage rollup, delta updates, and history maintenance', () => {
     assert.equal(refreshed.report.totals.costUsd, 0.08)
     await manager.dispose()
   })
+
+  test('defaults enableUsageAttribution to true and blocks all UsageTracker scans when disabled at startup', async () => {
+    assert.equal(DEFAULT_GLOBAL_SETTINGS.enableUsageAttribution, true)
+
+    const store = new BridgeStore(new MemoryStorage())
+    await store.load()
+    const bot = makeBot('bot_1', 'Coder', 'CoderBot')
+    await store.saveBot(bot)
+    await store.saveOwnerState(bot.id, { ownerOpenId: 'ou_1', ownerDmChatId: 'oc_dm_1', pairedAt: NOW - 10_000 })
+    await store.saveRequest(
+      makeRequest({
+        requestId: 'req_existing_1',
+        createdAt: NOW - 10 * 60_000,
+        completedAt: NOW - 9 * 60_000,
+        postedAt: NOW - 9 * 60_000,
+        usage: undefined
+      })
+    )
+    await store.saveRequest(
+      makeRequest({
+        requestId: 'req_inflight_1',
+        status: 'dispatched',
+        outcome: undefined,
+        completedAt: undefined,
+        postedAt: undefined,
+        createdAt: NOW - 5_000,
+        usage: undefined
+      })
+    )
+
+    let clearCacheCalls = 0
+    let attributeCalls = 0
+    const spyTracker = {
+      clearCache: () => { clearCacheCalls++ },
+      attributeRequest: async () => {
+        attributeCalls++
+        return makeUsage({ primaryIn: 500, primaryOut: 100, costUsd: 0.01 })
+      }
+    } as unknown as UsageTracker
+
+    const stubClient = {
+      start: async () => undefined,
+      stop: async () => undefined,
+      getStatus: () => ({ state: 'connected' as const, since: NOW, botOpenId: 'ou_bot', botInfoStatus: 'ok' as const, botInfoRetryCount: 0 }),
+      refreshBotInfo: async () => ({ openId: 'ou_bot' }),
+      addReaction: async () => 'rx_1',
+      deleteReaction: async () => undefined,
+      replyCard: async () => ({ messageId: 'om_r', repliedInThread: false }),
+      patchCard: async () => undefined,
+      replyText: async () => ({ messageId: 'om_t', repliedInThread: false }),
+      sendCard: async () => ({ messageId: 'om_s' }),
+      getMessage: async () => []
+    }
+
+    const manager = new BotManager({
+      store,
+      secrets: { get: async () => 'sec_1', set: async () => undefined, delete: async () => undefined },
+      dispatcher: { dispatch: async () => ({ accepted: true }) },
+      clientFactory: () => stubClient,
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, autoConnect: true, enableUsageAttribution: false }),
+      usageTracker: spyTracker,
+      startupUsageRefreshDelayMs: 25,
+      now: () => NOW
+    })
+
+    await manager.initialize()
+    // Startup 1.5s delayed scan timer MUST NOT be scheduled when disabled.
+    assert.equal(manager.hasPendingStartupUsageTimer(), false)
+
+    // Wait past startup delay: zero tracker calls.
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(clearCacheCalls, 0)
+    assert.equal(attributeCalls, 0)
+
+    // Settled request hook MUST NOT invoke tracker when disabled.
+    const completeOutcome = await manager.handleBotComplete({ requestId: 'req_inflight_1', answer: 'done' })
+    assert.equal(completeOutcome.ok, true)
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(clearCacheCalls, 0)
+    assert.equal(attributeCalls, 0)
+
+    // Manual refreshUsage MUST NOT invoke tracker when disabled.
+    const refreshed = await manager.refreshUsage({ windowHours: 24 })
+    assert.equal(refreshed.disabled, true)
+    assert.equal(refreshed.scanned, 0)
+    assert.equal(refreshed.updated, 0)
+    assert.equal(clearCacheCalls, 0)
+    assert.equal(attributeCalls, 0)
+
+    await manager.dispose()
+  })
+
+  test('cancels pending startup timer and blocks in-flight/future scans when toggled false, then resumes when toggled back true', async () => {
+    const store = new BridgeStore(new MemoryStorage())
+    await store.load()
+    const bot = makeBot('bot_1', 'Coder', 'CoderBot')
+    await store.saveBot(bot)
+    await store.saveOwnerState(bot.id, { ownerOpenId: 'ou_1', ownerDmChatId: 'oc_dm_1', pairedAt: NOW - 10_000 })
+    await store.saveRequest(
+      makeRequest({
+        requestId: 'req_toggle_1',
+        createdAt: NOW - 5 * 60_000,
+        completedAt: NOW - 4 * 60_000,
+        postedAt: NOW - 4 * 60_000,
+        usage: undefined
+      })
+    )
+    await store.saveRequest(
+      makeRequest({
+        requestId: 'req_toggle_live',
+        status: 'dispatched',
+        outcome: undefined,
+        completedAt: undefined,
+        postedAt: undefined,
+        createdAt: NOW - 2_000,
+        usage: undefined
+      })
+    )
+
+    const liveSettings = { ...DEFAULT_GLOBAL_SETTINGS, autoConnect: true, enableUsageAttribution: true }
+    let attributeCalls = 0
+    const trackedIds: string[] = []
+    const spyTracker = {
+      clearCache: () => undefined,
+      attributeRequest: async (target: { requestId: string }) => {
+        attributeCalls++
+        trackedIds.push(target.requestId)
+        return makeUsage({ primaryIn: 1000, primaryOut: 200, costUsd: 0.02 })
+      }
+    } as unknown as UsageTracker
+
+    const stubClient = {
+      start: async () => undefined,
+      stop: async () => undefined,
+      getStatus: () => ({ state: 'connected' as const, since: NOW, botOpenId: 'ou_bot', botInfoStatus: 'ok' as const, botInfoRetryCount: 0 }),
+      refreshBotInfo: async () => ({ openId: 'ou_bot' }),
+      addReaction: async () => 'rx_1',
+      deleteReaction: async () => undefined,
+      replyCard: async () => ({ messageId: 'om_r', repliedInThread: false }),
+      patchCard: async () => undefined,
+      replyText: async () => ({ messageId: 'om_t', repliedInThread: false }),
+      sendCard: async () => ({ messageId: 'om_s' }),
+      getMessage: async () => []
+    }
+
+    const manager = new BotManager({
+      store,
+      secrets: { get: async () => 'sec_1', set: async () => undefined, delete: async () => undefined },
+      dispatcher: { dispatch: async () => ({ accepted: true }) },
+      clientFactory: () => stubClient,
+      getSettings: () => liveSettings,
+      usageTracker: spyTracker,
+      startupUsageRefreshDelayMs: 60,
+      now: () => NOW
+    })
+
+    // Initialize with enableUsageAttribution=true: startup scan timer is pending.
+    await manager.initialize()
+    assert.equal(manager.hasPendingStartupUsageTimer(), true)
+
+    // Toggle to false BEFORE startup timer fires: timer MUST cancel immediately!
+    liveSettings.enableUsageAttribution = false
+    manager.syncUsageAttributionSetting()
+    assert.equal(manager.hasPendingStartupUsageTimer(), false)
+
+    // Wait past original 60ms startup delay: zero attribution happened.
+    await new Promise((r) => setTimeout(r, 90))
+    assert.equal(attributeCalls, 0)
+
+    // Manual refresh while false: blocked with zero tracker calls.
+    const disabledRefresh = await manager.refreshUsage({ windowHours: 24 })
+    assert.equal(disabledRefresh.disabled, true)
+    assert.equal(disabledRefresh.scanned, 0)
+    assert.equal(attributeCalls, 0)
+
+    // Toggle back to true: settled request & manual refresh resume cleanly!
+    liveSettings.enableUsageAttribution = true
+    manager.syncUsageAttributionSetting()
+
+    const settledOutcome = await manager.handleBotComplete({ requestId: 'req_toggle_live', answer: 'recovered' })
+    assert.equal(settledOutcome.ok, true)
+    await new Promise((r) => setTimeout(r, 25))
+    assert.ok(trackedIds.includes('req_toggle_live'))
+    assert.equal(store.getRequest('req_toggle_live')?.usage?.total.total, 1200)
+
+    const resumedRefresh = await manager.refreshUsage({ windowHours: 24 })
+    assert.equal(resumedRefresh.disabled, undefined)
+    assert.equal(resumedRefresh.updated, 1)
+    assert.ok(trackedIds.includes('req_toggle_1'))
+    assert.equal(resumedRefresh.report.totals.tokens.total, 2400)
+
+    await manager.dispose()
+  })
+
+  test('ignores late in-flight attribution results if enableUsageAttribution is toggled off mid-scan', async () => {
+    const store = new BridgeStore(new MemoryStorage())
+    await store.load()
+    const bot = makeBot('bot_1', 'Coder', 'CoderBot')
+    await store.saveBot(bot)
+    await store.saveRequest(
+      makeRequest({
+        requestId: 'req_inflight_cancel',
+        createdAt: NOW - 3 * 60_000,
+        completedAt: NOW - 2 * 60_000,
+        postedAt: NOW - 2 * 60_000,
+        usage: undefined
+      })
+    )
+
+    const liveSettings = { ...DEFAULT_GLOBAL_SETTINGS, autoConnect: false, enableUsageAttribution: true }
+    let releaseScan!: () => void
+    let markStarted!: () => void
+    const startedPromise = new Promise<void>((r) => { markStarted = r })
+
+    const slowTracker = {
+      clearCache: () => undefined,
+      attributeRequest: async () => {
+        markStarted()
+        await new Promise<void>((r) => { releaseScan = r })
+        return makeUsage({ primaryIn: 999, primaryOut: 1, costUsd: 0.05 })
+      }
+    } as unknown as UsageTracker
+
+    const manager = new BotManager({
+      store,
+      secrets: { get: async () => null, set: async () => undefined, delete: async () => undefined },
+      dispatcher: { dispatch: async () => ({ accepted: true }) },
+      getSettings: () => liveSettings,
+      usageTracker: slowTracker,
+      now: () => NOW
+    })
+
+    const refreshPromise = manager.refreshUsage({ windowHours: 24 })
+    await startedPromise
+
+    // User toggles attribution off while the scan is in flight.
+    liveSettings.enableUsageAttribution = false
+    manager.syncUsageAttributionSetting()
+    releaseScan()
+
+    const res = await refreshPromise
+    assert.equal(res.updated, 0)
+    assert.equal(store.getRequest('req_inflight_cancel')?.usage, undefined)
+    await manager.dispose()
+  })
 })

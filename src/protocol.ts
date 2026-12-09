@@ -75,6 +75,7 @@ declare module 'orca' {
     'requests.query': { input: RequestQueryInput; output: RequestQueryResult }
     'usage.report': { input: UsageReportInput; output: UsageReportResult }
     'usage.refresh': { input: { windowHours?: number }; output: UsageRefreshResult }
+    'settings.setUsageAttribution': { input: { enabled: boolean }; output: BridgeSnapshot }
     'history.stats': { output: StorageStats }
     'history.compact': { output: HistoryMaintenanceResult }
     'history.prune': { input: { retention: HistoryPruneRetention }; output: HistoryMaintenanceResult }

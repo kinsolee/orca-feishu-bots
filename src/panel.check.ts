@@ -24,7 +24,7 @@ const BASE_SNAPSHOT: BridgeSnapshot = {
   bots: [],
   localOrcaBots: [],
   knownWebhookBots: {},
-  settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true },
+  settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true, enableUsageAttribution: true },
   registration: { state: 'idle' },
   setup: {
     pluginDir: '/Users/demo/orca-feishu-bots',
@@ -471,6 +471,27 @@ export default defineCheck({
           autoConnect: true
         },
         updatedAt: NOW
+      })
+    }
+  },
+  usageDisabled: {
+    persisted: { plugin: { activeTab: 'activity' } },
+    requests: {
+      'bridge.getSnapshot': () => ({
+        ...BASE_SNAPSHOT,
+        bots: ONLINE_BOTS,
+        settings: { ...BASE_SNAPSHOT.settings, enableUsageAttribution: false },
+        recentRequests: SAMPLE_REQUESTS,
+        stats: {
+          ...BASE_SNAPSHOT.stats,
+          totalRequests: 15,
+          inFlight: 1,
+          completed: 14,
+          notifications: 2,
+          connectedBots: 2,
+          totalBots: 2,
+          retainedRequests: 3
+        }
       })
     }
   }

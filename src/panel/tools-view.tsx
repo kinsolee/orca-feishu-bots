@@ -1,5 +1,5 @@
 // Transient `⚙` Data & Connection Tools subpage: connection service, history compact/prune/clear, backup/import.
-import { Button, Callout, Card, Heading, KeyValue, read, Row, set, Stack, Text, type KeyValueItem } from 'orca'
+import { Button, Callout, Card, Heading, KeyValue, read, Row, set, Stack, Switch, Text, type KeyValueItem } from 'orca'
 import type { BridgeSnapshot } from '../types'
 import { BackupImportView } from './backup-import'
 import {
@@ -11,6 +11,7 @@ import {
   runClearHistory,
   runCompactHistory,
   runPruneHistory,
+  setUsageAttributionEnabled,
   storageStatsAtom,
   type ConfirmHistoryAction
 } from './state'
@@ -110,6 +111,12 @@ export function ToolsView(props: { snapshot: BridgeSnapshot }) {
       <Card title="连接与服务">
         <Stack gap="sm">
           <KeyValue label="服务状态" items={serviceItems} />
+          <Switch
+            label="本地 Token 用量归因"
+            checked={snapshot.settings.enableUsageAttribution !== false}
+            disabled={busy}
+            onChange={(checked) => void setUsageAttributionEnabled(checked)}
+          />
           <Row justify="end">
             <Button
               size="xs"
