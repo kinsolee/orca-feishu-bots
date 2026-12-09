@@ -89,7 +89,7 @@ jobs:
         run: bun run test:fast
 
       - name: Feishu protocol & bridge E2E tests
-        run: bun test --preload ./tests/bun-preload.ts src/feishu/feishu.test.ts src/bridge/e2e.test.ts
+        run: bun test --preload ./tests/bun-preload.ts src/feishu/feishu.test.ts src/feishu/outbound.test.ts src/bridge/e2e.test.ts
 
       - name: Local Feishu event replay smoke test
         run: bun run replay

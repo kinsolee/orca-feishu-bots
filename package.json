@@ -12,7 +12,7 @@
     "check": "ORCA_FEISHU_BOTS_RUNTIME=none orca plugin check . --json",
     "test": "ORCA_FEISHU_BOTS_RUNTIME=none orca plugin test . --json",
     "test:pbt": "bun test tests/pbt.test.ts",
-    "test:fast": "bun test --preload ./tests/bun-preload.ts src/core/agent-platforms.test.ts src/core/config-backup.test.ts src/core/core.test.ts src/core/group-relay.test.ts src/core/orca-bots.test.ts src/core/outbound-message.test.ts src/core/pricing.test.ts src/core/usage-rollup.test.ts src/core/usage-tracker.test.ts src/feishu/outbound.test.ts tests/pbt.test.ts",
+    "test:fast": "bun test --preload ./tests/bun-preload.ts src/core/agent-platforms.test.ts src/core/config-backup.test.ts src/core/core.test.ts src/core/group-relay.test.ts src/core/orca-bots.test.ts src/core/outbound-message.test.ts src/core/pricing.test.ts src/core/usage-rollup.test.ts src/core/usage-tracker.test.ts tests/pbt.test.ts",
     "replay": "bun scripts/dev-replay.ts",
     "release": "bun scripts/release.ts",
     "verify": "bun scripts/verify.ts"
