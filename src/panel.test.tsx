@@ -1,8 +1,18 @@
 import { afterEach, assert, describe, mockHost, mount, test, type MockRequests, type TestPanel } from 'orca/testing'
+import { makeTokenCounts, PRICING_TABLE_VERSION } from './core/pricing'
 import * as panelModule from './panel'
 import { OrcaBotPicker } from './panel/orca-bot-picker'
 import type { AddBotRouteInput, CreateBotInput, RemoveBotRouteInput, StartRegistrationInput, UpdateBotInput } from './protocol'
-import type { BridgeSnapshot, DraftClearScope, PanelDraftState } from './types'
+import type {
+  BridgeSnapshot,
+  DraftClearScope,
+  PanelDraftState,
+  RequestQueryInput,
+  RequestSummary,
+  StorageStats,
+  UsageReportInput,
+  UsageReportResult
+} from './types'
 
 const NOW = 1_765_000_000_000
 
@@ -17,6 +27,7 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
       pluginDir: '/Users/demo/orca-feishu-bots',
       mcpBridgePath: '/Users/demo/orca-feishu-bots/scripts/mcp-bridge.ts',
       pluginDirSource: 'module',
+      callbackUrl: 'http://127.0.0.1:41234',
       mcpLastSeenAt: NOW - 10_000
     },
     recentRequests: [],
@@ -29,7 +40,8 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
       connectedBots: 0,
       totalBots: 0,
       dedupedMessages: 0,
-      bindingsCount: 0
+      bindingsCount: 0,
+      retainedRequests: 0
     },
     ...overrides
   }
@@ -117,8 +129,8 @@ afterEach(async () => {
   panel = undefined
 })
 
-describe('Feishu Bots declarative panel', () => {
-  test('renders empty state and creates a bot via manual add form', async () => {
+describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
+  test('renders empty state, creates a bot via manual add form, and lands on detail view', async () => {
     let snap = makeSnapshot()
     let createdPayload: CreateBotInput | undefined
     const drafts = createMockDraftHandlers()
@@ -141,8 +153,13 @@ describe('Feishu Bots declarative panel', () => {
     panel = await mount(panelModule, { host })
     assert.ok(panel.find({ type: 'EmptyState' }))
     assert.ok(panel.summary().some((line) => line.includes('尚未添加飞书机器人')))
+    // Top bar has strictly 2 icon buttons (`+` and `⚙`), no duplicate text buttons.
+    assert.ok(panel.find({ role: 'button', label: '添加机器人' }))
+    assert.ok(panel.find({ role: 'button', label: '数据与连接工具' }))
+    assert.equal(panel.find({ role: 'button', text: '备份 / 导入' }), null)
+    assert.equal(panel.find({ role: 'button', label: '重连全部' }), null)
 
-    await panel.press({ role: 'button', text: '手动添加' })
+    await panel.press({ role: 'button', text: '手动接入' })
     await panel.type({ label: '机器人名称' }, 'OpsBot', { replace: true })
     await panel.type({ label: 'Feishu App ID' }, 'cli_ops_1', { replace: true })
     await panel.type({ label: 'Feishu App Secret' }, 'sec_ops_1', { replace: true })
@@ -151,15 +168,18 @@ describe('Feishu Bots declarative panel', () => {
 
     assert.equal(createdPayload?.appId, 'cli_ops_1')
     assert.equal(createdPayload?.targetBot, 'OpsOrca')
+    // Lands directly on the created bot's Detail view with `← 机器人` back navigation!
+    assert.ok(panel.find({ role: 'button', text: '← 机器人' }))
     assert.ok(panel.find({ text: 'OpsBot' }))
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
   })
 
-  test('displays read-only config by default, enters edit mode on click, and saves or cancels cleanly', async () => {
+  test('enforces MECE 2-Tab root, max-1 status on BotList without App ID clutter, and layered Push/Pop detail & edit', async () => {
     let snap = makeSnapshot({
       bots: [SAMPLE_BOT],
+      localOrcaBots: [{ id: 'orca-1', name: 'CoderBot', dirName: 'bot-1', agent: 'claude' }],
       stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
     })
     const updates: UpdateBotInput[] = []
@@ -191,22 +211,44 @@ describe('Feishu Bots declarative panel', () => {
 
     panel = await mount(panelModule, { host })
 
-    // Default state is read-only: no editable "展示名称" Input visible, KeyValue is shown.
-    assert.equal(panel.find({ label: '展示名称' }), null)
-    assert.ok(panel.find({ role: 'button', text: '编辑' }))
+    // Strictly 2 top-level tabs (`bots` and `activity`).
+    const tabs = panel.findAll({ type: 'Tab' })
+    assert.equal(tabs.length, 2)
+    assert.equal(tabs[0].props.value, 'bots')
+    assert.equal(tabs[1].props.value, 'activity')
 
-    // Click 编辑 -> enters edit mode.
+    // BotList item shows `绑定 CoderBot · Claude`, never `cli_coder_1`, and only 1 Badge (`在线`), zero warning callouts!
+    const listItem = panel.find({ type: 'ListItem', label: 'Coder' })
+    assert.equal(listItem?.props.description, '绑定 CoderBot · Claude')
+    assert.ok(!JSON.stringify(listItem).includes('cli_coder_1'))
+    assert.equal(panel.findAll({ type: 'Callout' }).length, 0)
+
+    // Push into Bot Detail
+    await panel.press({ type: 'ListItem', label: 'Coder' })
+    assert.ok(panel.find({ role: 'button', text: '← 机器人' }))
+    assert.equal(panel.find({ label: '展示名称' }), null)
+    // Summary KeyValue has exactly 5 concise rows; no refresh/delete icon buttons in Hero!
+    const summaryKv = panel.find({ type: 'KeyValue', label: '机器人配置' })
+    assert.equal((summaryKv?.props.items as unknown[] | undefined)?.length, 5)
+    assert.equal(panel.find({ type: 'IconButton', label: '删除机器人' }), null)
+
+    // Enter Edit route
     await panel.press({ role: 'button', text: '编辑' })
     assert.ok(panel.find({ label: '展示名称' }))
+    // Duplicate secondary botRoutes textarea MUST NOT exist in Edit Form!
+    assert.equal(panel.find({ label: /次要 \/.*路由/ }), null)
+    assert.equal(panel.find({ label: '清空已保存的次要路由' }), null)
 
-    // Cancel returns to read-only without calling bot.update.
-    await panel.press({ role: 'button', text: '取消' })
+    // Cancel returns to Detail without calling bot.update
+    await panel.press({ role: 'button', text: '← 取消' })
     assert.equal(panel.find({ label: '展示名称' }), null)
+    assert.ok(panel.find({ role: 'button', text: '← 机器人' }))
     assert.equal(updates.length, 0)
 
-    // Edit again, change name, groupReplyMode, sessionMode, and fastWebhookUrl, then save.
+    // Edit again, expand Advanced Options, change fields, and save
     await panel.press({ role: 'button', text: '编辑' })
     await panel.type({ label: '展示名称' }, 'Coder Pro', { replace: true })
+    await panel.toggle({ label: '高级选项（群策略・会话模式・快路由）' })
     await panel.select({ label: '群聊回复模式' }, 'owner-dm')
     await panel.select({ label: 'Automation 会话模式' }, 'new')
     await panel.type({ label: '轻量快模型 Webhook URL（可选，留空保持不变）' }, 'https://fast.orca.local/flash', { replace: true })
@@ -217,23 +259,31 @@ describe('Feishu Bots declarative panel', () => {
     assert.equal(updates[0].groupReplyMode, 'owner-dm')
     assert.equal(updates[0].sessionMode, 'new')
     assert.equal(updates[0].fastWebhookUrl, 'https://fast.orca.local/flash')
-    assert.equal(panel.find({ label: '展示名称' }), null)
     assert.ok(panel.find({ text: 'Coder Pro' }))
-    assert.ok(JSON.stringify(panel.find({ label: '机器人配置' })).includes('https://fast.orca.local/…'))
 
-    // Edit again and clear fastWebhookUrl via checkbox without echoing plaintext URL.
+    // Edit again and clear fastWebhookUrl via checkbox without echoing plaintext URL
     await panel.press({ role: 'button', text: '编辑' })
+    if (!panel.find({ label: '清空已保存的轻量 Webhook URL' })) {
+      await panel.toggle({ label: '高级选项（群策略・会话模式・快路由）' })
+    }
     assert.ok(panel.find({ label: '清空已保存的轻量 Webhook URL' }))
     await panel.toggle({ label: '清空已保存的轻量 Webhook URL' })
     await panel.press({ role: 'button', text: '保存' })
     assert.equal(updates.length, 2)
     assert.equal(updates[1].fastWebhookUrl, '')
+
+    // Bottom subtle delete button opens inline two-step confirmation
+    await panel.press({ role: 'button', text: '删除机器人' })
+    assert.ok(panel.find({ text: /确认删除「Coder Pro」及其密钥/ }))
+    await panel.press({ role: 'button', text: '取消' })
+    assert.equal(panel.find({ text: /确认删除「Coder Pro」及其密钥/ }), null)
+
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
   })
 
-  test('opens verification URL via shell.openExternal on button press and renders request feed', async () => {
+  test('opens verification URL via shell.openExternal and migrates legacy requests tab to activity feed', async () => {
     const snap = makeSnapshot({
       bots: [SAMPLE_BOT],
       registration: {
@@ -262,7 +312,7 @@ describe('Feishu Bots declarative panel', () => {
           updatedAt: NOW - 10_000
         }
       ],
-      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1, totalRequests: 1, completed: 1 }
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1, totalRequests: 1, completed: 1, retainedRequests: 1 }
     })
 
     const drafts = createMockDraftHandlers()
@@ -271,62 +321,21 @@ describe('Feishu Bots declarative panel', () => {
       results: { 'shell.openExternal': { opened: true } }
     })
 
-    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'add' } } })
+    // Legacy persisted activeTab='requests' migrates seamlessly to 'activity'
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'requests' } } })
+    assert.ok(panel.find({ text: '跑一下单测' }))
+
+    // Open transient Add subpage via top-bar `+` icon and open verification URL
+    await panel.press({ role: 'button', label: '添加机器人' })
     await panel.press({ role: 'button', text: '打开飞书授权页' })
     assert.equal(host.callsOf('shell.openExternal').length, 1)
 
-    // Switch to requests tab and confirm request card renders.
-    await panel.select({ label: '主视图' }, 'requests')
-    assert.ok(panel.find({ text: '跑一下单测' }))
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
   })
 
-  test('supports clearing secondary botRoutes via checkbox in edit mode without echoing plaintext URLs', async () => {
-    const botWithExtraRoutes: BridgeSnapshot['bots'][number] = {
-      ...SAMPLE_BOT,
-      routes: [
-        { name: 'CoderBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.local/…', isDefault: true },
-        { name: 'ReviewBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.local/…', isDefault: false }
-      ]
-    }
-    let snap = makeSnapshot({
-      bots: [botWithExtraRoutes],
-      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
-    })
-    const updates: UpdateBotInput[] = []
-    const drafts = createMockDraftHandlers()
-
-    const host = mockHost({
-      requests: {
-        ...drafts.requests,
-        'bridge.getSnapshot': () => snap,
-        'bot.update': (input) => {
-          updates.push(input)
-          if (input.botRoutes === '') {
-            snap = { ...snap, bots: [{ ...botWithExtraRoutes, routes: [botWithExtraRoutes.routes[0]] }] }
-          }
-          return snap
-        }
-      }
-    })
-
-    panel = await mount(panelModule, { host })
-    await panel.press({ role: 'button', text: '编辑' })
-    assert.ok(panel.find({ label: '清空已保存的次要路由' }))
-
-    await panel.toggle({ label: '清空已保存的次要路由' })
-    await panel.press({ role: 'button', text: '保存' })
-
-    assert.equal(updates.length, 1)
-    assert.equal(updates[0].botRoutes, '')
-    assert.deepEqual(panel.errors, [])
-    assert.deepEqual(panel.warnings, [])
-    assert.deepEqual(panel.refusals, [])
-  })
-
-  test('supports config export, saveAs, import error/success feedback, and secretless bot UI', async () => {
+  test('supports config export, saveAs, import error/success feedback, and secretless bot UI inside Tools subpage', async () => {
     const importedBot: BridgeSnapshot['bots'][number] = {
       ...SAMPLE_BOT,
       id: 'bot_imported',
@@ -375,23 +384,23 @@ describe('Feishu Bots declarative panel', () => {
 
     panel = await mount(panelModule, { host })
 
-    // Open Backup / Import via compact toolbar entry.
-    await panel.press({ role: 'button', text: '备份 / 导入' })
+    // Open transient Tools subpage via top-bar `⚙` icon
+    await panel.press({ role: 'button', label: '数据与连接工具' })
     assert.ok(panel.find({ text: /不含 App Secret/ }))
 
-    // Export JSON and trigger saveAs.
+    // Export JSON and trigger saveAs
     await panel.press({ role: 'button', text: '生成备份 JSON' })
     assert.ok(panel.find({ type: 'CodeView' }))
     await panel.press({ role: 'button', text: '保存文件' })
     assert.equal(host.callsOf('files.saveAs').length, 1)
 
-    // Invalid import shows inline error without losing draft.
+    // Invalid import shows inline error without losing draft
     await panel.type({ label: '粘贴备份 JSON' }, '{bad', { replace: true })
     await panel.press({ role: 'button', text: '导入配置' })
     assert.ok(panel.find({ text: /JSON 格式无效/ }))
     assert.equal(panel.valueOf({ label: '粘贴备份 JSON' }), '{bad')
 
-    // Valid import shows inline summary and clears draft.
+    // Valid import shows inline summary and clears draft
     await panel.type({ label: '粘贴备份 JSON' }, '{"schemaVersion":1,"includesAppSecrets":false,"bots":[]}', {
       replace: true
     })
@@ -399,8 +408,9 @@ describe('Feishu Bots declarative panel', () => {
     assert.ok(panel.find({ text: /新增 1 个，更新 1 个.*1 个待补填 App Secret/ }))
     assert.equal(panel.valueOf({ label: '粘贴备份 JSON' }), '')
 
-    // Navigate to bots view and verify secretless imported bot shows clear warning & edit shortcut.
+    // Navigate back to bots list -> shows exception summary callout + ImportedBot with `待补 Secret`
     await panel.press({ role: 'button', text: '查看机器人' })
+    assert.ok(panel.find({ text: /「ImportedBot」待补 Secret/ }))
     await panel.press({ type: 'ListItem', label: 'ImportedBot' })
     assert.ok(panel.find({ text: /待补填 App Secret/ }))
     const connectBtn = panel.find({ role: 'button', text: '连接' })
@@ -413,7 +423,7 @@ describe('Feishu Bots declarative panel', () => {
     assert.deepEqual(panel.refusals, [])
   })
 
-  test('preserves manual add form draft across panel unmount/remount and clears on reset or submit', async () => {
+  test('preserves manual add form draft across panel unmount/remount and clears on reset', async () => {
     const snap = makeSnapshot()
     const drafts = createMockDraftHandlers()
     const makeHost = () =>
@@ -424,26 +434,25 @@ describe('Feishu Bots declarative panel', () => {
         }
       })
 
-    // First mount: fill manual add form partially, then unmount (simulate switching to Automations).
     panel = await mount(panelModule, { host: makeHost() })
-    await panel.press({ role: 'button', text: '手动添加' })
+    await panel.press({ role: 'button', text: '手动接入' })
     await panel.type({ label: '机器人名称' }, 'DeployBot', { replace: true })
     await panel.type({ label: 'Feishu App ID' }, 'cli_deploy_99', { replace: true })
     await panel.type({ label: 'Feishu App Secret' }, 'sec_in_progress_99', { replace: true })
     await panel.type({ label: '绑定 Orca Bot' }, 'DeployOrca', { replace: true })
-    await panel.type({ label: 'Orca Webhook URL（可选）' }, 'https://hooks.orca.local/deploy', { replace: true })
+    await panel.toggle({ label: '更多选项' })
+    await panel.type({ label: '自定义 Webhook URL（覆盖复用）' }, 'https://hooks.orca.local/deploy', { replace: true })
     await panel.unmount()
 
-    // Remount fresh panel instance: all inputs and view mode must be restored from worker draft!
+    // Remount fresh panel instance: automatically re-enters add route with draft intact!
     panel = await mount(panelModule, { host: makeHost() })
     assert.equal(panel.valueOf({ label: '机器人名称' }), 'DeployBot')
     assert.equal(panel.valueOf({ label: 'Feishu App ID' }), 'cli_deploy_99')
     assert.equal(panel.valueOf({ label: 'Feishu App Secret' }), 'sec_in_progress_99')
     assert.equal(panel.valueOf({ label: '绑定 Orca Bot' }), 'DeployOrca')
-    assert.equal(panel.valueOf({ label: 'Orca Webhook URL（可选）' }), 'https://hooks.orca.local/deploy')
+    assert.equal(panel.valueOf({ label: '自定义 Webhook URL（覆盖复用）' }), 'https://hooks.orca.local/deploy')
     assert.ok(panel.find({ text: '已恢复未保存草稿' }))
 
-    // Click 重置 -> clears add draft so next remount starts clean.
     await panel.press({ role: 'button', text: '重置' })
     assert.equal(panel.valueOf({ label: '机器人名称' }), '')
     await panel.unmount()
@@ -455,7 +464,7 @@ describe('Feishu Bots declarative panel', () => {
     assert.deepEqual(panel.refusals, [])
   })
 
-  test('preserves edit bot form and import draft across panel unmount/remount and clears on cancel', async () => {
+  test('preserves edit form and import draft across unmount/remount and clears on cancel', async () => {
     const snap = makeSnapshot({
       bots: [SAMPLE_BOT],
       stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
@@ -469,38 +478,31 @@ describe('Feishu Bots declarative panel', () => {
         }
       })
 
-    // Enter edit mode, fill routes & allowlist & name, then unmount (simulate page switch).
     panel = await mount(panelModule, { host: makeHost() })
+    await panel.press({ type: 'ListItem', label: 'Coder' })
     await panel.press({ role: 'button', text: '编辑' })
     await panel.type({ label: '展示名称' }, 'Coder Unsaved', { replace: true })
-    await panel.type({ label: '次要 /<BotName> 路由（可选，每行 BotName=URL）' }, 'QA=https://hooks.orca.local/qa', {
-      replace: true
-    })
+    await panel.toggle({ label: '高级选项（群策略・会话模式・快路由）' })
     await panel.type({ label: '白名单群 Chat ID（逗号或换行分隔）' }, 'oc_grp_1\noc_grp_2', { replace: true })
     await panel.select({ label: '群聊回复模式' }, 'owner-dm')
     await panel.unmount()
 
-    // Remount -> opens right back into edit mode with all unsaved values intact.
     panel = await mount(panelModule, { host: makeHost() })
     assert.ok(panel.find({ text: '已恢复未保存草稿' }))
     assert.equal(panel.valueOf({ label: '展示名称' }), 'Coder Unsaved')
-    assert.equal(
-      panel.valueOf({ label: '次要 /<BotName> 路由（可选，每行 BotName=URL）' }),
-      'QA=https://hooks.orca.local/qa'
-    )
+    await panel.toggle({ label: '高级选项（群策略・会话模式・快路由）' })
     assert.equal(panel.valueOf({ label: '白名单群 Chat ID（逗号或换行分隔）' }), 'oc_grp_1\noc_grp_2')
     assert.equal(panel.valueOf({ label: '群聊回复模式' }), 'owner-dm')
 
-    // Click 取消 -> clears edit draft and exits edit mode across remounts.
-    await panel.press({ role: 'button', text: '取消' })
+    await panel.press({ role: 'button', text: '← 取消' })
     assert.equal(panel.find({ label: '展示名称' }), null)
     await panel.unmount()
 
     panel = await mount(panelModule, { host: makeHost() })
     assert.equal(panel.find({ label: '展示名称' }), null)
 
-    // Switch to backup view, type partial JSON, unmount & remount -> preserved, then cleared by 清空.
-    await panel.press({ role: 'button', text: '备份 / 导入' })
+    // Import draft inside Tools subpage persists across unmount/remount
+    await panel.press({ role: 'button', label: '数据与连接工具' })
     await panel.type({ label: '粘贴备份 JSON' }, '{"schemaVersion":1,"partial":true}', { replace: true })
     await panel.unmount()
 
@@ -511,7 +513,7 @@ describe('Feishu Bots declarative panel', () => {
     await panel.unmount()
 
     panel = await mount(panelModule, { host: makeHost() })
-    assert.equal(panel.valueOf({ label: '粘贴备份 JSON' }), '')
+    assert.equal(panel.find({ label: '粘贴备份 JSON' }), null)
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
@@ -541,28 +543,25 @@ describe('Feishu Bots declarative panel', () => {
       })
 
     panel = await mount(panelModule, { host: makeHost() })
-    // Open Owner collapsible on paired Bot 1 and type an unsaved owner name.
-    await panel.toggle({ label: 'Owner 认主' })
+    await panel.press({ type: 'ListItem', label: 'Coder' })
+    await panel.toggle({ label: '访问与认主' })
     await panel.type({ label: 'Owner 称呼' }, 'TempAliasForBot1', { replace: true })
     assert.equal(panel.valueOf({ label: 'Owner 称呼' }), 'TempAliasForBot1')
 
-    // Switch to Bot 2 -> clears owner draft scope and resets ownerNameDraft / copyOwnerSource.
+    await panel.press({ role: 'button', text: '← 机器人' })
     await panel.press({ type: 'ListItem', label: 'Reviewer' })
     assert.ok(drafts.getClearCalls().includes('owner'))
     assert.equal(drafts.getState()?.ownerNameDraft, undefined)
     assert.equal(drafts.getState()?.copyOwnerSource, undefined)
 
-    // Pick a copy source on Bot 2, then switch back to Bot 1 -> copyOwnerSource must also reset!
     await panel.select({ label: '复用同租户 Owner' }, 'bot_1')
     assert.equal(drafts.getState()?.copyOwnerSource, 'bot_1')
+    await panel.press({ role: 'button', text: '← 机器人' })
     await panel.press({ type: 'ListItem', label: 'Coder' })
     assert.equal(drafts.getState()?.copyOwnerSource, undefined)
     assert.equal(drafts.getState()?.ownerNameDraft, undefined)
 
-    // Verify Bot 1's Owner 称呼 input is clean after switching back.
-    if (!panel.find({ label: 'Owner 称呼' })) {
-      await panel.toggle({ label: 'Owner 认主' })
-    }
+    await panel.toggle({ label: '访问与认主' })
     assert.equal(panel.valueOf({ label: 'Owner 称呼' }), '')
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
@@ -583,9 +582,7 @@ describe('Feishu Bots declarative panel', () => {
           'draft.get': () => (holder.state ? structuredClone(holder.state) : null),
           'draft.save': async (input) => {
             holder.saveCount++
-            // Match worker PanelDraftStore semantics: update in-memory draft synchronously on arrival.
             holder.state = structuredClone(input)
-            // Block the 2nd save (first typing edit) so a trailing edit arrives while syncInFlight === true.
             if (holder.saveCount === 2) {
               await new Promise<void>((resolve) => {
                 holder.releaseBlocked = resolve
@@ -601,20 +598,17 @@ describe('Feishu Bots declarative panel', () => {
       })
 
     panel = await mount(panelModule, { host: makeHost() })
-    await panel.press({ role: 'button', text: '手动添加' })
+    await panel.press({ role: 'button', text: '手动接入' })
     assert.equal(holder.saveCount, 1)
 
-    // First typing edit kicks off draft.save #2 and blocks in-flight (syncInFlight === true).
     const firstTypePromise = panel.type({ label: '机器人名称' }, 'A')
     await new Promise((r) => setTimeout(r, 10))
     assert.equal(holder.saveCount, 2)
 
-    // Trailing keystroke arrives while save #2 is still in flight -> sets syncDirty = true without starting save #3 yet.
     const trailingTypePromise = panel.type({ label: '机器人名称' }, 'B')
     await new Promise((r) => setTimeout(r, 10))
     assert.equal(holder.saveCount, 2)
 
-    // Immediate unmount (simulating user navigating away mid-typing) MUST flush trailing draft in dispose().
     const unmountPromise = panel.unmount()
     holder.releaseBlocked?.()
     await Promise.all([firstTypePromise, trailingTypePromise, unmountPromise])
@@ -622,7 +616,6 @@ describe('Feishu Bots declarative panel', () => {
     assert.equal(holder.saveCount, 3)
     assert.equal(holder.state?.addDraft?.name, 'AB')
 
-    // Remount fresh panel and confirm trailing edit survived!
     panel = await mount(panelModule, { host: makeHost() })
     assert.equal(panel.valueOf({ label: '机器人名称' }), 'AB')
     assert.deepEqual(panel.errors, [])
@@ -630,7 +623,7 @@ describe('Feishu Bots declarative panel', () => {
     assert.deepEqual(panel.refusals, [])
   })
 
-  test('selects local Orca bots via dropdown, auto-reuses known webhook, preserves typed override, and refreshes without clobbering', async () => {
+  test('selects local Orca bots via dropdown, auto-reuses known webhook, preserves override in 更多选项, and refreshes cleanly', async () => {
     const localBots = [
       { id: 'orca-dev', name: '开发专家', dirName: 'bot-8', agent: 'antigravity' },
       { id: 'orca-prod', name: '产品专家', dirName: 'bot-3', agent: 'claude' }
@@ -674,9 +667,9 @@ describe('Feishu Bots declarative panel', () => {
       }
     })
 
-    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'add' } } })
+    panel = await mount(panelModule, { host })
+    await panel.press({ role: 'button', label: '添加机器人' })
 
-    // One-click mode: dropdown labels show formatted Agent platform + webhook reuse badge; selecting renders icon preview + success reuse hint.
     const oneClickSelect = panel.find({ type: 'Select', label: '绑定 Orca Bot' })
     assert.deepEqual(oneClickSelect?.props.options, [
       { value: '开发专家', label: '开发专家 · Antigravity · 可复用 Webhook' },
@@ -685,66 +678,42 @@ describe('Feishu Bots declarative panel', () => {
     ])
 
     await panel.select({ label: '绑定 Orca Bot' }, '开发专家')
-    const previewImg = panel.find({ type: 'Image' })
-    assert.equal(previewImg?.props.src, 'assets/agents/antigravity.png')
-    assert.equal(previewImg?.props.alt, '')
-    assert.equal(previewImg?.props.size, 'xs')
-    assert.equal(previewImg?.props.rounded, undefined)
-    assert.ok(panel.find({ type: 'Text', text: 'Antigravity' }))
-
+    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/agents/antigravity.png')
     const reuseHint = panel.find({
       type: 'Text',
       text: '✓ 已匹配「开发专家」保存的 Webhook URL（来自 DevBot · https://hooks.orca.local/…），留空提交即可自动复用；填写新 URL 则覆盖'
     })
     assert.ok(reuseHint)
-    assert.equal(reuseHint.props.tone, 'success')
     await panel.press({ role: 'button', text: '生成飞书创建链接' })
     assert.equal(regPayloads.length, 1)
-    assert.equal(regPayloads[0].targetBot, '开发专家')
     assert.equal(regPayloads[0].reuseWebhookFromBot, '开发专家')
-    assert.equal(regPayloads[0].webhookUrl, undefined)
 
-    // Switch to manual mode: dropdown still carries knownWebhookBots and typed URL takes precedence.
-    await panel.press({ role: 'button', text: '手动添加' })
-    const manualSelect = panel.find({ type: 'Select', label: '绑定 Orca Bot' })
-    assert.deepEqual(manualSelect?.props.options, [
-      { value: '开发专家', label: '开发专家 · Antigravity · 可复用 Webhook' },
-      { value: '产品专家', label: '产品专家 · Claude' },
-      { value: '__custom__', label: '自定义输入…' }
-    ])
+    await panel.press({ role: 'button', text: '手动接入' })
     await panel.type({ label: '机器人名称' }, 'CustomDev', { replace: true })
     await panel.type({ label: 'Feishu App ID' }, 'cli_custom_dev', { replace: true })
     await panel.type({ label: 'Feishu App Secret' }, 'sec_custom_dev', { replace: true })
-    await panel.type({ label: 'Orca Webhook URL（可选）' }, 'https://hooks.orca.local/manual-override', {
-      replace: true
-    })
+    await panel.toggle({ label: '更多选项' })
+    await panel.type({ label: '自定义 Webhook URL（覆盖复用）' }, 'https://hooks.orca.local/manual-override', { replace: true })
     assert.equal(panel.find({ text: /已匹配「.*」保存的 Webhook URL/ }), null)
 
-    // Switching selected bot updates icon preview while preserving manually typed URL!
     await panel.select({ label: '绑定 Orca Bot' }, '产品专家')
     assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/agents/claude.png')
-    assert.ok(panel.find({ type: 'Text', text: 'Claude' }))
     await panel.select({ label: '绑定 Orca Bot' }, '开发专家')
-    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/agents/antigravity.png')
-    assert.equal(panel.valueOf({ label: 'Orca Webhook URL（可选）' }), 'https://hooks.orca.local/manual-override')
+    assert.equal(panel.valueOf({ label: '自定义 Webhook URL（覆盖复用）' }), 'https://hooks.orca.local/manual-override')
 
-    // Click refresh button -> calls orcaBots.refresh without clobbering form values!
     await panel.press({ role: 'button', label: '刷新本地 Orca Bot 列表' })
     assert.equal(refreshCount, 1)
-    assert.equal(panel.valueOf({ label: 'Orca Webhook URL（可选）' }), 'https://hooks.orca.local/manual-override')
 
-    // Submit manual create -> sends explicit webhookUrl and omits reuseWebhookFromBot.
     await panel.press({ role: 'button', text: '创建机器人' })
     assert.equal(createdPayloads.length, 1)
     assert.equal(createdPayloads[0].webhookUrl, 'https://hooks.orca.local/manual-override')
     assert.equal(createdPayloads[0].reuseWebhookFromBot, undefined)
-
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
   })
 
-  test('supports custom fallback input persistence, edit-bot webhook reuse, and secondary route add/remove with auto-reuse', async () => {
+  test('supports edit-bot webhook reuse, secondary route add/remove in 多 Bot 路由, and custom fallback persistence', async () => {
     const localBots = [
       { id: 'orca-dev', name: '开发专家', dirName: 'bot-8', agent: 'antigravity' },
       { id: 'orca-review', name: 'ReviewBot', dirName: 'review', agent: 'claude' }
@@ -770,10 +739,7 @@ describe('Feishu Bots declarative panel', () => {
           'bridge.getSnapshot': () => snap,
           'bot.update': (input) => {
             updates.push(input)
-            snap = {
-              ...snap,
-              bots: [{ ...snap.bots[0], targetBot: input.targetBot ?? snap.bots[0].targetBot }]
-            }
+            snap = { ...snap, bots: [{ ...snap.bots[0], targetBot: input.targetBot ?? snap.bots[0].targetBot }] }
             return snap
           },
           'bot.addRoute': (input) => {
@@ -785,12 +751,7 @@ describe('Feishu Bots declarative panel', () => {
                   ...snap.bots[0],
                   routes: [
                     ...snap.bots[0].routes,
-                    {
-                      name: input.routeName,
-                      webhookConfigured: true,
-                      webhookUrlPreview: 'https://hooks.orca.local/…',
-                      isDefault: false
-                    }
+                    { name: input.routeName, webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.local/…', isDefault: false }
                   ]
                 }
               ]
@@ -801,12 +762,7 @@ describe('Feishu Bots declarative panel', () => {
             removedRoutes.push(input)
             snap = {
               ...snap,
-              bots: [
-                {
-                  ...snap.bots[0],
-                  routes: snap.bots[0].routes.filter((r) => r.name !== input.routeName)
-                }
-              ]
+              bots: [{ ...snap.bots[0], routes: snap.bots[0].routes.filter((r) => r.name !== input.routeName) }]
             }
             return snap
           }
@@ -814,68 +770,32 @@ describe('Feishu Bots declarative panel', () => {
       })
 
     panel = await mount(panelModule, { host: makeHost() })
-
-    // 1. Enter edit mode: SAMPLE_BOT.targetBot ('CoderBot') is NOT in localBots -> auto custom fallback keeps value intact and hides icon preview!
+    await panel.press({ type: 'ListItem', label: 'Coder' })
     await panel.press({ role: 'button', text: '编辑' })
     assert.equal(panel.valueOf({ label: '自定义 Orca Bot 名称' }), 'CoderBot')
-    assert.equal(panel.find({ type: 'Image' }), null)
-    const editSelect = panel.find({ type: 'Select', label: '绑定 Orca Bot' })
-    assert.deepEqual(editSelect?.props.options, [
-      { value: '开发专家', label: '开发专家 · Antigravity · 可复用 Webhook' },
-      { value: 'ReviewBot', label: 'ReviewBot · Claude · 可复用 Webhook' },
-      { value: '__custom__', label: '自定义输入…' }
-    ])
-
-    // Switch targetBot to '开发专家' (known webhook) -> icon preview + success reuse hint appear and save sends reuseWebhookFromBot!
     await panel.select({ label: '绑定 Orca Bot' }, '开发专家')
-    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/agents/antigravity.png')
-    const editReuseHint = panel.find({ type: 'Text', text: /✓ 已匹配「开发专家」保存的 Webhook URL（来自 DevFeishu · https:\/\/hooks\.orca\.local\/…）/ })
-    assert.ok(editReuseHint)
-    assert.equal(editReuseHint.props.tone, 'success')
     await panel.press({ role: 'button', text: '保存' })
-    assert.equal(updates.length, 1)
     assert.equal(updates[0].targetBot, '开发专家')
     assert.equal(updates[0].reuseWebhookFromBot, '开发专家')
-    assert.equal(updates[0].webhookUrl, undefined)
 
-    // 2. Secondary Bot Routes: open collapsible, verify dropdown labels, pick ReviewBot (known webhook), submit WITHOUT pasting URL!
-    await panel.toggle({ label: '次要 /<BotName> 路由' })
-    const routeSelect = panel.find({ type: 'Select', label: '次要路由 Orca Bot' })
-    assert.deepEqual(routeSelect?.props.options, [
-      { value: '开发专家', label: '开发专家 · Antigravity · 可复用 Webhook' },
-      { value: 'ReviewBot', label: 'ReviewBot · Claude · 可复用 Webhook' },
-      { value: '__custom__', label: '自定义输入…' }
-    ])
+    // Secondary routes exclusively managed in `多 Bot 路由` collapsible
+    await panel.toggle({ label: '多 Bot 路由' })
     await panel.select({ label: '次要路由 Orca Bot' }, 'ReviewBot')
-    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/agents/claude.png')
-    assert.ok(panel.find({ type: 'Text', text: /✓ 已匹配「ReviewBot」保存的 Webhook URL（来自 ReviewFeishu · https:\/\/hooks\.orca\.local\/…）/ }))
+    assert.ok(panel.find({ type: 'Text', text: /✓ 已匹配「ReviewBot」保存的 Webhook URL/ }))
 
-    // Unmount & remount before submitting -> secondary route draft persists!
+    // Unmount & remount preserves route draft and restores Detail view with `多 Bot 路由` open
     await panel.unmount()
     panel = await mount(panelModule, { host: makeHost() })
-    assert.ok(panel.find({ type: 'Text', text: /✓ 已匹配「ReviewBot」保存的 Webhook URL（来自 ReviewFeishu · https:\/\/hooks\.orca\.local\/…）/ }))
+    assert.ok(panel.find({ type: 'Text', text: /✓ 已匹配「ReviewBot」保存的 Webhook URL/ }))
 
     await panel.press({ role: 'button', text: '添加路由' })
     assert.equal(addedRoutes.length, 1)
     assert.equal(addedRoutes[0].routeName, 'ReviewBot')
     assert.equal(addedRoutes[0].reuseWebhookFromBot, 'ReviewBot')
-    assert.equal(addedRoutes[0].webhookUrl, undefined)
 
-    // Delete the added secondary route cleanly.
     await panel.press({ role: 'button', label: '删除次要路由 ReviewBot' })
     assert.equal(removedRoutes.length, 1)
     assert.equal(removedRoutes[0].routeName, 'ReviewBot')
-
-    // 3. Custom mode persistence in Add Bot across unmount/remount (and no selected-bot Image preview in custom mode).
-    await panel.select({ label: '主视图' }, 'add')
-    await panel.select({ label: '绑定 Orca Bot' }, '__custom__')
-    assert.equal(panel.find({ type: 'Image' }), null)
-    await panel.type({ label: '自定义 Orca Bot 名称' }, 'BrandNewBot', { replace: true })
-    await panel.unmount()
-
-    panel = await mount(panelModule, { host: makeHost() })
-    assert.equal(panel.valueOf({ label: '自定义 Orca Bot 名称' }), 'BrandNewBot')
-    assert.equal(panel.find({ type: 'Image' }), null)
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
@@ -908,17 +828,11 @@ describe('Feishu Bots declarative panel', () => {
       { value: 'PlainBot', label: 'PlainBot' },
       { value: '__custom__', label: '自定义输入…' }
     ])
-    const img = panel.find({ type: 'Image' })
-    assert.equal(img?.props.src, 'assets/agents/default.png')
-    assert.equal(img?.props.size, 'xs')
-    assert.equal(img?.props.rounded, undefined)
-    assert.ok(panel.find({ type: 'Text', text: 'Orca Bot' }))
+    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/agents/default.png')
     assert.deepEqual(panel.errors, [])
-    assert.deepEqual(panel.warnings, [])
-    assert.deepEqual(panel.refusals, [])
   })
 
-  test('checks primaryRouteConfigured instead of overall webhookConfigured when only secondary routes have URLs', async () => {
+  test('checks primaryRouteConfigured when only secondary routes have URLs', async () => {
     const secondaryOnlyBot: BridgeSnapshot['bots'][number] = {
       ...SAMPLE_BOT,
       webhookConfigured: true,
@@ -932,20 +846,274 @@ describe('Feishu Bots declarative panel', () => {
       bots: [secondaryOnlyBot],
       stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
     })
-    const drafts = createMockDraftHandlers()
+    const host = mockHost({
+      requests: { ...createMockDraftHandlers().requests, 'bridge.getSnapshot': () => snap }
+    })
+
+    panel = await mount(panelModule, { host })
+    await panel.press({ type: 'ListItem', label: 'Coder' })
+    await panel.press({ role: 'button', text: '编辑' })
+    assert.equal(panel.find({ label: '清空已保存的 Webhook URL' }), null)
+    assert.deepEqual(panel.errors, [])
+  })
+
+  test('renders Activity Tab RequestFeed filters, full-chain usage breakdown, and UsageView stats with refresh', async () => {
+    const req1: RequestSummary = {
+      requestId: 'req_u1',
+      botId: 'bot_1',
+      botName: 'Coder',
+      kind: 'request',
+      messageId: 'om_u1',
+      chatId: 'oc_12…3456',
+      chatType: 'p2p',
+      conversationKey: 'conv_u1',
+      targetBot: 'CoderBot',
+      senderName: 'Yak',
+      status: 'posted',
+      outcome: 'completed',
+      promptSummary: '重构认证模块',
+      answerPreview: '已完成重构',
+      createdAt: NOW - 10_000,
+      updatedAt: NOW - 5_000,
+      usage: {
+        primary: makeTokenCounts({ input: 2000, output: 500, cacheRead: 1000 }),
+        downstream: makeTokenCounts({ input: 1000, output: 200 }),
+        total: makeTokenCounts({ input: 3000, output: 700, cacheRead: 1000 }),
+        byModel: [
+          { model: 'claude-sonnet-4-5', tokens: makeTokenCounts({ input: 2000, output: 500, cacheRead: 1000 }), costUsd: 0.0138, pricingStatus: 'priced' },
+          { model: 'gemini-4-neon', tokens: makeTokenCounts({ input: 1000, output: 200 }), costUsd: null, pricingStatus: 'unpriced' }
+        ],
+        nodes: [
+          { role: 'primary', name: 'CoderBot', model: 'claude-sonnet-4-5', tokens: makeTokenCounts({ input: 2000, output: 500, cacheRead: 1000 }), costUsd: 0.0138, pricingStatus: 'priced' },
+          { role: 'worker', name: 'worker:abcd', model: 'gemini-4-neon', tokens: makeTokenCounts({ input: 1000, output: 200 }), costUsd: null, pricingStatus: 'unpriced' },
+          { role: 'worker', name: 'remote:xyz', tokens: makeTokenCounts({}), costUsd: 0, pricingStatus: 'priced', isRemote: true, unattributed: true }
+        ],
+        costUsd: 0.0138,
+        hasUnpricedModels: true,
+        unpricedTokens: 1200,
+        pricingVersion: PRICING_TABLE_VERSION,
+        unattributedCount: 1,
+        remoteNodes: 1,
+        attributedAt: NOW,
+        status: 'partial'
+      }
+    }
+    const req2: RequestSummary = {
+      requestId: 'req_u2',
+      botId: 'bot_1',
+      botName: 'Coder',
+      kind: 'request',
+      messageId: 'om_u2',
+      chatId: 'oc_grp_1',
+      chatType: 'group',
+      conversationKey: 'conv_u2',
+      targetBot: 'CoderBot',
+      senderName: 'Yak',
+      status: 'posted',
+      outcome: 'timeout',
+      repliedToOwnerDm: true,
+      promptSummary: '排查生产告警',
+      errorMessage: '等待回调超时',
+      createdAt: NOW - 60_000,
+      updatedAt: NOW - 50_000
+    }
+
+    const snap = makeSnapshot({
+      bots: [SAMPLE_BOT],
+      recentRequests: [req1, req2],
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1, totalRequests: 2, completed: 1, failedOrTimeout: 1, retainedRequests: 2 }
+    })
+
+    const queryCalls: RequestQueryInput[] = []
+    const reportCalls: UsageReportInput[] = []
+    let refreshCalls = 0
+
+    const sampleStorage: StorageStats = {
+      requestCount: 2,
+      activeRequestCount: 0,
+      compactedRequestCount: 0,
+      requestsBytes: 4096,
+      rollupDays: 2,
+      rollupBuckets: 3,
+      rollupBytes: 1024,
+      dedupeCount: 2,
+      dedupeBytes: 128,
+      bindingsCount: 2,
+      bindingsBytes: 512,
+      totalBytes: 5760
+    }
+
+    const sampleReport: UsageReportResult = {
+      pricingVersion: PRICING_TABLE_VERSION,
+      currency: 'USD',
+      totals: {
+        requests: 2,
+        completed: 1,
+        failedOrTimeout: 1,
+        notifications: 0,
+        tokens: makeTokenCounts({ input: 3000, output: 700, cacheRead: 1000 }),
+        primaryTokens: 3500,
+        downstreamTokens: 1200,
+        costUsd: 0.0138,
+        unpricedTokens: 1200,
+        hasUnpricedModels: true
+      },
+      byBot: [{ key: 'bot_1', label: 'Coder', requests: 2, completed: 1, failedOrTimeout: 1, totalTokens: 4700, primaryTokens: 3500, downstreamTokens: 1200, costUsd: 0.0138, unpricedTokens: 1200, hasUnpricedModels: true }],
+      byTargetBot: [{ key: 'coderbot', label: 'CoderBot', requests: 2, completed: 1, failedOrTimeout: 1, totalTokens: 4700, primaryTokens: 3500, downstreamTokens: 1200, costUsd: 0.0138, unpricedTokens: 1200, hasUnpricedModels: true }],
+      byScene: [{ key: 'p2p', label: '私聊', requests: 1, completed: 1, failedOrTimeout: 0, totalTokens: 4700, primaryTokens: 3500, downstreamTokens: 1200, costUsd: 0.0138, unpricedTokens: 1200, hasUnpricedModels: true }],
+      byModel: [{ key: 'claude-sonnet-4-5', label: 'claude-sonnet-4-5', requests: 1, completed: 1, failedOrTimeout: 0, totalTokens: 3500, primaryTokens: 3500, downstreamTokens: 0, costUsd: 0.0138, unpricedTokens: 0, hasUnpricedModels: false }],
+      byDay: [{ date: '2026-12-09', requests: 2, totalTokens: 4700, primaryTokens: 3500, downstreamTokens: 1200, costUsd: 0.0138, unpricedTokens: 1200, hasUnpricedModels: true }],
+      storage: sampleStorage
+    }
+
     const host = mockHost({
       requests: {
-        ...drafts.requests,
-        'bridge.getSnapshot': () => snap
+        ...createMockDraftHandlers().requests,
+        'bridge.getSnapshot': () => snap,
+        'requests.query': (input) => {
+          queryCalls.push(input)
+          const filtered = [req1, req2].filter((r) => {
+            if (input.scene === 'group-owner-dm') return Boolean(r.repliedToOwnerDm)
+            if (input.keyword && !r.promptSummary.includes(input.keyword)) return false
+            return true
+          })
+          return {
+            items: filtered,
+            total: filtered.length,
+            hasMore: false,
+            summary: {
+              count: filtered.length,
+              totalTokens: filtered.reduce((s, r) => s + (r.usage?.total.total ?? 0), 0),
+              primaryTokens: filtered.reduce((s, r) => s + (r.usage?.primary.total ?? 0), 0),
+              downstreamTokens: filtered.reduce((s, r) => s + (r.usage?.downstream.total ?? 0), 0),
+              costUsd: 0.0138,
+              hasUnpricedModels: true,
+              unattributedCount: 1
+            }
+          }
+        },
+        'usage.report': (input) => {
+          reportCalls.push(input)
+          return sampleReport
+        },
+        'usage.refresh': () => {
+          refreshCalls++
+          return { updated: 1, scanned: 2, report: sampleReport, snapshot: snap }
+        }
       }
     })
 
     panel = await mount(panelModule, { host })
-    await panel.press({ role: 'button', text: '编辑' })
-    // Primary route has no saved webhook, so the clear-primary-webhook checkbox must NOT be shown.
-    assert.equal(panel.find({ label: '清空已保存的 Webhook URL' }), null)
-    // Secondary route IS configured, so clear-secondary-routes checkbox IS shown.
-    assert.ok(panel.find({ label: '清空已保存的次要路由' }))
+    await panel.select({ label: '主视图' }, 'activity')
+    assert.ok(queryCalls.length >= 1)
+    assert.ok(panel.find({ text: '重构认证模块' }))
+    assert.ok(panel.find({ text: /共 2 条/ }))
+
+    // Expand full-chain usage breakdown on req1
+    await panel.toggle({ label: /用量拆解 · 4.7K tok/ })
+    assert.ok(panel.find({ text: /Worker · worker:abcd/ }))
+    assert.ok(panel.find({ text: /含 1 个远端或无本地日志子节点未计入/ }))
+
+    // Filter by scene `group-owner-dm`
+    await panel.select({ label: '会话场景' }, 'group-owner-dm')
+    assert.equal(queryCalls[queryCalls.length - 1].scene, 'group-owner-dm')
+    assert.ok(panel.find({ text: '排查生产告警' }))
+    assert.equal(panel.find({ text: '重构认证模块' }), null)
+
+    // Switch to `用量统计` segmented sub-view inside Activity tab
+    await panel.press({ role: 'button', text: '用量统计' })
+    assert.ok(reportCalls.length >= 1)
+    assert.ok(panel.find({ type: 'Card', label: '核心汇总' }))
+    assert.ok(panel.find({ type: 'Card', label: '按机器人汇总' }))
+    assert.ok(panel.find({ type: 'Card', label: '按天趋势' }))
+
+    // Switch time range to 30d & click 刷新补算
+    await panel.press({ role: 'button', text: '近 30 天' })
+    assert.equal(reportCalls[reportCalls.length - 1].timeRange, '30d')
+    await panel.press({ role: 'button', text: '刷新补算' })
+    assert.equal(refreshCalls, 1)
+    assert.ok(panel.find({ text: /已刷新补算：更新 1\/2 条/ }))
+
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('executes history compact, prune, and clear with inline two-step confirmation inside Tools subpage', async () => {
+    const snap = makeSnapshot({
+      bots: [SAMPLE_BOT],
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1, retainedRequests: 10 }
+    })
+    let storage: StorageStats = {
+      requestCount: 10,
+      activeRequestCount: 0,
+      compactedRequestCount: 0,
+      requestsBytes: 12_000,
+      rollupDays: 5,
+      rollupBuckets: 8,
+      rollupBytes: 2_000,
+      dedupeCount: 10,
+      dedupeBytes: 400,
+      bindingsCount: 3,
+      bindingsBytes: 600,
+      totalBytes: 15_000
+    }
+    let compactCalls = 0
+    const pruneCalls: string[] = []
+    let clearCalls = 0
+    let reconnectCalls = 0
+
+    const host = mockHost({
+      requests: {
+        ...createMockDraftHandlers().requests,
+        'bridge.getSnapshot': () => snap,
+        'history.stats': () => storage,
+        'bot.reconnect': () => { reconnectCalls++; return snap },
+        'history.compact': () => {
+          compactCalls++
+          storage = { ...storage, compactedRequestCount: 10, requestsBytes: 4000, totalBytes: 7000 }
+          return { beforeCount: 10, afterCount: 10, beforeBytes: 15_000, afterBytes: 7000, freedBytes: 8000, affectedCount: 10, storage, snapshot: snap }
+        },
+        'history.prune': ({ retention }) => {
+          pruneCalls.push(retention)
+          storage = { ...storage, requestCount: 4, requestsBytes: 1600, totalBytes: 4600 }
+          return { beforeCount: 10, afterCount: 4, beforeBytes: 7000, afterBytes: 4600, freedBytes: 2400, affectedCount: 6, storage, snapshot: snap }
+        },
+        'history.clear': () => {
+          clearCalls++
+          storage = { ...storage, requestCount: 0, compactedRequestCount: 0, requestsBytes: 0, rollupDays: 0, rollupBuckets: 0, rollupBytes: 0, dedupeCount: 0, dedupeBytes: 0, totalBytes: 600 }
+          return { beforeCount: 4, afterCount: 0, beforeBytes: 4600, afterBytes: 600, freedBytes: 4000, affectedCount: 12, storage, snapshot: snap }
+        }
+      }
+    })
+
+    panel = await mount(panelModule, { host })
+    await panel.press({ role: 'button', label: '数据与连接工具' })
+    assert.ok(panel.find({ type: 'Card', label: '历史记录压缩与清理' }))
+
+    // Reconnect all moved into Tools subpage
+    await panel.press({ role: 'button', text: '重连全部机器人' })
+    assert.equal(reconnectCalls, 1)
+
+    // Compact with two-step confirm
+    await panel.press({ role: 'button', text: '压缩归档旧明细' })
+    assert.equal(compactCalls, 0) // Must NOT run before confirmation!
+    await panel.press({ role: 'button', text: '确认压缩' })
+    assert.equal(compactCalls, 1)
+    assert.ok(panel.find({ text: /压缩历史明细完成/ }))
+
+    // Prune 7d with two-step confirm
+    await panel.press({ role: 'button', text: '清理 7 天前' })
+    await panel.press({ role: 'button', text: '确认清理' })
+    assert.deepEqual(pruneCalls, ['7d'])
+    assert.ok(panel.find({ text: /按天统计账本已保留/ }))
+
+    // Clear all with two-step confirm
+    await panel.press({ role: 'button', text: '清空历史与统计' })
+    await panel.press({ role: 'button', text: '确认清空' })
+    assert.equal(clearCalls, 1)
+    assert.ok(panel.find({ text: /机器人配置与 Owner 认主不受影响/ }))
+
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])

@@ -15,9 +15,9 @@ import {
   type SetupSnapshot
 } from '../types'
 import { parseAllowedChatIds } from './guard'
-import { summarizeText } from './request-flow'
 import { buildKnownWebhookBots, maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
 import type { BridgeStore } from './store'
+import { toRequestSummary } from './usage-rollup'
 
 export const offlineStatus = (since: number): BotConnectionSnapshot => ({
   state: 'offline', since, botInfoStatus: 'idle', botInfoRetryCount: 0
@@ -62,7 +62,8 @@ export function buildBridgeSnapshot(params: {
   setup: SetupSnapshot
 }): BridgeSnapshot {
   const { store, bots, localOrcaBots = [], getConnectionStatus, hasAppSecret, settings, registration, setup } = params
-  const requests = store.peekRequests(50)
+  const allRequests = store.peekRequests(500)
+  const requests = allRequests.slice(0, 50)
   const botNameById = new Map(bots.map((b) => [b.id, b.name]))
 
   const botSnapshots = bots.map((bot) => {
@@ -86,7 +87,7 @@ export function buildBridgeSnapshot(params: {
       connection: { ...rawConn, botOpenId: maskFeishuId(rawConn.botOpenId) },
       ownerStatus: getOwnerPairingStatus(rawOwner),
       ownerPairing: maskOwnerState(rawOwner),
-      stats: computeStats(requests.filter((r) => r.botId === bot.id)),
+      stats: computeStats(allRequests.filter((r) => r.botId === bot.id)),
       createdAt: bot.createdAt, updatedAt: bot.updatedAt
     }
   })
@@ -98,24 +99,14 @@ export function buildBridgeSnapshot(params: {
     settings: { ...settings },
     registration: { ...registration },
     setup: { ...setup, mcpLastSeenAt: store.getSetupState().mcpLastSeenAt },
-    recentRequests: requests.map((r) => ({
-      requestId: r.requestId, botId: r.botId, botName: botNameById.get(r.botId) ?? r.targetBot,
-      kind: r.kind ?? 'request', messageId: r.messageId,
-      chatId: r.chatType === 'p2p' ? (maskFeishuId(r.chatId) ?? '') : r.chatId,
-      chatType: r.chatType, threadId: r.threadId, conversationKey: r.conversationKey,
-      targetBot: r.targetBot, senderName: displaySenderName(r.senderName),
-      status: r.status, outcome: r.outcome, repliedToOwnerDm: r.ownerDm ? true : undefined,
-      promptSummary: summarizeText(r.promptText || r.rawText, 80),
-      answerPreview: r.finalAnswer ? summarizeText(r.finalAnswer, 120) : undefined,
-      errorMessage: r.errorMessage, deliveryError: r.deliveryError, deliveredLate: r.deliveredLate,
-      createdAt: r.createdAt, updatedAt: r.updatedAt
-    })),
+    recentRequests: requests.map((r) => toRequestSummary(r, botNameById)),
     stats: {
-      ...computeStats(requests),
+      ...computeStats(allRequests),
       connectedBots: botSnapshots.filter((b) => b.connection.state === 'connected').length,
       totalBots: botSnapshots.length,
       dedupedMessages: store.dedupeCount(),
-      bindingsCount: store.bindingCount()
+      bindingsCount: store.bindingCount(),
+      retainedRequests: allRequests.length
     }
   }
 }

@@ -449,7 +449,7 @@ describe('PanelDraftStore memory vs storage secret boundary', () => {
     const draftStore = new PanelDraftStore(storage, { now: () => 1_765_000_000_000 })
 
     const draft: PanelDraftState = {
-      activeTab: 'add',
+      activeTab: 'bots',
       addMode: 'manual',
       addDraft: {
         name: 'DraftBot',

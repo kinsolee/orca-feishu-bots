@@ -91,6 +91,200 @@ export interface ProgressEntry {
   text: string
 }
 
+// --- Usage Attribution, Pricing, Rollup & Storage Stats ---
+
+export interface TokenCounts {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  cacheWrite5m?: number
+  cacheWrite1h?: number
+  reasoning?: number
+  total: number
+}
+
+export type PricingStatus = 'priced' | 'unpriced'
+
+export interface ModelUsageEntry {
+  model: string
+  tokens: TokenCounts
+  costUsd: number | null
+  pricingStatus: PricingStatus
+}
+
+export type UsageNodeRole = 'primary' | 'subagent' | 'worker' | 'handoff' | 'question'
+
+export interface UsageNodeSummary {
+  role: UsageNodeRole
+  name: string
+  provider?: string
+  model?: string
+  sessionId?: string
+  tokens: TokenCounts
+  costUsd: number | null
+  pricingStatus: PricingStatus
+  isRemote?: boolean
+  unattributed?: boolean
+}
+
+export type UsageAttributionStatus = 'pending' | 'partial' | 'final'
+
+export interface RequestUsageAttribution {
+  primary: TokenCounts
+  downstream: TokenCounts
+  total: TokenCounts
+  byModel: ModelUsageEntry[]
+  nodes?: UsageNodeSummary[]
+  costUsd: number | null
+  hasUnpricedModels?: boolean
+  unpricedTokens?: number
+  pricingVersion: string
+  unattributedCount?: number
+  remoteNodes?: number
+  attributedAt: number
+  status: UsageAttributionStatus
+}
+
+export interface DailyUsageBucket {
+  key: string
+  date: string
+  botId: string
+  targetBot: string
+  chatType: FeishuChatType
+  repliedToOwnerDm: boolean
+  model: string
+  requests: number
+  completed: number
+  failedOrTimeout: number
+  notifications: number
+  primaryTokens: TokenCounts
+  downstreamTokens: TokenCounts
+  costUsd: number
+  unpricedTokens: number
+}
+
+export interface StorageStats {
+  requestCount: number
+  activeRequestCount: number
+  compactedRequestCount: number
+  requestsBytes: number
+  rollupDays: number
+  rollupBuckets: number
+  rollupBytes: number
+  dedupeCount: number
+  dedupeBytes: number
+  bindingsCount: number
+  bindingsBytes: number
+  totalBytes: number
+}
+
+export type RequestSceneFilter = 'all' | 'p2p' | 'group' | 'group-owner-dm' | 'notify'
+export type RequestStatusFilter = 'all' | 'in_flight' | 'completed' | 'failed' | 'timeout' | 'failed_or_timeout' | 'notify'
+export type TimeRangePreset = 'all' | 'today' | '7d' | '30d'
+export type UsageSceneFilter = 'all' | 'p2p' | 'group' | 'group-owner-dm'
+export type HistoryPruneRetention = '7d' | '30d' | 'all_settled'
+
+export interface RequestQueryInput {
+  botId?: string
+  targetBot?: string
+  scene?: RequestSceneFilter
+  status?: RequestStatusFilter
+  timeRange?: TimeRangePreset
+  keyword?: string
+  offset?: number
+  limit?: number
+}
+
+export interface RequestQuerySummary {
+  count: number
+  totalTokens: number
+  primaryTokens: number
+  downstreamTokens: number
+  costUsd: number
+  hasUnpricedModels: boolean
+  unattributedCount: number
+}
+
+export interface RequestQueryResult {
+  items: RequestSummary[]
+  total: number
+  hasMore: boolean
+  summary: RequestQuerySummary
+}
+
+export interface UsageReportInput {
+  timeRange?: TimeRangePreset
+  botId?: string
+  scene?: UsageSceneFilter
+}
+
+export interface UsageBreakdownRow {
+  key: string
+  label: string
+  requests: number
+  completed: number
+  failedOrTimeout: number
+  totalTokens: number
+  primaryTokens: number
+  downstreamTokens: number
+  costUsd: number
+  unpricedTokens: number
+  hasUnpricedModels: boolean
+}
+
+export interface UsageDailyRow {
+  date: string
+  requests: number
+  totalTokens: number
+  primaryTokens: number
+  downstreamTokens: number
+  costUsd: number
+  unpricedTokens: number
+  hasUnpricedModels: boolean
+}
+
+export interface UsageReportResult {
+  pricingVersion: string
+  currency: 'USD'
+  totals: {
+    requests: number
+    completed: number
+    failedOrTimeout: number
+    notifications: number
+    tokens: TokenCounts
+    primaryTokens: number
+    downstreamTokens: number
+    costUsd: number
+    unpricedTokens: number
+    hasUnpricedModels: boolean
+  }
+  byBot: UsageBreakdownRow[]
+  byTargetBot: UsageBreakdownRow[]
+  byScene: UsageBreakdownRow[]
+  byModel: UsageBreakdownRow[]
+  byDay: UsageDailyRow[]
+  storage: StorageStats
+}
+
+export interface UsageRefreshResult {
+  updated: number
+  scanned: number
+  report: UsageReportResult
+  snapshot: BridgeSnapshot
+}
+
+export interface HistoryMaintenanceResult {
+  beforeCount: number
+  afterCount: number
+  beforeBytes: number
+  afterBytes: number
+  freedBytes: number
+  affectedCount: number
+  storage: StorageStats
+  snapshot: BridgeSnapshot
+}
+
 export interface ConversationBinding {
   conversationKey: string
   botId: string
@@ -143,6 +337,8 @@ export interface BridgeRequestRecord {
   postedAt?: number
   deadlineAt: number
   updatedAt: number
+  usage?: RequestUsageAttribution
+  compacted?: boolean
 }
 
 export interface BotConnectionSnapshot {
@@ -232,6 +428,9 @@ export interface RequestSummary
   repliedToOwnerDm?: boolean
   promptSummary: string
   answerPreview?: string
+  completedAt?: number
+  usage?: RequestUsageAttribution
+  compacted?: boolean
 }
 
 export interface LocalOrcaBot {
@@ -260,6 +459,7 @@ export interface BridgeSnapshot {
     totalBots: number
     dedupedMessages: number
     bindingsCount: number
+    retainedRequests?: number
   }
 }
 
@@ -319,9 +519,18 @@ export interface ConfigImportResult {
 
 // --- Panel Form Draft Persistence ---
 
-export type PanelTab = 'bots' | 'add' | 'requests' | 'backup'
+export type PanelTab = 'bots' | 'activity'
+export type PanelRoute = 'root' | 'detail' | 'edit' | 'add' | 'tools'
+export type ActivitySubView = 'feed' | 'usage'
 export type AddMode = 'one-click' | 'manual'
 export type DraftClearScope = 'all' | 'add' | 'edit' | 'import' | 'owner' | 'route'
+
+export function migratePanelTab(raw: unknown): PanelTab | undefined {
+  if (raw === 'bots' || raw === 'activity') return raw
+  if (raw === 'requests') return 'activity'
+  if (raw === 'add' || raw === 'backup') return 'bots'
+  return undefined
+}
 
 export interface EditBotDraft extends BotCoreFields {
   appSecret: string

@@ -5,8 +5,16 @@ import type {
   ConfigExportResult,
   ConfigImportResult,
   DraftClearScope,
+  HistoryMaintenanceResult,
+  HistoryPruneRetention,
   PanelDraftState,
-  RegistrationSnapshot
+  RegistrationSnapshot,
+  RequestQueryInput,
+  RequestQueryResult,
+  StorageStats,
+  UsageRefreshResult,
+  UsageReportInput,
+  UsageReportResult
 } from './types'
 
 type OptionalBotCore = Partial<Omit<BotCoreFields, 'name' | 'appId' | 'targetBot'>>
@@ -64,6 +72,13 @@ declare module 'orca' {
     'draft.get': { output: PanelDraftState | null }
     'draft.save': { input: PanelDraftState; output: { ok: true } }
     'draft.clear': { input: { scope?: DraftClearScope }; output: { ok: true } }
+    'requests.query': { input: RequestQueryInput; output: RequestQueryResult }
+    'usage.report': { input: UsageReportInput; output: UsageReportResult }
+    'usage.refresh': { input: { windowHours?: number }; output: UsageRefreshResult }
+    'history.stats': { output: StorageStats }
+    'history.compact': { output: HistoryMaintenanceResult }
+    'history.prune': { input: { retention: HistoryPruneRetention }; output: HistoryMaintenanceResult }
+    'history.clear': { output: HistoryMaintenanceResult }
   }
 
   interface PluginPanelEvents {

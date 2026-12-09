@@ -12,6 +12,7 @@ import {
   type PluginDirInfo
 } from './core/setup-guide'
 import { BridgeStore, toStrictJson, type KeyValueStorage } from './core/store'
+import { UsageTracker } from './core/usage-tracker'
 import { errText, unrefTimer } from './core/utils'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './core/webhook'
 import { AppRegistrationClient, AppRegistrationError, buildMinimalAddons, openBaseForBrand } from './feishu/registration'
@@ -21,7 +22,8 @@ import { DEFAULT_GLOBAL_SETTINGS, type BridgeSnapshot, type GlobalSettings, type
 
 export interface WorkerTestOverrides {
   clientFactory?: FeishuClientFactory; dispatcher?: BotDispatcher; registrationClient?: AppRegistrationClient
-  discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>; runtimeFilePath?: string | null; mcpBridgeTargetPath?: string | null; now?: () => number
+  discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>; usageTracker?: UsageTracker | null
+  runtimeFilePath?: string | null; mcpBridgeTargetPath?: string | null; now?: () => number
 }
 
 const TIMEOUT_SWEEP_INTERVAL_MS = 60_000
@@ -99,9 +101,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }).catch(() => undefined)
   }
 
+  const usageTracker =
+    testOverrides && 'usageTracker' in testOverrides
+      ? (testOverrides.usageTracker ?? null)
+      : process.env.ORCA_FEISHU_BOTS_RUNTIME === 'none'
+        ? null
+        : new UsageTracker({ now, log })
+
   const manager = new BotManager({
     store, secrets: orca.secrets, dispatcher, getSettings: () => settings,
     clientFactory: testOverrides?.clientFactory, discoverLocalOrcaBots: testOverrides?.discoverLocalOrcaBots,
+    usageTracker,
     getRegistrationSnapshot: () => ({ ...registrationState }),
     getSetupSnapshot: () => ({ ...pluginDirInfo, callbackUrl: callbackServer?.getCallbackUrl() ?? undefined }),
     onSnapshotChanged: (snap) => { panels.post('bridge.snapshot', snap); updateStatusBar(snap) },
@@ -217,6 +227,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     panels.handle('draft.get', () => draftStore.get()),
     panels.handle('draft.save', async (i) => { await draftStore.save(i); return { ok: true as const } }),
     panels.handle('draft.clear', async (i) => { await draftStore.clear(i?.scope); return { ok: true as const } }),
+    panels.handle('requests.query', (i) => manager.queryRequests(i)),
+    panels.handle('usage.report', (i) => manager.getUsageReport(i)),
+    panels.handle('usage.refresh', (i) => manager.refreshUsage(i)),
+    panels.handle('history.stats', () => manager.getStorageStats()),
+    panels.handle('history.compact', () => manager.compactHistory()),
+    panels.handle('history.prune', ({ retention }) => manager.pruneHistory(retention)),
+    panels.handle('history.clear', () => manager.clearHistoryAndStats()),
     orca.commands.register('feishu-bots.reconnect', async () => {
       await manager.reconnectAll()
       const s = manager.getSnapshot().stats

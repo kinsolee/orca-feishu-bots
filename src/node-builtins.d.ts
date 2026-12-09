@@ -3,6 +3,7 @@
 
 declare const process: {
   readonly pid: number
+  readonly platform?: string
   readonly argv: string[]
   readonly env: Record<string, string | undefined>
   readonly stdin: unknown
@@ -89,16 +90,20 @@ declare module 'node:fs/promises' {
   export interface Dirent {
     readonly name: string
     isDirectory(): boolean
+    isFile(): boolean
     isSymbolicLink(): boolean
   }
   export interface Stats {
     isDirectory(): boolean
+    isFile(): boolean
+    readonly size: number
+    readonly mtimeMs: number
   }
   export function mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<string | undefined>
   export function writeFile(
     path: string,
     data: string,
-    options?: { encoding?: 'utf8'; mode?: number }
+    options?: 'utf8' | { encoding?: 'utf8'; mode?: number }
   ): Promise<void>
   export function chmod(path: string, mode: number): Promise<void>
   export function rename(oldPath: string, newPath: string): Promise<void>
@@ -111,6 +116,7 @@ declare module 'node:fs/promises' {
   export function access(path: string): Promise<void>
   export function mkdtemp(prefix: string): Promise<string>
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+  export function utimes(path: string, atime: Date | number, mtime: Date | number): Promise<void>
 }
 
 declare module 'node:zlib' {
@@ -129,6 +135,7 @@ declare module 'node:os' {
 }
 
 declare module 'node:path' {
+  export function basename(p: string): string
   export function dirname(p: string): string
   export function join(...paths: string[]): string
   export function resolve(...paths: string[]): string
@@ -163,4 +170,33 @@ declare module 'node:child_process' {
     args: readonly string[],
     options?: { env?: Record<string, string | undefined>; cwd?: string; stdio?: ['pipe', 'pipe', 'pipe'] }
   ): ChildProcessWithoutNullStreams
+}
+
+declare module 'node:sqlite' {
+  export interface StatementSync {
+    all(...params: unknown[]): Record<string, unknown>[]
+    get(...params: unknown[]): Record<string, unknown> | undefined
+    run(...params: unknown[]): { changes: number; lastInsertRowid: number | bigint }
+  }
+  export class DatabaseSync {
+    constructor(location: string, options?: { readOnly?: boolean; open?: boolean; timeout?: number })
+    exec(sql: string): void
+    prepare(sql: string): StatementSync
+    close(): void
+  }
+}
+
+declare module 'bun:sqlite' {
+  export interface BunStatement {
+    all(...params: unknown[]): Record<string, unknown>[]
+    get(...params: unknown[]): Record<string, unknown> | undefined
+    run(...params: unknown[]): void
+  }
+  export class Database {
+    constructor(filename?: string, options?: { readonly?: boolean; create?: boolean; strict?: boolean })
+    exec(sql: string): void
+    query(sql: string): BunStatement
+    prepare(sql: string): BunStatement
+    close(): void
+  }
 }

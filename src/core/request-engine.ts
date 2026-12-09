@@ -54,6 +54,7 @@ export interface RequestEngineEnv {
   updateClientStatus: (botId: string, status: BotConnectionSnapshot) => void
   serializeGuard: <T>(fn: () => Promise<T>) => Promise<T>
   emitSnapshot: () => void
+  onRequestSettled?: (requestId: string) => void
   onNotify?: (title: string, body: string) => void
   now: () => number
   log: (msg: string) => void
@@ -565,6 +566,7 @@ export class RequestEngine {
       this.env.onNotify?.(`Feishu Bots 请求${outcome === 'timeout' ? '超时' : '失败'}`, `${staged.requestId}: ${staged.errorMessage ?? ''}`.slice(0, 140))
     }
     const result = await deliverTerminalCard(this.deliveryEnv(), staged)
+    this.env.onRequestSettled?.(requestId)
     this.env.emitSnapshot()
     return result
   }

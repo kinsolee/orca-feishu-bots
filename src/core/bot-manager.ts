@@ -16,9 +16,17 @@ import {
   type ConfigExportResult,
   type ConfigImportResult,
   type GlobalSettings,
+  type HistoryMaintenanceResult,
+  type HistoryPruneRetention,
   type LocalOrcaBot,
   type RegistrationSnapshot,
-  type SetupSnapshot
+  type RequestQueryInput,
+  type RequestQueryResult,
+  type SetupSnapshot,
+  type StorageStats,
+  type UsageRefreshResult,
+  type UsageReportInput,
+  type UsageReportResult
 } from '../types'
 import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup } from './config-backup'
 import { generatePairingCode } from './guard'
@@ -27,6 +35,8 @@ import { RequestEngine, type IncomingResult } from './request-engine'
 import { findSavedWebhookUrlForOrcaBot, isValidBotName, parseExtraBotRoutes, serializeExtraBotRoutes } from './routes'
 import { buildBridgeSnapshot, offlineStatus } from './snapshot'
 import type { BridgeStore } from './store'
+import { buildUsageReport, queryRequests } from './usage-rollup'
+import type { UsageTracker } from './usage-tracker'
 import { createKeyedSerialQueue, createSerialQueue, errText, unrefTimer } from './utils'
 import type { BotDispatcher } from './webhook'
 
@@ -35,6 +45,10 @@ export type { IncomingResult } from './request-engine'
 const IDLE_REGISTRATION: RegistrationSnapshot = { state: 'idle' }
 const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved' }
 const INVALID_TARGET_BOT_MSG = '绑定 Orca Bot 名称格式无效（不能为空、不能以 # 开头、不能包含 = 或换行符）'
+const STARTUP_USAGE_REFRESH_DELAY_MS = 1_500
+const STALE_FAILED_RETRY_SKIP_MS = 15 * 60_000
+const STALE_PENDING_RETRY_SKIP_MS = 30 * 60_000
+const PENDING_RECHECK_GRACE_MS = 2 * 60_000
 
 export interface SecretStore {
   get(key: string): Promise<string | null>
@@ -45,6 +59,7 @@ export type FeishuClientFactory = (bot: BotProfile, appSecret: string) => Feishu
 export interface BotManagerOptions {
   store: BridgeStore; secrets: SecretStore; dispatcher: BotDispatcher; getSettings: () => GlobalSettings
   clientFactory?: FeishuClientFactory; discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>
+  usageTracker?: UsageTracker | null
   getRegistrationSnapshot?: () => RegistrationSnapshot; getSetupSnapshot?: () => SetupSnapshot
   onSnapshotChanged?: (snapshot: BridgeSnapshot) => void; onNotify?: (title: string, body: string) => void
   now?: () => number; log?: (msg: string) => void
@@ -76,6 +91,7 @@ export class BotManager {
   private readonly getSettings: () => GlobalSettings
   private readonly clientFactory: FeishuClientFactory
   private readonly discoverOrcaBotsImpl: () => Promise<LocalOrcaBot[]>
+  private readonly usageTracker: UsageTracker | null
   private readonly getRegistrationSnapshot: () => RegistrationSnapshot
   private readonly getSetupSnapshot: () => SetupSnapshot
   private readonly onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
@@ -87,16 +103,19 @@ export class BotManager {
   private readonly connectGeneration = new Map<string, number>()
   private readonly serializeGuard = createSerialQueue()
   private readonly withBotLifecycleLock = createKeyedSerialQueue()
+  private readonly attributingIds = new Set<string>()
   private localOrcaBots: LocalOrcaBot[] = []
   private readonly engine: RequestEngine
   private disposed = false
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null
+  private startupUsageTimer: ReturnType<typeof setTimeout> | null = null
   private lastSnapshotEmitAt = 0
   private readonly snapshotThrottleMs = 40
 
   constructor(opts: BotManagerOptions) {
     this.store = opts.store; this.secrets = opts.secrets; this.getSettings = opts.getSettings
     this.discoverOrcaBotsImpl = opts.discoverLocalOrcaBots ?? (() => discoverLocalOrcaBots())
+    this.usageTracker = opts.usageTracker ?? null
     this.getRegistrationSnapshot = opts.getRegistrationSnapshot ?? (() => IDLE_REGISTRATION)
     this.getSetupSnapshot = opts.getSetupSnapshot ?? (() => UNRESOLVED_SETUP)
     this.onSnapshotChanged = opts.onSnapshotChanged; this.now = opts.now ?? Date.now; this.log = opts.log ?? (() => undefined)
@@ -106,6 +125,7 @@ export class BotManager {
       getClient: (id) => this.runtimes.get(id)?.client ?? null,
       updateClientStatus: (id, status) => { const rt = this.runtimes.get(id); if (rt) rt.status = status },
       serializeGuard: (fn) => this.serializeGuard(fn), emitSnapshot: () => this.emitSnapshot(),
+      onRequestSettled: (requestId) => this.scheduleUsageAttribution(requestId),
       onNotify: opts.onNotify, now: this.now, log: this.log
     })
   }
@@ -120,11 +140,21 @@ export class BotManager {
       await Promise.allSettled(bots.filter((b) => b.autoConnect && this.secretPresence.get(b.id)).map((b) => this.connectBot(b.id)))
     }
     this.emitSnapshot({ immediate: true })
+    if (this.usageTracker) {
+      // Defer background attribution slightly so startup WS connect & panel paint stay responsive.
+      this.startupUsageTimer = unrefTimer(setTimeout(() => {
+        this.startupUsageTimer = null
+        if (this.disposed) return
+        void this.refreshUsageInternal({ windowHours: 24, isStartup: true })
+          .catch((err) => this.log(`startup usage refresh skipped: ${errText(err)}`))
+      }, STARTUP_USAGE_REFRESH_DELAY_MS))
+    }
   }
 
   async dispose(): Promise<void> {
     this.disposed = true
     if (this.snapshotTimer) { clearTimeout(this.snapshotTimer); this.snapshotTimer = null }
+    if (this.startupUsageTimer) { clearTimeout(this.startupUsageTimer); this.startupUsageTimer = null }
     for (const id of new Set([...this.runtimes.keys(), ...this.connectGeneration.keys()])) this.bumpBotGeneration(id)
     this.engine.dispose()
     const stops = Array.from(this.runtimes.values()).map((rt) => rt.client.stop().catch(() => undefined))
@@ -494,6 +524,161 @@ export class BotManager {
   handleBotContext = (i: { requestId: string }) => this.engine.handleBotContext(i)
   sweepTimeouts = (nowOverride?: number) => this.engine.sweepTimeouts(nowOverride)
   flushPendingDeliveries = (targetBotId?: string) => this.engine.flushPendingDeliveries(targetBotId)
+
+  // --- Request Query, Usage Attribution & History Maintenance ---
+
+  private scheduleUsageAttribution(requestId: string): void {
+    if (!this.usageTracker || this.disposed || this.attributingIds.has(requestId)) return
+    this.attributingIds.add(requestId)
+    void this.attributeSingleRequest(requestId)
+      .catch((err) => this.log(`usage attribution skipped for ${requestId}: ${errText(err)}`))
+      .finally(() => { this.attributingIds.delete(requestId) })
+  }
+
+  private async attributeSingleRequest(requestId: string, opts?: { skipFallbackScan?: boolean }): Promise<boolean> {
+    if (!this.usageTracker || this.disposed) return false
+    const rec = this.store.getRequest(requestId)
+    if (!rec || rec.kind === 'notify') return false
+    const nextUsage = await this.usageTracker.attributeRequest({
+      requestId: rec.requestId,
+      targetBot: rec.targetBot,
+      createdAt: rec.createdAt,
+      completedAt: rec.completedAt,
+      postedAt: rec.postedAt,
+      status: rec.status,
+      previousAttributedAt: rec.usage?.attributedAt,
+      skipFallbackScan: opts?.skipFallbackScan
+    })
+    if (this.disposed) return false
+    const latestPrev = this.store.getRequest(requestId)?.usage ?? rec.usage
+    // Guard against regressing already-attributed non-zero usage back to pending/zero (e.g. log rotation/lock).
+    if (latestPrev && latestPrev.total.total > 0 && (nextUsage.status === 'pending' || nextUsage.total.total === 0)) {
+      return false
+    }
+    const changed =
+      !latestPrev ||
+      latestPrev.total.total !== nextUsage.total.total ||
+      latestPrev.downstream.total !== nextUsage.downstream.total ||
+      latestPrev.costUsd !== nextUsage.costUsd ||
+      latestPrev.status !== nextUsage.status ||
+      (latestPrev.unattributedCount ?? 0) !== (nextUsage.unattributedCount ?? 0)
+    if (!changed && nextUsage.status === 'pending') return false
+    let applied = false
+    await this.store.updateRequest(requestId, (cur) => {
+      const existing = cur.usage
+      if (existing && existing.total.total > 0 && (nextUsage.status === 'pending' || nextUsage.total.total === 0)) {
+        return cur
+      }
+      applied = true
+      return { ...cur, usage: nextUsage }
+    })
+    if (!applied) return false
+    if (changed) this.emitSnapshot()
+    return changed
+  }
+
+  async queryRequests(input?: RequestQueryInput): Promise<RequestQueryResult> {
+    await this.store.load()
+    return queryRequests(this.store.listAllRequests(), this.store.listBots(), input, this.now())
+  }
+
+  async getUsageReport(input?: UsageReportInput): Promise<UsageReportResult> {
+    await this.store.load()
+    return buildUsageReport(
+      this.store.listUsageRollup(),
+      this.store.listBots(),
+      this.store.getStorageStats(),
+      input,
+      this.now()
+    )
+  }
+
+  async refreshUsage(input?: { windowHours?: number }): Promise<UsageRefreshResult> {
+    return this.refreshUsageInternal({ windowHours: input?.windowHours, isStartup: false })
+  }
+
+  private async refreshUsageInternal(input: { windowHours?: number; isStartup: boolean }): Promise<UsageRefreshResult> {
+    await this.store.load()
+    const windowHours = Math.max(1, Math.min(168, input.windowHours ?? 24))
+    const now = this.now()
+    const cutoff = now - windowHours * 3_600_000
+    let scanned = 0
+    let updated = 0
+
+    if (this.usageTracker) {
+      this.usageTracker.clearCache()
+      const candidates = this.store.listAllRequests().filter((r) => {
+        if (r.kind === 'notify' || r.createdAt < cutoff) return false
+        const settledAt = r.postedAt ?? r.completedAt ?? r.updatedAt ?? r.createdAt
+        const ageSinceSettled = now - settledAt
+        const isFailed = r.status === 'failed' || r.status === 'timeout'
+        const isEmptyPending = r.usage?.status === 'pending' && r.usage.total.total === 0
+
+        if (input.isStartup) {
+          // On startup, skip stale failed/timeout or already-checked unpersisted requests to avoid repeated fallback scans.
+          if (isFailed && ageSinceSettled >= STALE_FAILED_RETRY_SKIP_MS && (!r.usage || isEmptyPending)) return false
+          if (
+            isEmptyPending &&
+            (ageSinceSettled >= STALE_PENDING_RETRY_SKIP_MS || r.usage!.attributedAt >= settledAt + PENDING_RECHECK_GRACE_MS)
+          ) {
+            return false
+          }
+        }
+
+        if (!r.usage) return true
+        if (r.usage.status !== 'final') return true
+        if ((r.usage.nodes?.length ?? 0) > 1 || r.usage.downstream.total > 0 || (r.usage.unattributedCount ?? 0) > 0) return true
+        return false
+      })
+      scanned = candidates.length
+      const results = await Promise.allSettled(
+        candidates.map((c) => {
+          const settledAt = c.postedAt ?? c.completedAt ?? c.updatedAt ?? c.createdAt
+          const isFailed = c.status === 'failed' || c.status === 'timeout'
+          const skipFallbackScan = input.isStartup && isFailed && now - settledAt >= STALE_FAILED_RETRY_SKIP_MS
+          return this.attributeSingleRequest(c.requestId, { skipFallbackScan })
+        })
+      )
+      for (const r of results) {
+        if (r.status === 'fulfilled' && r.value) updated++
+      }
+      if (updated > 0) await this.store.flush()
+    }
+
+    const snapshot = this.getSnapshot()
+    if (updated > 0) this.onSnapshotChanged?.(snapshot)
+    const report = await this.getUsageReport()
+    return { updated, scanned, report, snapshot }
+  }
+
+  async getStorageStats(): Promise<StorageStats> {
+    await this.store.load()
+    return this.store.getStorageStats()
+  }
+
+  async compactHistory(): Promise<HistoryMaintenanceResult> {
+    await this.store.load()
+    const res = await this.store.compactHistory()
+    const snapshot = this.getSnapshot()
+    this.onSnapshotChanged?.(snapshot)
+    return { ...res, snapshot }
+  }
+
+  async pruneHistory(retention: HistoryPruneRetention): Promise<HistoryMaintenanceResult> {
+    await this.store.load()
+    const res = await this.store.pruneHistory(retention, this.now())
+    const snapshot = this.getSnapshot()
+    this.onSnapshotChanged?.(snapshot)
+    return { ...res, snapshot }
+  }
+
+  async clearHistoryAndStats(): Promise<HistoryMaintenanceResult> {
+    await this.store.load()
+    const res = await this.store.clearHistoryAndStats()
+    const snapshot = this.getSnapshot()
+    this.onSnapshotChanged?.(snapshot)
+    return { ...res, snapshot }
+  }
 
   getSnapshot(): BridgeSnapshot {
     return buildBridgeSnapshot({

@@ -250,7 +250,7 @@ export default defineCheck({
     }
   },
   recentRequests: {
-    persisted: { plugin: { activeTab: 'requests' } },
+    persisted: { plugin: { activeTab: 'activity' } },
     requests: {
       'bridge.getSnapshot': () => ({
         ...BASE_SNAPSHOT,
@@ -263,13 +263,14 @@ export default defineCheck({
           completed: 14,
           notifications: 2,
           connectedBots: 2,
-          totalBots: 2
+          totalBots: 2,
+          retainedRequests: 3
         }
       })
     }
   },
   backupImport: {
-    persisted: { plugin: { activeTab: 'backup' } },
+    persisted: { plugin: { activeTab: 'bots' } },
     requests: {
       'bridge.getSnapshot': () => ({
         ...BASE_SNAPSHOT,
@@ -280,7 +281,11 @@ export default defineCheck({
           totalBots: 2
         }
       }),
-      'draft.get': () => null
+      'draft.get': () => ({
+        activeTab: 'bots',
+        importJsonDraft: '{"schemaVersion":1,"includesAppSecrets":false,"bots":[]}',
+        updatedAt: NOW
+      })
     }
   },
   needsAppSecret: {
@@ -355,7 +360,7 @@ export default defineCheck({
         }
       }),
       'draft.get': () => ({
-        activeTab: 'add',
+        activeTab: 'bots',
         addMode: 'manual',
         addDraft: {
           name: 'Coder Helper',
@@ -418,7 +423,7 @@ export default defineCheck({
         }
       }),
       'draft.get': () => ({
-        activeTab: 'add',
+        activeTab: 'bots',
         addMode: 'one-click',
         addDraft: {
           name: 'Codex Helper',

@@ -3,18 +3,17 @@
 import {
   DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
+  migratePanelTab,
   type AddBotDraft,
   type AddMode,
   type AddRouteDraft,
   type DraftClearScope,
   type EditBotDraft,
-  type PanelDraftState,
-  type PanelTab
+  type PanelDraftState
 } from '../types'
 import { serializedBytes, STORAGE_KEYS, STORAGE_VALUE_BYTES, writeBoundedValue, type KeyValueStorage } from './store'
 import { createSerialQueue, errText, isPlainObject } from './utils'
 
-const VALID_TABS = new Set<PanelTab>(['bots', 'add', 'requests', 'backup'])
 const VALID_MODES = new Set<AddMode>(['one-click', 'manual'])
 const CLEAR_FIELDS: Record<Exclude<DraftClearScope, 'all'>, readonly (keyof PanelDraftState)[]> = {
   add: ['addDraft', 'addMode'], edit: ['editingBotId', 'editDraft'],
@@ -36,7 +35,8 @@ export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftS
   const out: PanelDraftState = {
     updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 ? Math.round(raw.updatedAt) : now
   }
-  if (typeof raw.activeTab === 'string' && VALID_TABS.has(raw.activeTab as PanelTab)) out.activeTab = raw.activeTab as PanelTab
+  const migratedTab = migratePanelTab(raw.activeTab)
+  if (migratedTab) out.activeTab = migratedTab
   const selectedBotId = optNullableId(raw.selectedBotId)
   if (selectedBotId !== undefined) out.selectedBotId = selectedBotId
   if (typeof raw.addMode === 'string' && VALID_MODES.has(raw.addMode as AddMode)) out.addMode = raw.addMode as AddMode

@@ -1838,4 +1838,53 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
       { numRuns: PURE_RUNS }
     )
   })
+
+  test('queryRequestsPage ignores stale out-of-order responses when keyword filter changes rapidly', async () => {
+    if (!IS_BUN) return
+    const prevImpl = bunPluginRequestImpl
+    const resolvers = new Map<string, (val: unknown) => void>()
+    bunPluginRequestImpl = (name: string, input?: unknown) => {
+      if (name === 'requests.query') {
+        const kw = (input as { keyword?: string } | undefined)?.keyword ?? ''
+        return new Promise((resolve) => {
+          resolvers.set(kw, resolve)
+        })
+      }
+      return Promise.resolve(null)
+    }
+    try {
+      orcaRuntime.set(panelState.requestFilterAtom, { ...panelState.DEFAULT_REQUEST_FILTER, keyword: 'slow-old' })
+      const pOld = panelState.queryRequestsPage({ append: false })
+
+      orcaRuntime.set(panelState.requestFilterAtom, { ...panelState.DEFAULT_REQUEST_FILTER, keyword: 'fast-new' })
+      const pNew = panelState.queryRequestsPage({ append: false })
+
+      const makePage = (id: string) => ({
+        items: [{ requestId: id }],
+        total: 1,
+        hasMore: false,
+        summary: {
+          requestCount: 1,
+          totalTokens: 100,
+          primaryTokens: 100,
+          downstreamTokens: 0,
+          costUsd: 0.01,
+          hasUnpricedModels: false
+        }
+      })
+
+      // Newer query resolves FIRST
+      resolvers.get('fast-new')!(makePage('req_new'))
+      await pNew
+      assert.equal(orcaRuntime.read(panelState.requestQueryResultAtom)?.items[0]?.requestId, 'req_new')
+      assert.equal(orcaRuntime.read(panelState.requestQueryLoadingAtom), false)
+
+      // Stale older query resolves LATER -> MUST NOT overwrite newer result!
+      resolvers.get('slow-old')!(makePage('req_old'))
+      await pOld
+      assert.equal(orcaRuntime.read(panelState.requestQueryResultAtom)?.items[0]?.requestId, 'req_new')
+    } finally {
+      bunPluginRequestImpl = prevImpl
+    }
+  })
 })

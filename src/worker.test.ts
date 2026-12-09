@@ -1,7 +1,8 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import { UsageTracker } from './core/usage-tracker'
 import { AppRegistrationClient } from './feishu/registration'
 import type { FeishuClient, FeishuMessageHandler, FeishuStatusHandler } from './feishu/types'
 import type { BotConnectionSnapshot } from './types'
@@ -355,7 +356,7 @@ describe('worker activation, RPCs, commands, and registration', () => {
 
     const postsBefore = worker.posts.length
     await worker.request('draft.save', {
-      activeTab: 'add',
+      activeTab: 'bots',
       addMode: 'manual',
       addDraft: {
         name: 'HalfFilled',
@@ -627,6 +628,123 @@ describe('worker activation, RPCs, commands, and registration', () => {
         return null
       }
       assert.equal(findUndefined(host.data().storage), null)
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('serves requests.query, usage.report, usage.refresh, and history maintenance RPCs end-to-end', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-worker-usage-'))
+    const now = Date.parse('2026-12-09T06:00:00Z')
+    try {
+      const claudeProj = join(dir, 'claude', 'projects', '-Users-demo--orca-bots-bot-1')
+      await mkdir(claudeProj, { recursive: true })
+
+      let dispatchedRequestId = ''
+      const handlers: FeishuMessageHandler[] = []
+      workerModule.setWorkerTestOverrides({
+        runtimeFilePath: null,
+        now: () => now,
+        usageTracker: new UsageTracker({
+          orcaAppDataDir: join(dir, 'appdata'),
+          orcaBotsDir: join(dir, 'bots'),
+          claudeConfigDir: join(dir, 'claude'),
+          codexHomeDir: join(dir, 'codex'),
+          agySessionsDir: join(dir, 'appdata', 'agy-sessions'),
+          now: () => now
+        }),
+        clientFactory: () => new StubFeishuClient('ou_usage_bot', (h) => { handlers.push(h) }),
+        dispatcher: {
+          dispatch: async (payload) => {
+            dispatchedRequestId = payload.request_id
+            return { accepted: true, statusCode: 200 }
+          }
+        }
+      })
+
+      const host = mockHost({
+        capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+        settings: { callbackPort: 0, requestTimeoutSec: 300, autoConnect: true }
+      })
+      worker = await mountWorker(workerModule, { host })
+
+      const created = await worker.request('bot.create', {
+        name: 'UsageBot',
+        appId: 'cli_usage',
+        appSecret: 'sec_usage',
+        targetBot: 'UsageOrca',
+        webhookUrl: 'https://hooks.local/usage'
+      })
+      const botId = created.bots[0].id
+      const { code } = await worker.request('owner.generateCode', { botId })
+      const onMsg = handlers[0]
+      const pairRes = await onMsg({
+        messageId: 'om_pair_u',
+        chatId: 'oc_dm_u',
+        chatType: 'p2p',
+        senderOpenId: 'ou_owner_u',
+        senderType: 'user',
+        messageType: 'text',
+        rawContent: JSON.stringify({ text: `/pair ${code}` }),
+        text: `/pair ${code}`,
+        mentions: [],
+        createTimeMs: now
+      })
+      if (pairRes && 'completion' in pairRes && pairRes.completion) await pairRes.completion
+
+      const reqRes = await onMsg({
+        messageId: 'om_req_u',
+        chatId: 'oc_dm_u',
+        chatType: 'p2p',
+        senderOpenId: 'ou_owner_u',
+        senderType: 'user',
+        messageType: 'text',
+        rawContent: JSON.stringify({ text: 'check token usage' }),
+        text: 'check token usage',
+        mentions: [],
+        createTimeMs: now
+      })
+      if (reqRes && 'completion' in reqRes && reqRes.completion) await reqRes.completion
+      assert.ok(dispatchedRequestId.startsWith('req_'))
+
+      // Write matching Claude log and run `usage.refresh`
+      const claudeLogPath = join(claudeProj, 'native-u1.jsonl')
+      await writeFile(
+        claudeLogPath,
+        [
+          JSON.stringify({ type: 'user', timestamp: '2026-12-09T06:00:00Z', message: { role: 'user', content: `request_id: ${dispatchedRequestId} check token usage` } }),
+          JSON.stringify({ type: 'assistant', timestamp: '2026-12-09T06:00:02Z', message: { id: 'm_u1', model: 'claude-sonnet-4-5', usage: { input_tokens: 1000, output_tokens: 500 } } })
+        ].join('\n'),
+        'utf8'
+      )
+      await utimes(claudeLogPath, new Date(now + 2000), new Date(now + 2000))
+
+      const refreshed = await worker.request('usage.refresh', { windowHours: 24 })
+      assert.equal(refreshed.updated, 1)
+      assert.equal(refreshed.report.totals.tokens.total, 1500)
+
+      // Delete the rotated log and re-run `usage.refresh`: previously attributed tokens & rollup must NOT be zeroed!
+      await rm(claudeLogPath, { force: true })
+      const refreshedAfterDelete = await worker.request('usage.refresh', { windowHours: 24 })
+      assert.equal(refreshedAfterDelete.updated, 0)
+      assert.equal(refreshedAfterDelete.report.totals.tokens.total, 1500)
+
+      const queried = await worker.request('requests.query', { keyword: 'token usage' })
+      assert.equal(queried.total, 1)
+      assert.equal(queried.items[0].usage?.total.total, 1500)
+      assert.equal(queried.summary.totalTokens, 1500)
+
+      const stats = await worker.request('history.stats')
+      assert.equal(stats.requestCount, 1)
+
+      const compacted = await worker.request('history.compact')
+      assert.equal(compacted.storage.requestCount, 1)
+
+      const cleared = await worker.request('history.clear')
+      assert.equal(cleared.afterCount, 0)
+      assert.equal(cleared.snapshot.bots.length, 1) // Bot config preserved!
+      assert.equal(cleared.snapshot.bots[0].ownerStatus, 'paired') // Owner pairing preserved!
       assert.deepEqual(worker.refusals, [])
     } finally {
       await rm(dir, { recursive: true, force: true })

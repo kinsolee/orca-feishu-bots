@@ -3,7 +3,16 @@
 // incremental byte accounting, O(1) LRU eviction, and 80ms write-behind coalescing).
 import type { JsonValue } from 'orca/host'
 import { CARD_TEXT_LIMITS, truncateRunes } from '../feishu/cards'
-import type { BotProfile, BridgeRequestRecord, ConversationBinding, OwnerPairingState } from '../types'
+import type {
+  BotProfile,
+  BridgeRequestRecord,
+  ConversationBinding,
+  DailyUsageBucket,
+  HistoryPruneRetention,
+  OwnerPairingState,
+  StorageStats
+} from '../types'
+import { applyRollupDelta, buildRequestRollupEntries, cloneBucket } from './usage-rollup'
 import { createSerialQueue, isPlainObject, unrefTimer } from './utils'
 
 export interface KeyValueStorage {
@@ -24,14 +33,16 @@ export const STORAGE_KEYS = {
   bindings: 'feishu-bots:bindings:v1',
   requests: 'feishu-bots:requests:v1',
   setup: 'feishu-bots:setup:v1',
-  panelDraft: 'feishu-bots:panel-draft:v1'
+  panelDraft: 'feishu-bots:panel-draft:v1',
+  usageRollup: 'feishu-bots:usage-rollup:v1',
+  usageLedger: 'feishu-bots:usage-ledger:v1'
 } as const
 
 // Orca rejects individual storage values above 262,144 bytes; leave safe headroom.
 export const STORAGE_VALUE_BYTES = 200_000
 const MAX_DEDUPE_PER_BOT = 250
 const MAX_BINDING_ENTRIES = 500
-const MAX_REQUEST_RECORDS = 200
+const MAX_REQUEST_RECORDS = 500
 const MIN_HISTORY_SLOTS = 50
 const SHARD_COUNT = 16
 const COALESCE_WINDOW_MS = 80
@@ -57,6 +68,7 @@ const cloneBinding = (b: ConversationBinding): ConversationBinding => ({ ...b })
 const cloneRequest = (r: BridgeRequestRecord): BridgeRequestRecord => ({
   ...r,
   ...(r.ownerDm ? { ownerDm: { ...r.ownerDm } } : {}),
+  ...(r.usage ? { usage: structuredClone(r.usage) } : {}),
   progressHistory: r.progressHistory.length ? r.progressHistory.map((e) => ({ ...e })) : []
 })
 
@@ -162,14 +174,15 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
       })
     : []
   const { finalAnswer: rawFinal, errorMessage: rawError, deliveryError: rawDelivery, ...rest } = record
-  const finalAnswer = preview(rawFinal, posted ? 120 : CARD_TEXT_LIMITS.answer)
-  const errorMessage = preview(rawError, posted ? 200 : CARD_TEXT_LIMITS.error)
-  const deliveryError = preview(rawDelivery, 240)
+  const isDeepCompact = Boolean(record.compacted)
+  const finalAnswer = preview(rawFinal, isDeepCompact ? 48 : posted ? 120 : CARD_TEXT_LIMITS.answer)
+  const errorMessage = preview(rawError, isDeepCompact ? 80 : posted ? 200 : CARD_TEXT_LIMITS.error)
+  const deliveryError = preview(rawDelivery, isDeepCompact ? 120 : 240)
   return {
     ...rest,
-    rawText: posted ? '' : (preview(record.rawText, CARD_TEXT_LIMITS.prompt) ?? ''),
-    promptText: preview(record.promptText || record.rawText, posted ? 80 : CARD_TEXT_LIMITS.prompt) ?? '',
-    progressHistory,
+    rawText: posted || isDeepCompact ? '' : (preview(record.rawText, CARD_TEXT_LIMITS.prompt) ?? ''),
+    promptText: preview(record.promptText || record.rawText, isDeepCompact ? 40 : posted ? 80 : CARD_TEXT_LIMITS.prompt) ?? '',
+    progressHistory: isDeepCompact ? [] : progressHistory,
     ...(finalAnswer !== undefined ? { finalAnswer } : {}),
     ...(errorMessage !== undefined ? { errorMessage } : {}),
     ...(deliveryError !== undefined ? { deliveryError } : {})
@@ -181,10 +194,27 @@ interface DedupeBucket {
   bytes: number
 }
 
+interface RollupLedgerRow {
+  requestId: string
+  entries: DailyUsageBucket[]
+}
+
+export interface HistoryMaintenanceStats {
+  beforeCount: number
+  afterCount: number
+  beforeBytes: number
+  afterBytes: number
+  freedBytes: number
+  affectedCount: number
+  storage: StorageStats
+}
+
 export class BridgeStore {
   private readonly legacyBindings: BoundedCollection
   private readonly legacyRequests: BoundedCollection
   private readonly activeRequestsCol: BoundedCollection
+  private readonly usageRollupCol: BoundedCollection
+  private readonly usageLedgerCol: BoundedCollection
   private readonly bindingCols = new Map<number, BoundedCollection>()
   private readonly historyCols = new Map<number, BoundedCollection>()
 
@@ -212,6 +242,10 @@ export class BridgeStore {
   private messageRequestKeys = new Set<string>()
   private setupState: PersistedSetupState = {}
 
+  private usageRollupMap = new Map<string, DailyUsageBucket>()
+  private usageLedgerMap = new Map<string, DailyUsageBucket[]>()
+  private dirtyUsageRollup = false
+
   private readonly enqueue = createSerialQueue()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
   private dirtyDedupeBots = new Set<string>()
@@ -227,6 +261,8 @@ export class BridgeStore {
     this.legacyBindings = new BoundedCollection(storage, STORAGE_KEYS.bindings)
     this.legacyRequests = new BoundedCollection(storage, STORAGE_KEYS.requests)
     this.activeRequestsCol = new BoundedCollection(storage, `${STORAGE_KEYS.requests}:active`)
+    this.usageRollupCol = new BoundedCollection(storage, STORAGE_KEYS.usageRollup)
+    this.usageLedgerCol = new BoundedCollection(storage, STORAGE_KEYS.usageLedger)
   }
 
   private bindingCol(shard: number): BoundedCollection {
@@ -361,6 +397,35 @@ export class BridgeStore {
     if (!isV2Requests && validReqs.length > 0) this.dirtyRequestsRoot = true
 
     this.setupState = isPlainObject(rawSetup) && typeof rawSetup.mcpLastSeenAt === 'number' ? { mcpLastSeenAt: rawSetup.mcpLastSeenAt } : {}
+
+    // Load daily usage rollup & per-request delta ledger
+    this.usageRollupMap.clear()
+    this.usageLedgerMap.clear()
+    this.dirtyUsageRollup = false
+    const [rawRollup, rawLedger] = await Promise.all([
+      this.usageRollupCol.load().catch(() => []),
+      this.usageLedgerCol.load().catch(() => [])
+    ])
+    for (const item of rawRollup) {
+      if (isPlainObject(item) && typeof item.key === 'string' && typeof item.date === 'string') {
+        this.usageRollupMap.set(item.key, cloneBucket(item as unknown as DailyUsageBucket))
+      }
+    }
+    for (const item of rawLedger) {
+      if (isPlainObject(item) && typeof item.requestId === 'string' && Array.isArray(item.entries)) {
+        const entries = (item.entries as unknown[])
+          .filter((e): e is DailyUsageBucket => isPlainObject(e) && typeof e.key === 'string')
+          .map(cloneBucket)
+        if (entries.length > 0) this.usageLedgerMap.set(item.requestId, entries)
+      }
+    }
+    // Backfill rollup once from existing requests when upgrading from pre-rollup storage.
+    if (this.usageRollupMap.size === 0 && this.usageLedgerMap.size === 0 && this.requestsMap.size > 0) {
+      for (const req of this.requestsMap.values()) {
+        this.syncRequestRollupInMemory(req, false)
+      }
+      if (this.usageRollupMap.size > 0) this.dirtyUsageRollup = true
+    }
   }
 
   // --- Write-Behind Coalescing & Flush ---
@@ -465,6 +530,19 @@ export class BridgeStore {
           })
         )
       }
+    }
+
+    if (this.dirtyUsageRollup) {
+      const rollupItems = Array.from(this.usageRollupMap.values())
+      const ledgerItems: RollupLedgerRow[] = Array.from(this.usageLedgerMap.entries()).map(([requestId, entries]) => ({
+        requestId,
+        entries
+      }))
+      ops.push(
+        Promise.all([this.usageRollupCol.save(rollupItems), this.usageLedgerCol.save(ledgerItems)]).then(() => {
+          this.dirtyUsageRollup = false
+        })
+      )
     }
 
     if (ops.length) await Promise.all(ops)
@@ -790,8 +868,18 @@ export class BridgeStore {
         this.historyShards[oldShard].delete(oldestId)
         if (markDirty) this.dirtyHistoryShards.add(oldShard)
         if (old?.botId && old.messageId) this.messageRequestKeys.delete(dedupeKey(old.botId, old.messageId))
+        // Evicting an old request detail drops its ledger entry while preserving its accumulated totals in usageRollupMap!
+        if (this.usageLedgerMap.delete(oldestId) && markDirty) this.dirtyUsageRollup = true
       }
     }
+  }
+
+  private syncRequestRollupInMemory(record: BridgeRequestRecord, markDirty = true): void {
+    const prevEntries = this.usageLedgerMap.get(record.requestId) ?? []
+    const nextEntries = buildRequestRollupEntries(record)
+    applyRollupDelta(this.usageRollupMap, prevEntries, nextEntries)
+    this.usageLedgerMap.set(record.requestId, nextEntries)
+    if (markDirty) this.dirtyUsageRollup = true
   }
 
   private snapshotRequestState() {
@@ -806,7 +894,10 @@ export class BridgeStore {
       activeBindingRefs: new Map(this.activeBindingRefs),
       dirtyActive: this.dirtyActive,
       dirtyHistoryShards: new Set(this.dirtyHistoryShards),
-      dirtyRequestsRoot: this.dirtyRequestsRoot
+      dirtyRequestsRoot: this.dirtyRequestsRoot,
+      usageRollupMap: new Map(Array.from(this.usageRollupMap.entries()).map(([k, v]) => [k, cloneBucket(v)])),
+      usageLedgerMap: new Map(Array.from(this.usageLedgerMap.entries()).map(([k, v]) => [k, v.map(cloneBucket)])),
+      dirtyUsageRollup: this.dirtyUsageRollup
     }
   }
 
@@ -822,6 +913,9 @@ export class BridgeStore {
     this.dirtyActive = snap.dirtyActive
     this.dirtyHistoryShards = snap.dirtyHistoryShards
     this.dirtyRequestsRoot = snap.dirtyRequestsRoot
+    this.usageRollupMap = snap.usageRollupMap
+    this.usageLedgerMap = snap.usageLedgerMap
+    this.dirtyUsageRollup = snap.dirtyUsageRollup
   }
 
   async saveRequest(record: BridgeRequestRecord): Promise<BridgeRequestRecord> {
@@ -829,13 +923,17 @@ export class BridgeStore {
       await this.load()
       const snap = this.snapshotRequestState()
       const compacted = compactRequest(cloneRequest(record))
+      this.syncRequestRollupInMemory(compacted, true)
       this.indexRequestInMemory(compacted, true)
       if (!this.requestsRootIsV2) this.dirtyRequestsRoot = true
       const hadDirtyActive = this.dirtyActive
       try {
         // Durable boundary: immediately flush new received/notify record (and complete v1->v2 migration if pending).
         if (compacted.status === 'posted' || this.dirtyHistoryShards.size > 0) await this.flushLocked()
-        else await this.flushActiveOnly()
+        else {
+          await this.flushActiveOnly()
+          if (this.dirtyUsageRollup) this.scheduleFlush()
+        }
       } catch (err) {
         const activeFlushed = hadDirtyActive && !this.dirtyActive
         const payloadPersisted = !this.dirtyActive && this.dirtyHistoryShards.size === 0
@@ -858,6 +956,7 @@ export class BridgeStore {
       const current = this.requestsMap.get(requestId)
       if (!current) return null
       const updated = compactRequest(updater(cloneRequest(current)))
+      this.syncRequestRollupInMemory(updated, true)
       this.indexRequestInMemory(updated, true)
       if (!this.requestsRootIsV2) this.dirtyRequestsRoot = true
       // Critical persistence boundary: flush immediately on terminal/posted/error states;
@@ -867,10 +966,206 @@ export class BridgeStore {
         await this.flushLocked()
       } else if (updated.outcome || updated.deliveryError) {
         await this.flushActiveOnly()
+        if (this.dirtyUsageRollup) this.scheduleFlush()
       } else {
         this.scheduleFlush()
       }
       return cloneRequest(updated)
+    })
+  }
+
+  // --- Daily Usage Rollup & Storage Maintenance ---
+
+  listUsageRollup(): DailyUsageBucket[] {
+    return Array.from(this.usageRollupMap.values()).map(cloneBucket)
+  }
+
+  getStorageStats(): StorageStats {
+    let compactedRequestCount = 0
+    for (const r of this.requestsMap.values()) {
+      if (r.compacted) compactedRequestCount++
+    }
+    const rollupDaysSet = new Set<string>()
+    for (const b of this.usageRollupMap.values()) rollupDaysSet.add(b.date)
+
+    const rollupBytes =
+      serializedBytes(Array.from(this.usageRollupMap.values())) +
+      serializedBytes(Array.from(this.usageLedgerMap.entries()).map(([requestId, entries]) => ({ requestId, entries })))
+
+    let dedupeBytes = 0
+    for (const bucket of this.dedupeByBot.values()) dedupeBytes += bucket.bytes
+
+    let bindingsBytes = 0
+    for (const sz of this.bindingShardBytes) if (sz > 2) bindingsBytes += sz
+
+    const requestsBytes = Math.max(0, this.totalRequestBytes)
+    const totalBytes = requestsBytes + rollupBytes + dedupeBytes + bindingsBytes
+
+    return {
+      requestCount: this.requestsMap.size,
+      activeRequestCount: this.activeRequestIds.size,
+      compactedRequestCount,
+      requestsBytes,
+      rollupDays: rollupDaysSet.size,
+      rollupBuckets: this.usageRollupMap.size,
+      rollupBytes,
+      dedupeCount: this.totalDedupeCount,
+      dedupeBytes,
+      bindingsCount: this.bindingsMap.size,
+      bindingsBytes,
+      totalBytes
+    }
+  }
+
+  async compactHistory(): Promise<HistoryMaintenanceStats> {
+    return this.enqueue(async () => {
+      await this.load()
+      const beforeStats = this.getStorageStats()
+      let affectedCount = 0
+
+      for (const [id, rec] of Array.from(this.requestsMap.entries())) {
+        const isSettled = rec.status === 'posted' || Boolean(rec.outcome)
+        if (!isSettled) continue
+        const nextUsage = rec.usage ? { ...structuredClone(rec.usage), nodes: undefined } : undefined
+        if (nextUsage && 'nodes' in nextUsage) delete nextUsage.nodes
+        const nextRec = compactRequest({
+          ...cloneRequest(rec),
+          rawText: '',
+          promptText: truncateRunes((rec.promptText || rec.rawText).trim(), 40),
+          progressHistory: [],
+          ...(rec.finalAnswer !== undefined ? { finalAnswer: truncateRunes(rec.finalAnswer.trim(), 48) } : {}),
+          ...(rec.errorMessage !== undefined ? { errorMessage: truncateRunes(rec.errorMessage.trim(), 80) } : {}),
+          ...(nextUsage ? { usage: nextUsage } : {}),
+          compacted: true
+        })
+        const prevBytes = this.requestBytes.get(id) ?? 0
+        const nextBytes = serializedBytes(nextRec) + 1
+        if (!rec.compacted || nextBytes < prevBytes) {
+          affectedCount++
+          this.indexRequestInMemory(nextRec, true)
+        }
+      }
+
+      if (affectedCount > 0) {
+        this.cancelFlushTimer()
+        await this.flushLocked()
+      }
+      const afterStats = this.getStorageStats()
+      return {
+        beforeCount: beforeStats.requestCount,
+        afterCount: afterStats.requestCount,
+        beforeBytes: beforeStats.totalBytes,
+        afterBytes: afterStats.totalBytes,
+        freedBytes: Math.max(0, beforeStats.totalBytes - afterStats.totalBytes),
+        affectedCount,
+        storage: afterStats
+      }
+    })
+  }
+
+  async pruneHistory(retention: HistoryPruneRetention, now = Date.now()): Promise<HistoryMaintenanceStats> {
+    return this.enqueue(async () => {
+      await this.load()
+      const beforeStats = this.getStorageStats()
+      const cutoff =
+        retention === '7d'
+          ? now - 7 * 86_400_000
+          : retention === '30d'
+            ? now - 30 * 86_400_000
+            : Number.POSITIVE_INFINITY
+
+      let affectedCount = 0
+      for (const [id, rec] of Array.from(this.requestsMap.entries())) {
+        const isSettled = rec.status === 'posted' || Boolean(rec.outcome)
+        if (!isSettled) continue
+        const settledAt = rec.postedAt ?? rec.completedAt ?? rec.createdAt
+        if (settledAt >= cutoff) continue
+
+        affectedCount++
+        this.requestsMap.delete(id)
+        this.totalRequestBytes -= this.requestBytes.get(id) ?? 0
+        this.requestBytes.delete(id)
+        this.postedOrder.delete(id)
+        if (this.activeRequestIds.delete(id)) {
+          this.adjustActiveBindingRef(rec.conversationKey, -1)
+          this.dirtyActive = true
+        }
+        const shard = shardOf(id)
+        if (this.historyShards[shard].delete(id)) this.dirtyHistoryShards.add(shard)
+        if (rec.botId && rec.messageId) this.messageRequestKeys.delete(dedupeKey(rec.botId, rec.messageId))
+        // Drop ledger entry for pruned request while KEEPING usageRollupMap totals permanently!
+        if (this.usageLedgerMap.delete(id)) this.dirtyUsageRollup = true
+      }
+
+      if (affectedCount > 0) {
+        if (this.totalRequestBytes < 0) this.totalRequestBytes = 0
+        this.cancelFlushTimer()
+        await this.flushLocked()
+      }
+      const afterStats = this.getStorageStats()
+      return {
+        beforeCount: beforeStats.requestCount,
+        afterCount: afterStats.requestCount,
+        beforeBytes: beforeStats.totalBytes,
+        afterBytes: afterStats.totalBytes,
+        freedBytes: Math.max(0, beforeStats.totalBytes - afterStats.totalBytes),
+        affectedCount,
+        storage: afterStats
+      }
+    })
+  }
+
+  /**
+   * Clears all request details, daily usage rollup, ledger, and message dedupe cache.
+   * NEVER deletes bot profiles, App Secrets, Owner pairing states, or setup state.
+   */
+  async clearHistoryAndStats(): Promise<HistoryMaintenanceStats> {
+    return this.enqueue(async () => {
+      await this.load()
+      const beforeStats = this.getStorageStats()
+      const affectedCount = this.requestsMap.size + this.usageRollupMap.size
+
+      this.requestsMap.clear()
+      this.requestBytes.clear()
+      this.totalRequestBytes = 0
+      this.activeRequestIds.clear()
+      this.postedOrder.clear()
+      this.activeBindingRefs.clear()
+      this.messageRequestKeys.clear()
+      for (let s = 0; s < SHARD_COUNT; s++) {
+        if (this.historyShards[s].size > 0 || this.persistedHistoryShards.has(s)) {
+          this.historyShards[s].clear()
+          this.dirtyHistoryShards.add(s)
+        }
+      }
+      this.dirtyActive = true
+      this.dirtyRequestsRoot = true
+
+      this.usageRollupMap.clear()
+      this.usageLedgerMap.clear()
+      this.dirtyUsageRollup = true
+
+      const dedupeBotsToDelete = Array.from(new Set([...this.dedupeByBot.keys(), ...this.persistedDedupeBots]))
+      for (const botId of dedupeBotsToDelete) {
+        this.dedupeByBot.delete(botId)
+        this.dirtyDedupeBots.delete(botId)
+      }
+      this.totalDedupeCount = 0
+      this.dirtyDedupeRoot = true
+
+      this.cancelFlushTimer()
+      await Promise.allSettled(dedupeBotsToDelete.map((id) => this.storage.delete(this.dedupeBotKey(id))))
+      await this.flushLocked()
+      const afterStats = this.getStorageStats()
+      return {
+        beforeCount: beforeStats.requestCount,
+        afterCount: afterStats.requestCount,
+        beforeBytes: beforeStats.totalBytes,
+        afterBytes: afterStats.totalBytes,
+        freedBytes: Math.max(0, beforeStats.totalBytes - afterStats.totalBytes),
+        affectedCount,
+        storage: afterStats
+      }
     })
   }
 
