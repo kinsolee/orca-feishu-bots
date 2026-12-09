@@ -90,10 +90,13 @@ export function OrcaBotPicker(props: {
         {refreshBtn}
       </Row>
       {selectedBot && platform ? (
-        <Row gap="xs" align="center">
-          <Image src={platform.iconSrc} alt="" size="xs" rounded />
+        <Row gap="sm" align="center">
           <Text size="xs" weight="medium" truncate>{selectedBot.name}</Text>
-          <Text size="xs" muted>{platform.label}</Text>
+          <Box direction="row" gap="xs" align="center" shrink={false}>
+            {/* Image's smallest size is 48px; a 12px box (≈1em of xs text) caps it via max-width. */}
+            <Box width={12} height={12} shrink={false}><Image src={platform.iconSrc} alt="" size="xs" /></Box>
+            <Text size="xs" muted>{platform.label}</Text>
+          </Box>
         </Row>
       ) : null}
       {customMode || isUnknownValue ? (

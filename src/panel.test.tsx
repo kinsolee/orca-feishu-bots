@@ -689,7 +689,7 @@ describe('Feishu Bots declarative panel', () => {
     assert.equal(previewImg?.props.src, 'assets/agents/antigravity.png')
     assert.equal(previewImg?.props.alt, '')
     assert.equal(previewImg?.props.size, 'xs')
-    assert.equal(previewImg?.props.rounded, true)
+    assert.equal(previewImg?.props.rounded, undefined)
     assert.ok(panel.find({ type: 'Text', text: 'Antigravity' }))
 
     const reuseHint = panel.find({
@@ -911,7 +911,7 @@ describe('Feishu Bots declarative panel', () => {
     const img = panel.find({ type: 'Image' })
     assert.equal(img?.props.src, 'assets/agents/default.png')
     assert.equal(img?.props.size, 'xs')
-    assert.equal(img?.props.rounded, true)
+    assert.equal(img?.props.rounded, undefined)
     assert.ok(panel.find({ type: 'Text', text: 'Orca Bot' }))
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
