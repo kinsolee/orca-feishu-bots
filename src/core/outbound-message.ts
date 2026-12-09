@@ -4,6 +4,7 @@ import { open, realpath } from 'node:fs/promises'
 import { basename, extname, isAbsolute, relative, sep } from 'node:path'
 import type { CallbackOutcome } from '../bridge/callback-server'
 import { buildNotifyCard } from '../feishu/cards'
+import { canFallbackReply } from '../feishu/outbound-policy'
 import type { FeishuClient, FeishuReplyResult } from '../feishu/types'
 import type { BridgeRequestRecord } from '../types'
 import { alreadySettledOutcome, authorizeDeliveryTarget, authorizeRecordDelivery, resolveEffectiveOwnerDm, type DeliveryEnv } from './request-flow'
@@ -55,7 +56,7 @@ export async function readAllowedFile(file: string, roots: string[]): Promise<{ 
 }
 
 export async function sendOutboundContent(
-  client: FeishuClient,
+  client: Pick<FeishuClient, 'sendMessage' | 'replyMessage'>,
   target: { chatId: string; messageId?: string; threadId?: string; ownerDm?: BridgeRequestRecord['ownerDm'] },
   content: { msgType: string; content: string },
   uuid: string
@@ -69,7 +70,19 @@ export async function sendOutboundContent(
     })
   } else if (target.messageId) {
     if (!client.replyMessage) throw new Error('Outbound transport unavailable')
-    reply = await client.replyMessage({ messageId: target.messageId, replyInThread: Boolean(target.threadId), ...content, uuid })
+    try {
+      reply = await client.replyMessage({ messageId: target.messageId, replyInThread: Boolean(target.threadId), ...content, uuid })
+    } catch (error) {
+      if (!canFallbackReply(error)) throw error
+      try {
+        if (!target.threadId) throw error
+        reply = await client.replyMessage({ messageId: target.messageId, replyInThread: false, ...content, uuid: `${uuid.slice(0, 43)}-plain` })
+      } catch (fallbackError) {
+        if (!canFallbackReply(fallbackError)) throw fallbackError
+        if (!client.sendMessage) throw new Error('Outbound transport unavailable')
+        reply = await client.sendMessage({ target: { receiveIdType: 'chat_id', receiveId: target.chatId }, ...content, uuid: `${uuid.slice(0, 43)}-direct` })
+      }
+    }
   } else {
     if (!client.sendMessage) throw new Error('Outbound transport unavailable')
     reply = await client.sendMessage({ target: { receiveIdType: 'chat_id', receiveId: target.chatId }, ...content, uuid })
@@ -124,7 +137,8 @@ export async function deliverOutboundMessage(env: DeliveryEnv, input: OutboundMe
     if (file) {
       if (!client.uploadMessageFile) throw new Error('File upload transport unavailable')
       const key = await client.uploadMessageFile(file)
-      content = { msgType: file.image ? 'image' : 'file', content: JSON.stringify(file.image ? { image_key: key } : { file_key: key }) }
+      const extension = extname(file.name).toLowerCase()
+      content = { msgType: file.image ? 'image' : extension === '.mp4' ? 'media' : extension === '.opus' ? 'audio' : 'file', content: JSON.stringify(file.image ? { image_key: key } : { file_key: key }) }
     }
     authorized = authorize()
     if (file && JSON.stringify(authorized.bot.allowedFileRoots ?? []) !== fileRoots) throw new Error('Allowed file roots changed during upload')
@@ -142,7 +156,6 @@ export async function deliverFinalText(
   ownerDm: BridgeRequestRecord['ownerDm'], text: string, uuid: string, card: Record<string, unknown>
 ) {
   try {
-    if (!env.getBot(record.botId)?.enableOutboundMessages) throw new Error('Outbound messages are disabled for this bot')
     const reply = await sendOutboundContent(client, { chatId: record.chatId, messageId: record.messageId, threadId: record.threadId, ownerDm }, { msgType: 'text', content: JSON.stringify({ text }) }, uuid)
     if (record.progressMessageId && (!ownerDm || record.ownerDm)) {
       await client.patchCard(record.progressMessageId, card).catch((err) => env.log(`text completion card update failed: ${errText(err)}`))

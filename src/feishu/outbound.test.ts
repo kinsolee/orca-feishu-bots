@@ -1,5 +1,7 @@
 import { assert, describe, test } from 'orca/testing'
+import { sendOutboundContent } from '../core/outbound-message'
 import { FeishuOpenApiClient } from './openapi'
+import { retryOutboundRequest } from './outbound-policy'
 
 describe('Outbound Feishu OpenAPI', () => {
   test('uploads multipart files/images and sends typed messages with stable UUIDs', async () => {
@@ -32,7 +34,11 @@ describe('Outbound Feishu OpenAPI', () => {
     assert.equal(imageForm.get('image_type'), 'message')
     assert.ok(imageForm.get('image') instanceof Blob)
     assert.equal(imageForm.has('file_type'), false)
-    for (const msgType of ['text', 'interactive', 'file', 'image']) {
+    for (const extension of ['mp4', 'opus']) {
+      await client.uploadMessageFile({ name: `media.${extension}`, bytes, image: false })
+      assert.equal((calls[calls.length - 1].init!.body as FormData).get('file_type'), extension)
+    }
+    for (const msgType of ['text', 'interactive', 'file', 'image', 'media', 'audio']) {
       const result = await client.replyMessage({ messageId: 'om_source', msgType, content: '{}', replyInThread: true, uuid: `uuid-${msgType}` })
       assert.equal(result.messageId, 'om_result')
       assert.equal(result.repliedInThread, true)
@@ -43,6 +49,71 @@ describe('Outbound Feishu OpenAPI', () => {
     await client.sendMessage({ target: { receiveIdType: 'chat_id', receiveId: 'oc_group' }, msgType: 'text', content: '{"text":"hello"}', uuid: 'uuid-send' })
     assert.ok(calls[calls.length - 1].url.endsWith('/messages?receive_id_type=chat_id'))
     assert.equal(JSON.parse(calls[calls.length - 1].init!.body as string).receive_id, 'oc_group')
+  })
+
+  test('only explicit rate limits retry with bounded backoff', async () => {
+    const delays: number[] = []
+    let attempts = 0
+    const rateLimit = Object.assign(new Error('rate limited'), { feishuCode: 230020, feishuStatus: 400 })
+    const wait = async (milliseconds: number) => { delays.push(milliseconds) }
+    assert.equal(await retryOutboundRequest(async () => {
+      attempts++
+      if (attempts < 3) throw rateLimit
+      return 'sent'
+    }, wait), 'sent')
+    assert.deepEqual(delays, [500, 1000])
+    attempts = 0
+    await assert.rejects(() => retryOutboundRequest(async () => { attempts++; throw rateLimit }, wait), /rate limited/)
+    assert.equal(attempts, 3)
+    for (const error of [new Error('timeout'), Object.assign(new Error('server'), { feishuCode: 230020, feishuStatus: 503 }), Object.assign(new Error('rejected'), { feishuCode: 230011, feishuStatus: 400 })]) {
+      attempts = 0
+      await assert.rejects(() => retryOutboundRequest(async () => { attempts++; throw error }, wait))
+      assert.equal(attempts, 1)
+    }
+  })
+
+  test('rate limited send and reply retain the same payload and UUID', async () => {
+    const calls: string[] = []
+    const client = new FeishuOpenApiClient({
+      appId: 'cli_test', appSecret: 'test', domain: 'https://open.feishu.cn',
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes('/tenant_access_token/')) return new Response(JSON.stringify({ code: 0, tenant_access_token: 'token', expire: 7200 }))
+        calls.push(init!.body as string)
+        return new Response(JSON.stringify(calls.length % 2 ? { code: 230020 } : { code: 0, data: { message_id: 'sent' } }))
+      }) as typeof fetch
+    })
+    await client.sendMessage({ target: { receiveIdType: 'chat_id', receiveId: 'chat' }, msgType: 'text', content: '{}', uuid: 'send-stable' })
+    await client.replyMessage({ messageId: 'source', replyInThread: true, msgType: 'text', content: '{}', uuid: 'reply-stable' })
+    assert.equal(calls.length, 4)
+    assert.equal(calls[0], calls[1])
+    assert.equal(calls[2], calls[3])
+  })
+
+  test('HTTP reply rejection falls back but HTTP server failure never resends', async () => {
+    for (const status of [400, 503]) {
+      const calls: Array<{ url: string; body: Record<string, unknown> }> = []
+      const client = new FeishuOpenApiClient({
+        appId: 'cli_test', appSecret: 'test', domain: 'https://open.feishu.cn',
+        fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          if (url.includes('/tenant_access_token/')) return new Response(JSON.stringify({ code: 0, tenant_access_token: 'token', expire: 7200 }))
+          calls.push({ url, body: JSON.parse(init!.body as string) })
+          return url.endsWith('/reply')
+            ? new Response(JSON.stringify({ code: calls.length === 1 ? 230071 : 230011 }), { status })
+            : new Response(JSON.stringify({ code: 0, data: { message_id: 'direct' } }))
+        }) as typeof fetch
+      })
+      const send = () => sendOutboundContent(client, { chatId: 'chat', messageId: 'source', threadId: 'thread' }, { msgType: 'text', content: '{}' }, 'uuid')
+      if (status === 503) {
+        await assert.rejects(send, /HTTP 503/)
+        assert.equal(calls.length, 1)
+      } else {
+        assert.equal((await send()).messageId, 'direct')
+        assert.equal(calls.length, 3)
+        assert.deepEqual(calls.map((call) => call.body.reply_in_thread), [true, false, undefined])
+        assert.equal(calls[2].body.receive_id, 'chat')
+      }
+    }
   })
 
   test('missing keys/IDs fail closed and uncertain reply errors never fall back', async () => {

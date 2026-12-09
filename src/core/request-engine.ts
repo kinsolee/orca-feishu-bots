@@ -927,7 +927,7 @@ export class RequestEngine {
     const existing = this.env.store.getRequest(requestId)
     if (!existing || existing.kind === 'notify') return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }
     const details = detail(existing)
-    if (details.finalReplyType && !this.env.store.getBot(existing.botId)?.enableOutboundMessages) return { ok: false, code: 'forbidden', message: 'Outbound messages are disabled for this bot' }
+    if (!this.env.store.getBot(existing.botId)?.enableOutboundMessages) details.finalReplyType = undefined
     if (existing.outcome === 'timeout' && outcome !== 'timeout' && !existing.deliveredLate) {
       return deliverLateResult(this.deliveryEnv(), this.lateDeliveries, existing, outcome, details)
     }

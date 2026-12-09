@@ -222,7 +222,6 @@ describe('Outbound messages', () => {
       const { requestId } = await manager.handleIncomingMessage(bot.id, incoming)
       assert.ok(requestId)
       assert.equal((await manager.handleBotMessage({ requestId, type: 'text', text: '地址' })).code, 'forbidden')
-      assert.equal((await manager.handleBotComplete({ requestId, answer: '关闭时拒绝', type: 'text' })).code, 'forbidden')
       assert.equal(store.getRequest(requestId!)?.outcome, undefined)
       await manager.updateBot({ botId: bot.id, enableOutboundMessages: true })
       const first = await manager.handleBotMessage({ requestId, type: 'text', text: '地址：台北' })
@@ -243,6 +242,63 @@ describe('Outbound messages', () => {
       assert.equal(client.outbound[20].msgType, 'text')
       assert.equal(store.getRequest(requestId!)?.finalReplyType, 'text')
       assert.equal((await manager.handleBotMessage({ requestId, type: 'md', text: '太晚' })).code, 'already_settled')
+    } finally { await manager.dispose() }
+  })
+
+  test('disabled bots settle done text as cards even when another bot enables the shared schema', async () => {
+    const { manager, store, client, bot, advance } = await setupOutbound()
+    try {
+      const enabled = await manager.createBot({ name: 'Enabled', appId: 'cli_other', appSecret: 'sec_other', targetBot: 'Other', webhookUrl: 'https://hooks.local/other' })
+      await manager.updateBot({ botId: enabled.id, enableOutboundMessages: true })
+      const ordinary = await manager.handleIncomingMessage(bot.id, makeMsg())
+      const before = client.patches.length + client.replies.length
+      assert.equal((await manager.handleBotComplete({ requestId: ordinary.requestId!, answer: '卡片完成', type: 'text' })).ok, true)
+      assert.equal(store.getRequest(ordinary.requestId!)?.status, 'posted')
+      assert.equal(store.getRequest(ordinary.requestId!)?.finalReplyType, undefined)
+      assert.equal(client.patches.length + client.replies.length, before + 1)
+      const timed = await manager.handleIncomingMessage(bot.id, makeMsg())
+      advance()
+      await manager.sweepTimeouts()
+      assert.equal((await manager.handleBotComplete({ requestId: timed.requestId!, answer: '迟到卡片', type: 'text' })).ok, true)
+      assert.equal(store.getRequest(timed.requestId!)?.deliveredLate, true)
+      assert.equal(store.getRequest(timed.requestId!)?.finalReplyType, undefined)
+      const pending = await manager.handleIncomingMessage(bot.id, makeMsg())
+      await store.updateRequest(pending.requestId!, (record) => ({ ...record, outcome: 'completed', finalAnswer: '恢复卡片', finalReplyType: 'text' }))
+      await manager.flushPendingDeliveries(bot.id)
+      assert.equal(store.getRequest(pending.requestId!)?.status, 'posted')
+      assert.equal(client.outbound.length, 0)
+    } finally { await manager.dispose() }
+  })
+
+  test('mp4 and opus uploads send media and audio messages', async () => {
+    const { manager, client, bot } = await setupOutbound()
+    const root = await mkdtemp(join(tmpdir(), 'feishu-media-'))
+    try {
+      await manager.updateBot({ botId: bot.id, enableOutboundMessages: true, allowedFileRoots: [root] })
+      const { requestId } = await manager.handleIncomingMessage(bot.id, makeMsg())
+      for (const [filename, msgType] of [['clip.MP4', 'media'], ['voice.opus', 'audio']]) {
+        await writeFile(join(root, filename), 'media fixture', 'utf8')
+        assert.equal((await manager.handleBotMessage({ requestId, type: 'file', file: join(root, filename) })).ok, true)
+        assert.equal(client.outbound[client.outbound.length - 1].msgType, msgType)
+        assert.deepEqual(JSON.parse(client.outbound[client.outbound.length - 1].content), { file_key: 'file_uploaded' })
+      }
+    } finally { await manager.dispose(); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('done text completes by direct message when its reply anchor was revoked', async () => {
+    const { manager, store, client, bot } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, enableOutboundMessages: true })
+      const { requestId } = await manager.handleIncomingMessage(bot.id, makeMsg())
+      client.replyMessage = async (params) => {
+        client.outbound.push(params)
+        throw Object.assign(new Error('anchor revoked'), { feishuCode: 230011, feishuStatus: 400 })
+      }
+      assert.equal((await manager.handleBotComplete({ requestId: requestId!, answer: '完成正文', type: 'text' })).ok, true)
+      assert.equal(store.getRequest(requestId!)?.status, 'posted')
+      assert.equal(client.outbound.length, 2)
+      assert.equal(client.outbound[1].target?.receiveId, 'oc_dm_1')
+      assert.deepEqual(JSON.parse(client.outbound[1].content), { text: '完成正文' })
     } finally { await manager.dispose() }
   })
 

@@ -234,7 +234,7 @@ export async function deliverTerminalCard(env: DeliveryEnv, staged: BridgeReques
     { stage: outcome, progressHistory: staged.progressHistory, finalAnswer: staged.finalAnswer, errorMessage: staged.errorMessage },
     effectiveOwnerDm
   )
-  const sent = staged.finalReplyType === 'text' && outcome === 'completed'
+  const sent = staged.finalReplyType === 'text' && outcome === 'completed' && auth.bot.enableOutboundMessages
     ? await deliverFinalText(env, client, staged, effectiveOwnerDm, staged.finalAnswer ?? '', `${staged.requestId}-${outcome}`, card)
     : await deliverCardPatchOrNew({
     env, client, record: staged, effectiveOwnerDm,
@@ -281,7 +281,7 @@ export async function deliverLateResult(
 
   lateDeliveries.add(requestId)
   try {
-    const sent = detail.finalReplyType === 'text' && outcome === 'completed'
+    const sent = detail.finalReplyType === 'text' && outcome === 'completed' && auth.bot.enableOutboundMessages
       ? await deliverFinalText(env, client, existing, effectiveOwnerDm, detail.finalAnswer ?? '', `${requestId}-late`, buildRecordCard(existing, auth.bot, base, effectiveOwnerDm))
       : await deliverCardPatchOrNew({
       env, client, record: existing, effectiveOwnerDm,

@@ -3,6 +3,7 @@
 import { errText, redactSecrets, unrefTimer } from '../core/utils'
 import type { BotInfoStatus } from '../types'
 import { parseRawMessageItems } from './context'
+import { retryOutboundRequest } from './outbound-policy'
 import {
   BOT_INFO_TIMEOUT_MS,
   FEISHU_HTTP_TIMEOUT_MS,
@@ -121,8 +122,9 @@ export class FeishuOpenApiClient {
         continue
       }
       if (!res.ok || typeof body?.code !== 'number' || body.code !== 0) {
-        const err = new Error(`Feishu API ${method} ${path} failed (HTTP ${res.status}, code=${body?.code}): ${body?.msg ?? 'unknown'}`) as Error & { feishuCode?: number }
+        const err = new Error(`Feishu API ${method} ${path} failed (HTTP ${res.status}, code=${body?.code}): ${body?.msg ?? 'unknown'}`) as Error & { feishuCode?: number; feishuStatus?: number }
         err.feishuCode = body?.code
+        err.feishuStatus = res.status
         throw err
       }
       return (body.data ?? body) as T
@@ -189,17 +191,17 @@ export class FeishuOpenApiClient {
   }
 
   async sendMessage(p: { target: FeishuReceiveTarget; msgType: string; content: string; uuid: string }): Promise<FeishuReplyResult> {
-    const data = await this.apiRequest<{ message_id?: string }>('POST', `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(p.target.receiveIdType)}`, {
+    const data = await retryOutboundRequest(() => this.apiRequest<{ message_id?: string }>('POST', `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(p.target.receiveIdType)}`, {
       receive_id: p.target.receiveId, msg_type: p.msgType, content: p.content, uuid: p.uuid
-    })
+    }))
     if (!data.message_id) throw new Error('Feishu message create returned no message_id')
     return { messageId: data.message_id, repliedInThread: false }
   }
 
   async replyMessage(p: { messageId: string; msgType: string; content: string; replyInThread: boolean; uuid: string }): Promise<FeishuReplyResult> {
-    const data = await this.apiRequest<{ message_id?: string; thread_id?: string }>('POST', `/open-apis/im/v1/messages/${encodeURIComponent(p.messageId)}/reply`, {
+    const data = await retryOutboundRequest(() => this.apiRequest<{ message_id?: string; thread_id?: string }>('POST', `/open-apis/im/v1/messages/${encodeURIComponent(p.messageId)}/reply`, {
       msg_type: p.msgType, content: p.content, reply_in_thread: p.replyInThread, uuid: p.uuid
-    })
+    }))
     if (!data.message_id) throw new Error('Feishu reply returned no message_id')
     return { messageId: data.message_id, threadId: data.thread_id, repliedInThread: p.replyInThread }
   }
