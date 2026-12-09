@@ -136,6 +136,25 @@ orca bot tools add "bun '$HOME/.orca-feishu-bots/mcp-bridge.ts'" \
 | `feishu(op="ctx", id)` | 按需拉取 `> 300 runes` 长引用/长转发的清洗后安全全文 |
 | `feishu(op="notify", ck, t)` | 异步主动向已授权会话推送新卡片消息（兼容 `feishu_bots_notify`） |
 
+#### 可选：纯文字、卡片和文件消息
+
+在机器人详情的「编辑 → 高级选项」打开「允许 msg 消息及纯文字最终答复」。每个机器人默认关闭；全部关闭时，`tools/list` 与原有工具行为保持不变。开启后若客户端缓存了工具列表，请刷新 MCP 连接。旧四工具列表模式仍保持原样。
+
+```text
+feishu(op="msg", id="<request_id>", ty="text", t="地址：台北市……")
+feishu(op="msg", id="<request_id>", ty="text", t="单号：123456789")
+feishu(op="msg", id="<request_id>", t="**补充说明**")
+feishu(op="msg", id="<request_id>", ty="file", f="/Volumes/cases/文书.pdf")
+feishu(op="msg", ck="<conversation_key>", ty="text", t="进度已更新")
+feishu(op="done", id="<request_id>", ty="text", t="已发送完成")
+```
+
+`msg` 一次发一条，成功返回 `message_id`；`id` 和 `ck` 必须且只能选一个。`id` 回复在原消息下，`ck` 沿用主动通知的 Owner 配对、同一应用及群白名单检查和群回复模式。`ty` 默认 `md`（卡片），`text` 发可整条复制的纯文字，`file` 上传后发文件；按文件扩展名识别的图片走图片上传及 `image` 消息。`done` 可选 `ty="text"`，省略时仍使用原来的卡片答复。
+
+文件需要在同一编辑页配置「允许发送文件的根目录」，每行一个绝对路径，可配置多个；默认空列表禁止发送文件。插件先解析文件及根目录的真实路径，再检查目录归属，拒绝 `..` 或符号链接逃逸、空文件、非普通文件及超过 30 MiB 的文件。飞书仍会校验文件格式、图片大小及应用已有的上传权限；插件不会自动新增权限。
+
+同一请求的 `msg` 最多尝试发送 20 条，额度在上传或发送前持久化；上传或发送失败、不确定结果也占额度，避免自动重试造成重复。请求 `done`、`fail` 或超时后不再接受 `msg(id=...)`；超时后的 `done` 仍沿用原有的一次性迟到结果规则。发送结果不确定时应先核对飞书消息，再决定是否重新调用。
+
 ### 3. 创建 Bot 的 Webhook Automation 并粘贴 URL
 
 ```bash

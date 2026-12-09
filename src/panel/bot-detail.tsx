@@ -136,6 +136,8 @@ export function BotEditForm(props: {
 
       <Collapsible title="高级选项（群策略・会话模式・快路由）" defaultOpen={false}>
         <Stack gap="sm">
+          <Switch label="允许 msg 消息及纯文字最终答复（默认关闭）" checked={draft.enableOutboundMessages === true} onChange={(v) => updateEditDraft((d) => ({ ...d, enableOutboundMessages: v }))} />
+          <Textarea label="允许发送文件的根目录（绝对路径，每行一个；留空禁止文件）" value={(draft.allowedFileRoots ?? []).join('\n')} rows={3} onChange={(v) => updateEditDraft((d) => ({ ...d, allowedFileRoots: v.split('\n').map((root) => root.trim()).filter(Boolean) }))} />
           <Select
             label="群聊回复模式"
             value={draft.groupReplyMode}

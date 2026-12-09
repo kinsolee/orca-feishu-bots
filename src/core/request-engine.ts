@@ -2,6 +2,7 @@
 // Bot progress/complete/fail/notify callbacks, timeout sweeping, and reconnect delivery flush.
 import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
+import { deliverOutboundMessage, type OutboundMessageInput } from './outbound-message'
 import { buildLocalCommandCard, buildNoticeCard } from '../feishu/cards'
 import { buildMessageContext, CONTEXT_LIMITS, preparePromptWithContext } from '../feishu/context'
 import type { FeishuClient, FeishuIncomingMessage, FeishuReplyResult } from '../feishu/types'
@@ -392,6 +393,7 @@ export class RequestEngine {
   async handleBotComplete(input: {
     requestId: string
     answer: string
+    type?: 'text'
     relayTo?: unknown
     relayPrompt?: string
   }): Promise<CallbackOutcome> {
@@ -406,7 +408,7 @@ export class RequestEngine {
       return rootRec?.promptText || beforeSettle.promptText
     })()
 
-    const outcome = await this.transitionTerminal(input.requestId, 'completed', () => ({ finalAnswer: input.answer }))
+    const outcome = await this.transitionTerminal(input.requestId, 'completed', () => ({ finalAnswer: input.answer, finalReplyType: input.type }))
     if (!outcome.ok || input.relayTo === undefined) return outcome
 
     const settled = this.env.store.getRequest(input.requestId)
@@ -744,6 +746,12 @@ export class RequestEngine {
   handleBotNotify = (input: { conversationKey: string; text: string }): Promise<CallbackOutcome> =>
     deliverBotNotify(this.deliveryEnv(), input)
 
+  async handleBotMessage(input: OutboundMessageInput): Promise<CallbackOutcome> {
+    await this.env.store.load()
+    const deliver = () => deliverOutboundMessage(this.deliveryEnv(), input)
+    return input.requestId ? this.withRequestLock(input.requestId, deliver) : deliver()
+  }
+
   async handleBotContext(input: { requestId: string }): Promise<CallbackOutcome> {
     await this.env.store.load()
     const req = this.env.store.getRequest(input.requestId)
@@ -907,25 +915,27 @@ export class RequestEngine {
 
   private transitionTerminal(
     requestId: string, outcome: 'completed' | 'failed' | 'timeout',
-    detail: (existing: BridgeRequestRecord) => { finalAnswer?: string; errorMessage?: string }
+    detail: (existing: BridgeRequestRecord) => { finalAnswer?: string; finalReplyType?: 'text'; errorMessage?: string }
   ): Promise<CallbackOutcome> {
     return this.withRequestLock(requestId, () => this.transitionTerminalLocked(requestId, outcome, detail))
   }
 
   private async transitionTerminalLocked(
     requestId: string, outcome: 'completed' | 'failed' | 'timeout',
-    detail: (existing: BridgeRequestRecord) => { finalAnswer?: string; errorMessage?: string }
+    detail: (existing: BridgeRequestRecord) => { finalAnswer?: string; finalReplyType?: 'text'; errorMessage?: string }
   ): Promise<CallbackOutcome> {
     const existing = this.env.store.getRequest(requestId)
     if (!existing || existing.kind === 'notify') return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }
+    const details = detail(existing)
+    if (details.finalReplyType && !this.env.store.getBot(existing.botId)?.enableOutboundMessages) return { ok: false, code: 'forbidden', message: 'Outbound messages are disabled for this bot' }
     if (existing.outcome === 'timeout' && outcome !== 'timeout' && !existing.deliveredLate) {
-      return deliverLateResult(this.deliveryEnv(), this.lateDeliveries, existing, outcome, detail(existing))
+      return deliverLateResult(this.deliveryEnv(), this.lateDeliveries, existing, outcome, details)
     }
     if (existing.status === 'posted' || existing.outcome) return alreadySettledOutcome(existing)
 
-    const completedAt = this.env.now(), { finalAnswer, errorMessage } = detail(existing)
+    const completedAt = this.env.now(), { finalAnswer, finalReplyType, errorMessage } = details
     const staged = await this.env.store.updateRequest(requestId, (cur) => ({
-      ...cur, status: outcome, outcome, finalAnswer: finalAnswer ?? cur.finalAnswer,
+      ...cur, status: outcome, outcome, finalAnswer: finalAnswer ?? cur.finalAnswer, finalReplyType,
       errorMessage: errorMessage ?? cur.errorMessage, completedAt, updatedAt: completedAt
     }))
     if (!staged) return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }

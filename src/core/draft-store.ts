@@ -49,6 +49,8 @@ export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftS
       fastWebhookUrl: str(raw.editDraft.fastWebhookUrl, 4096), clearFastWebhook: Boolean(raw.editDraft.clearFastWebhook),
       botRoutes: str(raw.editDraft.botRoutes),
       clearBotRoutes: Boolean(raw.editDraft.clearBotRoutes), allowedChatIds: str(raw.editDraft.allowedChatIds),
+      enableOutboundMessages: raw.editDraft.enableOutboundMessages === true,
+      allowedFileRoots: Array.isArray(raw.editDraft.allowedFileRoots) ? raw.editDraft.allowedFileRoots.filter((root): root is string => typeof root === 'string') : [],
       allowGroupPrefixWithoutMention: Boolean(raw.editDraft.allowGroupPrefixWithoutMention),
       groupReplyMode: raw.editDraft.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
       sessionMode: raw.editDraft.sessionMode === 'new' ? 'new' : DEFAULT_SESSION_MODE,

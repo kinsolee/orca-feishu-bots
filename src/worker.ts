@@ -149,10 +149,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (callbackServer) { await callbackServer.stop().catch(() => undefined); callbackServer = null }
     const server = new LocalCallbackServer({
       port, runtimeFilePath: resolveRuntimeFilePath(),
+      outboundMessagesEnabled: () => store.listBots().some((bot) => bot.enableOutboundMessages === true),
       handlers: {
         onProgress: (i) => manager.handleBotProgress(i), onComplete: (i) => manager.handleBotComplete(i),
         onFail: (i) => manager.handleBotFail(i), onNotify: (i) => manager.handleBotNotify(i),
-        onContext: (i) => manager.handleBotContext(i)
+        onContext: (i) => manager.handleBotContext(i), onMessage: (i) => manager.handleBotMessage(i)
       },
       onActivity: () => void store.recordMcpSeen(now()).then(() => manager.emitSnapshot()).catch(() => undefined),
       log

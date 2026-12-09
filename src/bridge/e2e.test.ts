@@ -4,7 +4,58 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, describe, test } from 'orca/testing'
-import { COMPACT_MCP_TOOLS, LEGACY_MCP_TOOLS, LocalCallbackServer } from './callback-server'
+import { COMPACT_MCP_TOOLS, LEGACY_MCP_TOOLS, OUTBOUND_MCP_TOOLS, getMcpTools, LocalCallbackServer } from './callback-server'
+
+describe('Outbound compact MCP compatibility', () => {
+  test('default-off lists the exact upstream tools, toggles dynamically and validates msg parameters', async () => {
+    assert.ok(JSON.stringify(OUTBOUND_MCP_TOOLS).length <= 500)
+    let enabled = false
+    const messages: unknown[] = []
+    const completions: Array<{ type?: 'text' }> = []
+    const server = new LocalCallbackServer({
+      port: 0, runtimeFilePath: null, legacyTools: false,
+      outboundMessagesEnabled: () => enabled,
+      handlers: {
+        onProgress: async () => ({ ok: true }),
+        onComplete: async (input) => { completions.push(input); return { ok: true } },
+        onFail: async () => ({ ok: true }),
+        onNotify: async () => ({ ok: true }),
+        onMessage: async (input) => { messages.push(input); return { ok: true, message_id: 'om_sent' } }
+      }
+    })
+    try {
+      const started = await server.start()
+      const rpc = async (method: string, params?: Record<string, unknown>) => {
+        const response = await fetch(`${started.callbackUrl}/mcp`, {
+          method: 'POST', headers: { Authorization: `Bearer ${started.token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+        })
+        return (await response.json() as { result: { tools?: unknown; isError?: boolean; content?: Array<{ text: string }> } }).result
+      }
+      const call = (args: Record<string, unknown>) => rpc('tools/call', { name: 'feishu', arguments: args })
+      assert.deepEqual((await rpc('tools/list')).tools, COMPACT_MCP_TOOLS)
+      assert.equal((await call({ op: 'msg', id: 'req', t: 'text' })).isError, true)
+      await call({ op: 'done', id: 'req', t: 'answer', ty: 'text' })
+      assert.equal(completions[0].type, undefined)
+      enabled = true
+      assert.deepEqual((await rpc('tools/list')).tools, OUTBOUND_MCP_TOOLS)
+      assert.deepEqual(getMcpTools(true, true), LEGACY_MCP_TOOLS)
+      const sent = await call({ op: 'msg', ck: 'conv', t: '**md**' })
+      assert.equal(JSON.parse(sent.content![0].text).message_id, 'om_sent')
+      assert.deepEqual(messages[0], { requestId: undefined, conversationKey: 'conv', type: 'md', text: '**md**', file: undefined })
+      for (const args of [{}, { id: 'r', ck: 'c', t: 'x' }, { id: 'r', ty: 'unknown', t: 'x' }, { id: 'r', ty: 'text', t: '' }, { id: 'r', ty: 'file' }, { id: 5, t: 'x' }]) {
+        assert.equal((await call({ op: 'msg', ...args })).isError, true)
+      }
+      assert.equal(messages.length, 1)
+      await call({ op: 'done', id: 'req', t: 'answer', ty: 'text' })
+      assert.equal(completions[1].type, 'text')
+      enabled = false
+      assert.deepEqual((await rpc('tools/list')).tools, COMPACT_MCP_TOOLS)
+      assert.equal((await call({ op: 'msg', ck: 'conv', t: 'blocked' })).isError, true)
+      assert.equal(messages.length, 1)
+    } finally { await server.stop() }
+  })
+})
 
 function runMcpLines(
   lines: Record<string, unknown>[],

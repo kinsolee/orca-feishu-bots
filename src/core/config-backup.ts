@@ -1,5 +1,6 @@
 // Versioned JSON config backup export & strict import validation.
 // NEVER reads, accepts, or serializes `appSecret` (secrets stay strictly in OS vault `secrets:own`).
+import { normalizeFileRoots } from './outbound-message'
 import {
   CONFIG_BACKUP_SCHEMA_VERSION,
   DEFAULT_SESSION_MODE,
@@ -83,6 +84,8 @@ export function buildConfigBackup(
         ...(bot.fastWebhookUrl?.trim() ? { fastWebhookUrl: bot.fastWebhookUrl.trim() } : {}),
         botRoutes: parseExtraBotRoutes(bot.botRoutes).map(({ name, webhookUrl }) => ({ name, webhookUrl })),
         allowedGroups: parseAllowedChatIds(bot.allowedChatIds),
+        enableOutboundMessages: bot.enableOutboundMessages === true,
+        allowedFileRoots: [...(bot.allowedFileRoots ?? [])],
         allowGroupPrefixWithoutMention: Boolean(bot.allowGroupPrefixWithoutMention),
         groupReplyMode: bot.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
         sessionMode: bot.sessionMode === 'new' ? 'new' : DEFAULT_SESSION_MODE,
@@ -236,6 +239,8 @@ export function parseAndValidateConfigBackup(rawJson: string): ValidatedConfigBa
       webhookUrl: httpUrl(rawBot.webhookUrl, `${p}的 webhookUrl`, false),
       ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes, allowedChatIds,
+      enableOutboundMessages: optBool(rawBot.enableOutboundMessages, `${p}的 enableOutboundMessages`, false),
+      allowedFileRoots: normalizeFileRoots(rawBot.allowedFileRoots ?? []),
       allowGroupPrefixWithoutMention: optBool(rawBot.allowGroupPrefixWithoutMention, `${p}的 allowGroupPrefixWithoutMention`, false),
       groupReplyMode: (mode ?? 'in-place') as GroupReplyMode,
       sessionMode: (sessionMode ?? DEFAULT_SESSION_MODE) as BotSessionMode,

@@ -59,6 +59,8 @@ export interface BotCoreFields {
   fastWebhookUrl?: string
   botRoutes: string
   allowedChatIds: string
+  enableOutboundMessages?: boolean
+  allowedFileRoots?: string[]
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode
   sessionMode?: BotSessionMode
@@ -338,6 +340,8 @@ export interface BridgeRequestRecord {
   ownerDm?: { chatId?: string; openId: string }
   progressHistory: ProgressEntry[]
   finalAnswer?: string
+  finalReplyType?: 'text'
+  outboundMessageCount?: number
   errorMessage?: string
   deliveryError?: string
   deliveryBlocked?: boolean

@@ -7,6 +7,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { errText, isPlainObject } from '../core/utils'
+import type { OutboundMessageInput } from '../core/outbound-message'
 
 export interface RelayCallbackResult {
   ok: boolean
@@ -30,15 +31,17 @@ export interface CallbackOutcome {
   notify_id?: string
   request_id?: string
   context?: string
+  message_id?: string
   relay?: RelayCallbackResult
 }
 
 export interface CallbackHandlers {
   onProgress(input: { requestId: string; text: string; stage?: string }): Promise<CallbackOutcome>
-  onComplete(input: { requestId: string; answer: string; relayTo?: unknown; relayPrompt?: string }): Promise<CallbackOutcome>
+  onComplete(input: { requestId: string; answer: string; type?: 'text'; relayTo?: unknown; relayPrompt?: string }): Promise<CallbackOutcome>
   onFail(input: { requestId: string; error: string }): Promise<CallbackOutcome>
   onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
   onContext?(input: { requestId: string }): Promise<CallbackOutcome>
+  onMessage?(input: OutboundMessageInput): Promise<CallbackOutcome>
 }
 
 export interface CallbackServerOptions {
@@ -46,6 +49,7 @@ export interface CallbackServerOptions {
   token?: string
   runtimeFilePath?: string | null
   legacyTools?: boolean
+  outboundMessagesEnabled?: () => boolean
   handlers: CallbackHandlers
   log?: (msg: string) => void
   onActivity?: () => void
@@ -53,7 +57,7 @@ export interface CallbackServerOptions {
 
 export interface CallbackRuntimeDescriptor { callbackUrl: string; token: string; pid: number; updatedAt: number }
 
-type CallbackKind = 'progress' | 'complete' | 'fail' | 'notify' | 'context'
+type CallbackKind = 'progress' | 'complete' | 'fail' | 'notify' | 'context' | 'message'
 const MAX_BODY_BYTES = 1024 * 1024
 const STATUS_BY_CODE: Record<NonNullable<CallbackOutcome['code']>, number> = {
   not_found: 404, already_settled: 409, forbidden: 403, unavailable: 503, delivery_failed: 502, invalid_params: 400
@@ -99,6 +103,20 @@ export const COMPACT_MCP_TOOLS = [
   }
 ] as const
 
+export const OUTBOUND_MCP_TOOLS = [{
+  ...COMPACT_MCP_TOOLS[0],
+  description: 'done/fail/prog/ctx(id,t?,st?,to?,msg?)|notify(ck,t)|msg(id|ck,ty=text|md|file,t?,f?);done ty=text',
+  inputSchema: {
+    ...COMPACT_MCP_TOOLS[0].inputSchema,
+    properties: {
+      ...COMPACT_MCP_TOOLS[0].inputSchema.properties,
+      op: { type: 'string', enum: ['done', 'fail', 'prog', 'notify', 'ctx', 'msg'] },
+      ty: { type: 'string', enum: ['text', 'md', 'file'] },
+      f: { type: 'string' }
+    }
+  }
+}]
+
 const LEGACY_TOOL_SPECS = [
   ['feishu_bots_report_progress', 'Report an interim progress update to the Feishu card bound to `request_id`.', {
     request_id: 'Opaque request_id from the Feishu webhook payload.',
@@ -132,8 +150,8 @@ export const LEGACY_MCP_TOOLS = LEGACY_TOOL_SPECS.map(([name, description, props
 }))
 
 export const MCP_TOOLS = COMPACT_MCP_TOOLS
-export const getMcpTools = (legacy = process.env.ORCA_FEISHU_LEGACY_TOOLS === '1') =>
-  legacy ? LEGACY_MCP_TOOLS : COMPACT_MCP_TOOLS
+export const getMcpTools = (legacy = process.env.ORCA_FEISHU_LEGACY_TOOLS === '1', outbound = false) =>
+  legacy ? LEGACY_MCP_TOOLS : outbound ? OUTBOUND_MCP_TOOLS : COMPACT_MCP_TOOLS
 
 let cachedVersion: Promise<string> | null = null
 const getPackageVersion = (): Promise<string> =>
@@ -209,6 +227,7 @@ export class LocalCallbackServer {
   private readonly handlers: CallbackHandlers
   private readonly log: (msg: string) => void
   private readonly onActivity: () => void
+  private readonly outboundMessagesEnabled: () => boolean
   private server: Server | null = null
   private callbackUrl: string | null = null
 
@@ -220,6 +239,7 @@ export class LocalCallbackServer {
     this.handlers = options.handlers
     this.log = options.log ?? (() => undefined)
     this.onActivity = options.onActivity ?? (() => undefined)
+    this.outboundMessagesEnabled = options.outboundMessagesEnabled ?? (() => false)
   }
 
   getCallbackUrl = (): string | null => this.callbackUrl
@@ -281,6 +301,16 @@ export class LocalCallbackServer {
   }
 
   private async dispatchCallback(kind: CallbackKind, body: Record<string, unknown>): Promise<CallbackOutcome> {
+    if (kind === 'message') {
+      const invalid: CallbackOutcome = { ok: false, code: 'invalid_params', message: 'msg requires exactly one id or ck, ty=text|md|file, and t or f' }
+      if (!this.outboundMessagesEnabled() || !this.handlers.onMessage) return { ok: false, code: 'forbidden', message: 'Outbound messages are disabled' }
+      const requestId = optAnyField(body, ['id']), conversationKey = optAnyField(body, ['ck'])
+      const type = body.ty ?? 'md'
+      if (Boolean(requestId) === Boolean(conversationKey) || (type !== 'text' && type !== 'md' && type !== 'file')) return invalid
+      if (('id' in body && !requestId) || ('ck' in body && !conversationKey)) return invalid
+      if (type === 'file' ? typeof body.f !== 'string' || !body.f : typeof body.t !== 'string' || !body.t.trim()) return invalid
+      return this.handlers.onMessage({ requestId, conversationKey, type, text: typeof body.t === 'string' ? body.t : undefined, file: typeof body.f === 'string' ? body.f : undefined })
+    }
     if (kind === 'notify') {
       const ck = reqAnyField(body, ['conversation_key', 'ck']); if (typeof ck !== 'string') return ck
       const text = reqAnyField(body, ['text', 't'], false); return typeof text === 'string' ? this.handlers.onNotify({ conversationKey: ck, text }) : text
@@ -296,6 +326,7 @@ export class LocalCallbackServer {
       return this.handlers.onProgress({ requestId, text, stage: optAnyField(body, ['stage', 'st']) })
     }
     if (kind === 'complete') {
+      if (this.outboundMessagesEnabled() && body.ty !== undefined && body.ty !== 'text' && body.ty !== 'md') return { ok: false, code: 'invalid_params', message: 'done ty must be text or md' }
       const answer = reqAnyField(body, ['answer', 't'], false)
       if (typeof answer !== 'string') return answer
       const rawTo =
@@ -309,6 +340,7 @@ export class LocalCallbackServer {
       return this.handlers.onComplete({
         requestId,
         answer,
+        ...(this.outboundMessagesEnabled() && body.ty === 'text' ? { type: 'text' as const } : {}),
         ...(relayTo !== undefined ? { relayTo } : {}),
         ...(relayPrompt !== undefined ? { relayPrompt } : {})
       })
@@ -327,7 +359,7 @@ export class LocalCallbackServer {
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} }
     if (method === 'tools/list') {
       const useLegacy = this.legacyTools ?? process.env.ORCA_FEISHU_LEGACY_TOOLS === '1'
-      return { jsonrpc: '2.0', id, result: { tools: getMcpTools(useLegacy) } }
+      return { jsonrpc: '2.0', id, result: { tools: getMcpTools(useLegacy, this.outboundMessagesEnabled()) } }
     }
     if (method === 'tools/call') {
       const params = isPlainObject(body.params) ? body.params : {}
@@ -336,11 +368,11 @@ export class LocalCallbackServer {
       let kind: CallbackKind | undefined
       if (toolName === 'feishu') {
         const op = typeof args.op === 'string' ? args.op.trim() : ''
-        kind = Object.prototype.hasOwnProperty.call(OP_TO_KIND, op) ? OP_TO_KIND[op] : undefined
+        kind = op === 'msg' && this.outboundMessagesEnabled() ? 'message' : Object.prototype.hasOwnProperty.call(OP_TO_KIND, op) ? OP_TO_KIND[op] : undefined
         if (!kind) {
           const outcome: CallbackOutcome = {
             ok: false, code: 'invalid_params', error: 'invalid_op',
-            message: 'Missing or invalid op (expected: done, fail, prog, notify, ctx)'
+            message: `Missing or invalid op (expected: done, fail, prog, notify, ctx${this.outboundMessagesEnabled() ? ', msg' : ''})`
           }
           return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify(outcome) }] } }
         }
