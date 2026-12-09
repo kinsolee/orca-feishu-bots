@@ -117,6 +117,7 @@ export interface BridgeRequestRecord {
   requestId: string
   botId: string
   appId: string
+  tenantAppScope?: string
   kind?: 'request' | 'notify'
   messageId: string
   chatId: string
@@ -141,6 +142,7 @@ export interface BridgeRequestRecord {
   finalAnswer?: string
   errorMessage?: string
   deliveryError?: string
+  deliveryBlocked?: boolean
   deliveredLate?: boolean
   createdAt: number
   dispatchedAt?: number

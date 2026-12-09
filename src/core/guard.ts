@@ -250,7 +250,9 @@ function evaluatePairingVerification(
     }
   }
   if (attempt === pending.code) {
-    const unionId = msg.senderUnionId || ownerState.ownerUnionId
+    const isSameOwner = Boolean(ownerState.ownerOpenId && msg.senderOpenId === ownerState.ownerOpenId)
+    const unionId = msg.senderUnionId || (isSameOwner ? ownerState.ownerUnionId : undefined)
+    const ownerName = isSameOwner ? ownerState.ownerName : undefined
     return {
       action: 'pair_success',
       via: 'code',
@@ -258,7 +260,7 @@ function evaluatePairingVerification(
         ownerOpenId: msg.senderOpenId,
         ownerDmChatId: msg.chatId,
         ...(unionId ? { ownerUnionId: unionId } : {}),
-        ...(ownerState.ownerName ? { ownerName: ownerState.ownerName } : {}),
+        ...(ownerName ? { ownerName } : {}),
         pairedAt: now,
         pendingCode: undefined
       },
@@ -290,7 +292,7 @@ function evaluateUnpairedDm(msg: FeishuIncomingMessage, ctx: GuardContext): Guar
   const matchedOpenId = Boolean(sameApp && expected && msg.senderOpenId === expected)
   const matchedUnionId = Boolean(sameApp && expectedUnion && msg.senderUnionId && msg.senderUnionId === expectedUnion)
   if (matchedOpenId || matchedUnionId) {
-    const unionId = msg.senderUnionId || ownerState.ownerUnionId || expectedUnion
+    const unionId = msg.senderUnionId || expectedUnion
     return {
       action: 'pair_success',
       via: 'prebound',

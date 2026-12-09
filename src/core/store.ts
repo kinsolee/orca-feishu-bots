@@ -36,6 +36,7 @@ const MAX_DEDUPE_ENTRIES = 1000
 const MAX_BINDING_ENTRIES = 500
 const MAX_REQUEST_RECORDS = 200
 const MIN_HISTORY_SLOTS = 50
+const EMPTY_OWNER_STATE: Readonly<OwnerPairingState> = Object.freeze({})
 
 const encoder = new TextEncoder()
 
@@ -186,6 +187,7 @@ export class BridgeStore {
   private dedupeMap = new Map<string, number>()
   private bindingsMap = new Map<string, ConversationBinding>()
   private requestsMap = new Map<string, BridgeRequestRecord>()
+  private messageRequestKeys = new Set<string>()
   private setupState: PersistedSetupState = {}
   private writeChain: Promise<unknown> = Promise.resolve()
 
@@ -256,9 +258,14 @@ export class BridgeStore {
     }
 
     this.requestsMap.clear()
+    this.messageRequestKeys.clear()
     for (const item of rawRequests) {
       if (isObject(item) && typeof item.requestId === 'string') {
-        this.requestsMap.set(item.requestId, compactRequest(item as unknown as BridgeRequestRecord))
+        const compacted = compactRequest(item as unknown as BridgeRequestRecord)
+        this.requestsMap.set(item.requestId, compacted)
+        if (compacted.botId && compacted.messageId) {
+          this.messageRequestKeys.add(dedupeKey(compacted.botId, compacted.messageId))
+        }
       }
     }
 
@@ -317,6 +324,11 @@ export class BridgeStore {
   getOwnerState(botId: string): OwnerPairingState {
     const state = this.ownersMap.get(botId)
     return state ? structuredClone(state) : {}
+  }
+
+  /** Read-only view for snapshot projection without redundant cloning. */
+  peekOwnerState(botId: string): Readonly<OwnerPairingState> {
+    return this.ownersMap.get(botId) ?? EMPTY_OWNER_STATE
   }
 
   async saveOwnerState(botId: string, nextState: OwnerPairingState): Promise<OwnerPairingState> {
@@ -401,6 +413,10 @@ export class BridgeStore {
       .map((item) => structuredClone(item))
   }
 
+  bindingCount(): number {
+    return this.bindingsMap.size
+  }
+
   async upsertBinding(binding: ConversationBinding): Promise<ConversationBinding> {
     return this.enqueue(async () => {
       await this.load()
@@ -445,10 +461,7 @@ export class BridgeStore {
   }
 
   hasRequestForMessage(botId: string, messageId: string): boolean {
-    for (const rec of this.requestsMap.values()) {
-      if (rec.botId === botId && rec.messageId === messageId) return true
-    }
-    return false
+    return this.messageRequestKeys.has(dedupeKey(botId, messageId))
   }
 
   listAllRequests(): BridgeRequestRecord[] {
@@ -464,6 +477,13 @@ export class BridgeStore {
       .map((item) => structuredClone(item))
   }
 
+  /** Read-only recent requests slice for snapshot projection without redundant cloning. */
+  peekRequests(limit = MAX_REQUEST_RECORDS): readonly BridgeRequestRecord[] {
+    return Array.from(this.requestsMap.values())
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit)
+  }
+
   private async commitRequests(next: Map<string, BridgeRequestRecord>): Promise<void> {
     const records = Array.from(next.values())
     const history = records
@@ -472,7 +492,16 @@ export class BridgeStore {
     const maxEntries = Math.max(MAX_REQUEST_RECORDS, records.length - history.length + MIN_HISTORY_SLOTS)
     const kept = prune(records, history, maxEntries)
     await this.requests.save(kept)
-    this.requestsMap = new Map(kept.map((r) => [r.requestId, r]))
+    const nextMap = new Map<string, BridgeRequestRecord>()
+    const nextKeys = new Set<string>()
+    for (const r of kept) {
+      nextMap.set(r.requestId, r)
+      if (r.botId && r.messageId) {
+        nextKeys.add(dedupeKey(r.botId, r.messageId))
+      }
+    }
+    this.requestsMap = nextMap
+    this.messageRequestKeys = nextKeys
   }
 
   async saveRequest(record: BridgeRequestRecord): Promise<BridgeRequestRecord> {

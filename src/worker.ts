@@ -31,6 +31,8 @@ export interface WorkerTestOverrides {
   now?: () => number
 }
 
+const TIMEOUT_SWEEP_INTERVAL_MS = 60_000
+
 let activeDispose: (() => Promise<void>) | null = null
 let testOverrides: WorkerTestOverrides | null = null
 
@@ -406,7 +408,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   await draftStore.load()
   await manager.initialize()
 
+  const timeoutSweepTimer = setInterval(() => {
+    void manager.sweepTimeouts().catch((err) => {
+      orca.log(`periodic timeout sweep failed: ${err instanceof Error ? err.message : String(err)}`)
+    })
+  }, TIMEOUT_SWEEP_INTERVAL_MS)
+  const maybeUnrefSweep = timeoutSweepTimer as unknown as { unref?: () => void }
+  maybeUnrefSweep.unref?.()
+
   activeDispose = async () => {
+    clearInterval(timeoutSweepTimer)
     cancelRegistration()
     for (const d of disposables) d.dispose()
     if (callbackServer) {

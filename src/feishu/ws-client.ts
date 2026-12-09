@@ -220,7 +220,7 @@ export class FeishuWsClient implements FeishuClient {
     this.backoffMs = this.minBackoffMs
     this.setStatus({ state: 'connecting', since: Date.now(), error: undefined })
 
-    await this.botInfoTracker.start()
+    void this.botInfoTracker.start().catch(() => undefined)
     if (!this.running) return
 
     await this.connectOnce()
@@ -379,7 +379,7 @@ export class FeishuWsClient implements FeishuClient {
     if (frameType !== 'event' && frameType !== 'card') return
 
     const startMs = Date.now()
-    this.setStatus({ lastEventAt: startMs })
+    this.status.lastEventAt = startMs
 
     const sendAck = (code: number): void => {
       const ackBytes = textEncoder.encode(JSON.stringify({ code, headers: null, data: null }))

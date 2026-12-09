@@ -51,9 +51,10 @@ function computeStats(list: readonly BridgeRequestRecord[]): BotStats {
   return { totalRequests, inFlight, completed, failedOrTimeout, notifications }
 }
 
-function maskOwnerState(rawOwner: OwnerPairingState): OwnerPairingState {
+function maskOwnerState(rawOwner: Readonly<OwnerPairingState>): OwnerPairingState {
   return {
     ...rawOwner,
+    pendingCode: rawOwner.pendingCode ? { ...rawOwner.pendingCode } : undefined,
     ownerOpenId: maskFeishuId(rawOwner.ownerOpenId),
     ownerDmChatId: maskFeishuId(rawOwner.ownerDmChatId),
     ownerUnionId: maskFeishuId(rawOwner.ownerUnionId),
@@ -77,13 +78,13 @@ export function buildBridgeSnapshot(params: {
   setup: SetupSnapshot
 }): BridgeSnapshot {
   const { store, bots, localOrcaBots = [], getConnectionStatus, hasAppSecret, settings, registration, setup } = params
-  const requests = store.listRequests(50)
+  const requests = store.peekRequests(50)
   const botNameById = new Map(bots.map((b) => [b.id, b.name]))
 
   const botSnapshots: BotProfileSnapshot[] = bots.map((bot) => {
     const { defaultRoute, routes } = resolveBotRoutes(bot)
     const rawConn = getConnectionStatus(bot)
-    const rawOwner = store.getOwnerState(bot.id)
+    const rawOwner = store.peekOwnerState(bot.id)
     const botReqs = requests.filter((r) => r.botId === bot.id)
     return {
       id: bot.id,
@@ -136,10 +137,10 @@ export function buildBridgeSnapshot(params: {
   const connectedBots = botSnapshots.filter((b) => b.connection.state === 'connected').length
   const snapshot: BridgeSnapshot = {
     bots: botSnapshots,
-    localOrcaBots: [...localOrcaBots],
+    localOrcaBots: localOrcaBots.map((b) => ({ ...b })),
     knownWebhookBots: buildKnownWebhookBots(bots),
-    settings,
-    registration,
+    settings: { ...settings },
+    registration: { ...registration },
     setup: { ...setup, mcpLastSeenAt: store.getSetupState().mcpLastSeenAt },
     recentRequests,
     stats: {
@@ -147,8 +148,8 @@ export function buildBridgeSnapshot(params: {
       connectedBots,
       totalBots: botSnapshots.length,
       dedupedMessages: store.dedupeCount(),
-      bindingsCount: store.listBindings().length
+      bindingsCount: store.bindingCount()
     }
   }
-  return JSON.parse(JSON.stringify(snapshot)) as BridgeSnapshot
+  return snapshot
 }

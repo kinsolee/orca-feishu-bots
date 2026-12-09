@@ -82,6 +82,7 @@ export class FeishuOpenApiClient {
   private readonly fetchImpl: typeof fetch
   private readonly log: (msg: string) => void
   private tokenCache: TenantTokenCache | null = null
+  private tokenInFlight: Promise<string> | null = null
 
   constructor(options: FeishuOpenApiOptions) {
     this.appId = options.appId
@@ -109,16 +110,13 @@ export class FeishuOpenApiClient {
     return { url: body.data.URL, config: body.data.ClientConfig }
   }
 
-  private async getTenantAccessToken(signal: AbortSignal): Promise<string> {
+  private async fetchTenantAccessToken(): Promise<string> {
     const now = Date.now()
-    if (this.tokenCache && now < this.tokenCache.expiresAt - 60_000) {
-      return this.tokenCache.token
-    }
     const res = await this.fetchImpl(`${this.domain}/open-apis/auth/v3/tenant_access_token/internal`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify({ app_id: this.appId, app_secret: this.appSecret }),
-      signal
+      signal: withDeadline(undefined)
     })
     const body = (await res.json()) as {
       code?: number
@@ -138,6 +136,39 @@ export class FeishuOpenApiClient {
     return this.tokenCache.token
   }
 
+  private async getTenantAccessToken(signal: AbortSignal): Promise<string> {
+    signal.throwIfAborted()
+    const now = Date.now()
+    if (this.tokenCache && now < this.tokenCache.expiresAt - 60_000) {
+      return this.tokenCache.token
+    }
+    if (!this.tokenInFlight) {
+      const pending = this.fetchTenantAccessToken().finally(() => {
+        if (this.tokenInFlight === pending) this.tokenInFlight = null
+      })
+      this.tokenInFlight = pending
+    }
+    const inFlight = this.tokenInFlight
+    return new Promise<string>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      inFlight.then(
+        (token) => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(token)
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort)
+          reject(err)
+        }
+      )
+    })
+  }
+
   private async apiRequest<T>(
     method: string,
     path: string,
@@ -145,27 +176,36 @@ export class FeishuOpenApiClient {
     signal?: AbortSignal
   ): Promise<T> {
     const deadline = withDeadline(signal)
-    deadline.throwIfAborted()
-    const token = await this.getTenantAccessToken(deadline)
-    deadline.throwIfAborted()
-    const res = await this.fetchImpl(`${this.domain}${path}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json; charset=utf-8'
-      },
-      body: payload ? JSON.stringify(payload) : undefined,
-      signal: deadline
-    })
-    const body = (await res.json()) as { code?: number; msg?: string; data?: T } & T
-    if (!res.ok || typeof body?.code !== 'number' || body.code !== 0) {
-      const err = new Error(
-        `Feishu API ${method} ${path} failed (HTTP ${res.status}, code=${body?.code}): ${body?.msg ?? 'unknown'}`
-      ) as Error & { feishuCode?: number }
-      err.feishuCode = body?.code
-      throw err
+    for (let attempt = 0; attempt < 2; attempt++) {
+      deadline.throwIfAborted()
+      const token = await this.getTenantAccessToken(deadline)
+      deadline.throwIfAborted()
+      const res = await this.fetchImpl(`${this.domain}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json; charset=utf-8'
+        },
+        body: payload ? JSON.stringify(payload) : undefined,
+        signal: deadline
+      })
+      const body = (await res.json()) as { code?: number; msg?: string; data?: T } & T
+      if (attempt === 0 && (body?.code === 99991663 || body?.code === 99991661)) {
+        if (this.tokenCache?.token === token) {
+          this.tokenCache = null
+        }
+        continue
+      }
+      if (!res.ok || typeof body?.code !== 'number' || body.code !== 0) {
+        const err = new Error(
+          `Feishu API ${method} ${path} failed (HTTP ${res.status}, code=${body?.code}): ${body?.msg ?? 'unknown'}`
+        ) as Error & { feishuCode?: number }
+        err.feishuCode = body?.code
+        throw err
+      }
+      return (body.data ?? body) as T
     }
-    return (body.data ?? body) as T
+    throw new Error(`Feishu API ${method} ${path} failed after token refresh retry`)
   }
 
   async fetchBotInfo(): Promise<FeishuBotInfo> {

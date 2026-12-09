@@ -178,8 +178,10 @@ function flushDraftSync(): void {
   if (!panelActive || syncInFlight) return
   syncDirty = false
   syncInFlight = true
-  const payload = buildCurrentDraftPayload()
-  void enqueueDraftRpc(() => plugin.request('draft.save', payload)).finally(() => {
+  void enqueueDraftRpc(() => {
+    if (!panelActive) return Promise.resolve()
+    return plugin.request('draft.save', buildCurrentDraftPayload())
+  }).finally(() => {
     syncInFlight = false
     if (panelActive && syncDirty) {
       flushDraftSync()
@@ -205,14 +207,17 @@ function scheduleDraftSync(): void {
 
 async function clearDraftScope(scope: DraftClearScope): Promise<void> {
   userTouched = true
-  syncDirty = false
   if (scope === 'all') {
+    syncDirty = false
     set(restoredDraftScopesAtom, { ...EMPTY_RESTORED_SCOPES })
   } else if (scope === 'add' || scope === 'edit' || scope === 'import') {
     update(restoredDraftScopesAtom, (prev) => ({ ...prev, [scope]: false }))
   }
   if (!panelActive) return
-  await enqueueDraftRpc(() => plugin.request('draft.clear', { scope }))
+  await enqueueDraftRpc(() => {
+    if (!panelActive) return Promise.resolve()
+    return plugin.request('draft.clear', { scope })
+  })
 }
 
 function applyDraftHydration(draft: PanelDraftState, snap: BridgeSnapshot): void {
@@ -289,7 +294,7 @@ export function setupPanelState(ctx: PanelContext): void {
     plugin.on('bridge.snapshot', (snap) => applySnapshot(snap)),
     {
       dispose: () => {
-        const finalPayload = syncScheduled || syncDirty ? buildCurrentDraftPayload() : null
+        const finalPayload = syncScheduled || syncDirty || syncInFlight ? buildCurrentDraftPayload() : null
         panelActive = false
         syncScheduled = false
         syncDirty = false

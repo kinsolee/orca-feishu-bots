@@ -6,12 +6,15 @@
   "license": "MIT",
   "scripts": {
     "types": "orca plugin types .",
-    "typecheck": "bunx tsc -p .",
+    "typecheck": "./node_modules/.bin/tsc -p .",
     "validate": "orca plugin validate . --json",
     "check": "orca plugin check . --json",
-    "test": "orca plugin test . --json"
+    "test": "orca plugin test . --json",
+    "test:pbt": "bun test tests/pbt.test.ts",
+    "verify": "bun scripts/verify.ts"
   },
   "devDependencies": {
+    "fast-check": "^4.11.0",
     "typescript": "5.9.3"
   }
 }

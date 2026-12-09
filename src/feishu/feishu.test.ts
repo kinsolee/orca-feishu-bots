@@ -14,13 +14,15 @@ import {
   UNTRUSTED_CONTEXT_CLOSE,
   UNTRUSTED_CONTEXT_OPEN
 } from './context'
-import { BotInfoTracker } from './openapi'
+import { BotInfoTracker, FeishuOpenApiClient } from './openapi'
 import {
   FRAME_METHOD_CONTROL,
   FRAME_METHOD_DATA,
   FrameFragmentAssembler,
   getFrameHeader,
   marshalPbbp2Frame,
+  MAX_FRAGMENT_PARTIALS,
+  MAX_FRAGMENT_SUM,
   unmarshalPbbp2Frame,
   type Pbbp2Frame
 } from './pbbp2'
@@ -116,6 +118,13 @@ describe('pbbp2 frame codec & fragment reassembly', () => {
     assert.equal(asm.push('stale', 2, 0, enc.encode('a'), 100), null)
     asm.sweep(2000)
     assert.equal(asm.push('stale', 2, 1, enc.encode('b'), 2100), null)
+
+    // CE-10: Enforces sum, partials, and byte bounds without allocating oversized buffers.
+    assert.equal(asm.push('dos_sum', MAX_FRAGMENT_SUM + 1, 0, enc.encode('x'), 3000), null)
+    for (let i = 0; i < MAX_FRAGMENT_PARTIALS + 5; i++) {
+      assert.equal(asm.push(`p_${i}`, 2, 0, enc.encode('x'), 3000), null)
+    }
+    assert.ok(asm.partialCount <= MAX_FRAGMENT_PARTIALS)
   })
 })
 
@@ -261,6 +270,43 @@ describe('FeishuWsClient long connection, ACK & reconnect', () => {
     assert.equal(forced.openId, 'ou_recovered')
     assert.equal(tracker.getSnapshot().botInfoStatus, 'ok')
     tracker.stop()
+  })
+
+  test('FeishuOpenApiClient coalesces concurrent token fetches and retries once on 99991663', async () => {
+    let tokenCalls = 0
+    let apiCalls = 0
+    const api = new FeishuOpenApiClient({
+      appId: 'cli_tok',
+      appSecret: 'sec_tok',
+      domain: 'https://open.feishu.cn',
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.includes('/tenant_access_token/internal')) {
+          tokenCalls++
+          await new Promise((r) => setTimeout(r, 10))
+          return new Response(
+            JSON.stringify({ code: 0, tenant_access_token: `t-tok-${tokenCalls}`, expire: 7200 })
+          )
+        }
+        apiCalls++
+        const auth = (init?.headers as Record<string, string>)?.Authorization ?? ''
+        if (apiCalls === 3 && auth === 'Bearer t-tok-1') {
+          return new Response(JSON.stringify({ code: 99991663, msg: 'token expired' }))
+        }
+        return new Response(JSON.stringify({ code: 0, bot: { open_id: 'ou_bot_ok', app_name: 'TokBot' } }))
+      }) as typeof fetch
+    })
+
+    // Two concurrent requests share a single token fetch!
+    const [b1, b2] = await Promise.all([api.fetchBotInfo(), api.fetchBotInfo()])
+    assert.equal(b1.openId, 'ou_bot_ok')
+    assert.equal(b2.openId, 'ou_bot_ok')
+    assert.equal(tokenCalls, 1)
+
+    // Third request triggers 99991663 -> clears cache, fetches fresh token, and succeeds!
+    const b3 = await api.fetchBotInfo()
+    assert.equal(b3.openId, 'ou_bot_ok')
+    assert.equal(tokenCalls, 2)
   })
 })
 

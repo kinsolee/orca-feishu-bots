@@ -106,7 +106,19 @@ async function safeErrorCode(res: Response): Promise<string | undefined> {
 }
 
 function isRetryableHttpStatus(status: number): boolean {
-  return status === 408 || status === 429 || (status >= 500 && status <= 599)
+  return status === 429 || status === 503
+}
+
+function isTimeoutOrAbortError(err: unknown, signalAborted: boolean): boolean {
+  if (signalAborted) return true
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { name?: unknown; code?: unknown; cause?: unknown }
+  if (rec.name === 'AbortError' || rec.name === 'TimeoutError') return true
+  if (rec.code === 'ABORT_ERR' || rec.code === 'UND_ERR_HEADERS_TIMEOUT' || rec.code === 'UND_ERR_BODY_TIMEOUT') {
+    return true
+  }
+  if (rec.cause && rec.cause !== err) return isTimeoutOrAbortError(rec.cause, false)
+  return false
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -196,6 +208,13 @@ export class OrcaWebhookDispatcher implements BotDispatcher {
       } catch (err) {
         lastStatusCode = undefined
         const detail = formatErrorWithCause(err)
+        if (isTimeoutOrAbortError(err, controller.signal.aborted)) {
+          lastError = `调用 Orca Webhook 响应超时: ${detail}`
+          this.log(
+            `webhook timeout without retry (bot=${payload.target_bot}, request_id=${payload.request_id}, attempt=${attempt}/${totalAttempts}): ${detail}`
+          )
+          return { accepted: false, statusCode: undefined, attempts: attempt, error: lastError }
+        }
         lastError = `调用 Orca Webhook 失败: ${detail}`
         this.log(
           `webhook network error (bot=${payload.target_bot}, request_id=${payload.request_id}, attempt=${attempt}/${totalAttempts}): ${detail}`

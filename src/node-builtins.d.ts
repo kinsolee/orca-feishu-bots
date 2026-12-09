@@ -8,6 +8,7 @@ declare const process: {
   readonly stdout: { write(chunk: string): boolean }
   readonly stderr: { write(chunk: string): boolean }
   cwd(): string
+  exit(code?: number): never
 }
 
 type NodeBufferEncoding = 'utf8' | 'base64' | 'base64url' | 'hex'

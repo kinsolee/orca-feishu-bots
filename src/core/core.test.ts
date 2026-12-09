@@ -508,6 +508,279 @@ describe('BotManager: pairing, cross-bot union_id reuse, group modes, timeout la
     await manager.dispose()
     await manager2.dispose()
   })
+
+  test('Phase 1 security & concurrency regressions (CE-1, CE-2, CE-3, CE-4, CE-5, CE-6, CE-7, CE-9)', async () => {
+    let clock = 10_000_000
+    const storage = new MemoryStorage()
+    const secrets = new MemorySecrets()
+    const store = new BridgeStore(storage)
+    const clients = new Map<string, MockFeishuClient>()
+    const dispatched: BotDispatchPayload[] = []
+    let failDispatchAfterProgress = false
+
+    const manager = new BotManager({
+      store,
+      secrets,
+      dispatcher: {
+        dispatch: async (payload) => {
+          dispatched.push(payload)
+          if (failDispatchAfterProgress) {
+            await manager.handleBotProgress({ requestId: payload.request_id, text: 'Working...' })
+            return { accepted: false, error: 'read timeout' }
+          }
+          return { accepted: true, statusCode: 200 }
+        }
+      },
+      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 30, autoConnect: true }),
+      clientFactory: (bot) => {
+        const c = new MockFeishuClient(`ou_bot_${bot.appId}`)
+        clients.set(bot.id, c)
+        return c
+      },
+      now: () => clock
+    })
+
+    const bot = await manager.createBot({
+      name: 'SecBot',
+      appId: 'cli_sec',
+      appSecret: 'sec_1',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'SecTarget',
+      webhookUrl: 'https://hooks.local/sec',
+      allowedChatIds: 'oc_grp_sec',
+      groupReplyMode: 'owner-dm'
+    })
+    const { code: c1 } = await manager.createPairingCode(bot.id)
+    await manager.handleIncomingMessage(
+      bot.id,
+      makeMsg({ chatId: 'oc_dm_a', senderOpenId: 'ou_A', senderUnionId: 'on_A', text: `/pair ${c1}` })
+    )
+    await manager.updateOwnerName(bot.id, 'Alice')
+
+    // CE-7: Re-binding to user B without prior revoke must NOT inherit Alice's unionId or ownerName.
+    const { code: c2 } = await manager.createPairingCode(bot.id)
+    const rebind = await manager.handleIncomingMessage(
+      bot.id,
+      makeMsg({ chatId: 'oc_dm_b', senderOpenId: 'ou_B', senderUnionId: undefined, text: `/pair ${c2}` })
+    )
+    assert.equal(rebind.reason, 'pair_success')
+    const ownerB = store.getOwnerState(bot.id)
+    assert.equal(ownerB.ownerOpenId, 'ou_B')
+    assert.equal(ownerB.ownerUnionId, undefined)
+    assert.equal(ownerB.ownerName, undefined)
+
+    // CE-1: owner-dm mode notify MUST route to Owner DM with AppLink, never public group!
+    const client = clients.get(bot.id)!
+    const grpReq = await manager.handleIncomingMessage(
+      bot.id,
+      makeMsg({
+        chatId: 'oc_grp_sec',
+        chatType: 'group',
+        senderOpenId: 'ou_B',
+        text: '@_user_1 private check',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_cli_sec', name: 'SecBot' }]
+      })
+    )
+    assert.equal(grpReq.reason, 'dispatched')
+    const convKey = dispatched[0].conversation_key
+    const repliesBeforeNotify = client.replies.length
+    const ntf = await manager.handleBotNotify({ conversationKey: convKey, text: 'CONFIDENTIAL' })
+    assert.equal(ntf.ok, true)
+    assert.equal(client.replies.length, repliesBeforeNotify)
+    assert.equal(client.sentCards[client.sentCards.length - 1].target.receiveId, 'oc_dm_b')
+    assert.ok(JSON.stringify(client.sentCards[client.sentCards.length - 1].card).includes('回到来源群聊'))
+
+    // CE-4: Dispatch failure after progress must NOT kill live request; complete succeeds.
+    failDispatchAfterProgress = true
+    const liveReq = await manager.handleIncomingMessage(
+      bot.id,
+      makeMsg({ chatId: 'oc_dm_b', senderOpenId: 'ou_B', text: 'slow dispatch' })
+    )
+    failDispatchAfterProgress = false
+    assert.equal(liveReq.reason, 'dispatched')
+    assert.equal(manager.hasActiveTimer(liveReq.requestId!), true)
+    const compLive = await manager.handleBotComplete({ requestId: liveReq.requestId!, answer: 'Survived!' })
+    assert.equal(compLive.ok, true)
+
+    // CE-2: Revoking owner blocks in-flight terminal card delivery AND clears pending flush!
+    const beforePatches = client.patches.length
+    const beforeSent = client.sentCards.length
+    await manager.revokeOwnerPairing(bot.id)
+    const blockedComp = await manager.handleBotComplete({ requestId: grpReq.requestId!, answer: 'Should be blocked' })
+    assert.equal(blockedComp.ok, false)
+    assert.equal(blockedComp.code, 'forbidden')
+    assert.equal(client.patches.length, beforePatches)
+    assert.equal(client.sentCards.length, beforeSent)
+    assert.deepEqual(await manager.flushPendingDeliveries(bot.id), [])
+
+    await manager.dispose()
+  })
+
+  test('CE-9 updateBot concurrent with connectBot & deleteBot, CE-4 atomic dispatch failure, CE-5 dispose timer guard', async () => {
+    // 1. CE-9 Path 1: connectBot suspended on secrets.get while updateBot({ deferConnect: true }) rotates credentials
+    //    must NOT open a stale WS connection with old credentials.
+    let enteredGet!: () => void
+    const waitEnteredGet = new Promise<void>((r) => { enteredGet = r })
+    let releaseGet!: () => void
+    const pausedGet = new Promise<void>((r) => { releaseGet = r })
+    let pauseNextGet = false
+
+    const storage1 = new MemoryStorage()
+    const baseSecrets1 = new MemorySecrets()
+    const secrets1: SecretStore = {
+      async get(key) {
+        if (pauseNextGet) {
+          pauseNextGet = false
+          enteredGet()
+          await pausedGet
+        }
+        return baseSecrets1.get(key)
+      },
+      set: (k, v) => baseSecrets1.set(k, v),
+      delete: (k) => baseSecrets1.delete(k)
+    }
+    const createdClients: Array<{ appId: string; secret: string }> = []
+    const mgr1 = new BotManager({
+      store: new BridgeStore(storage1),
+      secrets: secrets1,
+      dispatcher: { dispatch: async () => ({ accepted: true }) },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, autoConnect: false }),
+      clientFactory: (bot, secret) => {
+        createdClients.push({ appId: bot.appId, secret })
+        return new MockFeishuClient(`ou_bot_${bot.appId}`)
+      }
+    })
+    const b1 = await mgr1.createBot({
+      name: 'RaceBot1',
+      appId: 'cli_old_cred',
+      appSecret: 'sec_old_cred',
+      targetBot: 'Target1',
+      autoConnect: false
+    })
+
+    pauseNextGet = true
+    const connectP = mgr1.connectBot(b1.id)
+    await waitEnteredGet
+    const updateP = mgr1.updateBot(
+      { botId: b1.id, appId: 'cli_new_cred', appSecret: 'sec_new_cred' },
+      { deferConnect: true }
+    )
+    releaseGet()
+    await Promise.all([connectP, updateP])
+
+    assert.equal(mgr1.hasRuntime(b1.id), false)
+    assert.deepEqual(createdClients, [])
+    assert.equal(mgr1.getSnapshot().bots[0].appId, 'cli_new_cred')
+
+    // Also verify autoConnect: false while connectBot is suspended prevents stale connect.
+    pauseNextGet = true
+    let enteredGet2!: () => void
+    const waitEnteredGet2 = new Promise<void>((r) => { enteredGet2 = r })
+    let releaseGet2!: () => void
+    const pausedGet2 = new Promise<void>((r) => { releaseGet2 = r })
+    secrets1.get = async (key) => {
+      if (pauseNextGet) {
+        pauseNextGet = false
+        enteredGet2()
+        await pausedGet2
+      }
+      return baseSecrets1.get(key)
+    }
+    const connectP2 = mgr1.connectBot(b1.id)
+    await waitEnteredGet2
+    const disableP = mgr1.updateBot({ botId: b1.id, autoConnect: false })
+    releaseGet2()
+    await Promise.all([connectP2, disableP])
+    assert.equal(mgr1.hasRuntime(b1.id), false)
+    assert.deepEqual(createdClients, [])
+    await mgr1.dispose()
+
+    // 2. CE-9 Path 2: deleteBot awaiting client.stop() while updateBot runs concurrently
+    //    must serialize and reject updateBot without resurrecting the deleted bot.
+    let enteredStop!: () => void
+    const waitEnteredStop = new Promise<void>((r) => { enteredStop = r })
+    let releaseStop!: () => void
+    const pausedStop = new Promise<void>((r) => { releaseStop = r })
+    let pauseNextStop = false
+
+    const store2 = new BridgeStore(new MemoryStorage())
+    const mgr2 = new BotManager({
+      store: store2,
+      secrets: new MemorySecrets(),
+      dispatcher: { dispatch: async () => ({ accepted: true }) },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, autoConnect: true }),
+      clientFactory: (bot) => {
+        const c = new MockFeishuClient(`ou_bot_${bot.appId}`)
+        const origStop = c.stop.bind(c)
+        c.stop = async () => {
+          if (pauseNextStop) {
+            pauseNextStop = false
+            enteredStop()
+            await pausedStop
+          }
+          return origStop()
+        }
+        return c
+      }
+    })
+    const b2 = await mgr2.createBot({
+      name: 'DeleteRaceBot',
+      appId: 'cli_del_race',
+      appSecret: 'sec_del_race',
+      targetBot: 'DelTarget',
+      autoConnect: true
+    })
+    assert.equal(mgr2.hasRuntime(b2.id), true)
+
+    pauseNextStop = true
+    const delP = mgr2.deleteBot(b2.id)
+    await waitEnteredStop
+    const resurrectP = mgr2.updateBot({ botId: b2.id, name: 'Resurrected' })
+    releaseStop()
+    await delP
+    await assert.rejects(() => resurrectP, /机器人不存在/)
+    assert.equal(store2.getBot(b2.id), undefined)
+    assert.equal(mgr2.hasRuntime(b2.id), false)
+    await mgr2.dispose()
+
+    // 3. CE-4 atomic lock gap + CE-5 dispose() prevents late timer registration
+    let releaseDispatch!: () => void
+    const dispatchPaused = new Promise<void>((r) => { releaseDispatch = r })
+    let enteredDispatch!: (reqId: string) => void
+    const waitDispatch = new Promise<string>((r) => { enteredDispatch = r })
+
+    const store3 = new BridgeStore(new MemoryStorage())
+    const mgr3 = new BotManager({
+      store: store3,
+      secrets: new MemorySecrets(),
+      dispatcher: {
+        dispatch: async (payload) => {
+          enteredDispatch(payload.request_id)
+          await dispatchPaused
+          return { accepted: true, statusCode: 200 }
+        }
+      },
+      getSettings: () => ({ callbackPort: 0, requestTimeoutSec: 30, autoConnect: true }),
+      clientFactory: (bot) => new MockFeishuClient(`ou_bot_${bot.appId}`)
+    })
+    const b3 = await mgr3.createBot({
+      name: 'DisposeTimerBot',
+      appId: 'cli_dt',
+      appSecret: 'sec_dt',
+      targetBot: 'DTTarget',
+      webhookUrl: 'https://hooks.local/dt'
+    })
+    const { code } = await mgr3.createPairingCode(b3.id)
+    await mgr3.handleIncomingMessage(b3.id, makeMsg({ chatId: 'oc_dm_dt', text: `/pair ${code}` }))
+
+    const incomingP = mgr3.handleIncomingMessage(b3.id, makeMsg({ chatId: 'oc_dm_dt', text: 'in-flight' }))
+    const reqId = await waitDispatch
+    await mgr3.dispose()
+    releaseDispatch()
+    await incomingP
+    // After dispose(), late prepareAndDispatch completion MUST NOT register a new timer!
+    assert.equal(mgr3.hasActiveTimer(reqId), false)
+  })
 })
 
 describe('OrcaWebhookDispatcher & setup-guide', () => {

@@ -20,6 +20,10 @@ export interface Pbbp2Frame {
   logIdNew: string
 }
 
+export const MAX_FRAGMENT_SUM = 64
+export const MAX_FRAGMENT_PARTIALS = 128
+export const MAX_FRAGMENT_MESSAGE_BYTES = 4 * 1024 * 1024 // 4 MiB
+
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
@@ -28,49 +32,112 @@ export function getFrameHeader(frame: Pbbp2Frame, key: string): string {
   return found ? found.value : ''
 }
 
-function encodeVarint(value: bigint): number[] {
-  const out: number[] = []
+function varintSize(value: bigint): number {
+  let v = BigInt.asUintN(64, value)
+  let size = 1
+  while (v >= 0x80n) {
+    v >>= 7n
+    size++
+  }
+  return size
+}
+
+function uintVarintSize(value: number): number {
+  let v = value >>> 0
+  let size = 1
+  while (v >= 0x80) {
+    v >>>= 7
+    size++
+  }
+  return size
+}
+
+function writeVarint(buf: Uint8Array, offset: number, value: bigint): number {
   let v = BigInt.asUintN(64, value)
   while (v >= 0x80n) {
-    out.push(Number((v & 0x7fn) | 0x80n))
+    buf[offset++] = Number((v & 0x7fn) | 0x80n)
     v >>= 7n
   }
-  out.push(Number(v))
-  return out
+  buf[offset++] = Number(v)
+  return offset
 }
 
-function appendVarintField(target: number[], fieldNum: number, value: bigint): void {
-  target.push(...encodeVarint(BigInt(fieldNum) << 3n))
-  target.push(...encodeVarint(value))
-}
-
-function appendBytesField(target: number[], fieldNum: number, data: Uint8Array): void {
-  target.push(...encodeVarint((BigInt(fieldNum) << 3n) | 2n))
-  target.push(...encodeVarint(BigInt(data.length)))
-  for (let i = 0; i < data.length; i++) {
-    target.push(data[i])
+function writeUintVarint(buf: Uint8Array, offset: number, value: number): number {
+  let v = value >>> 0
+  while (v >= 0x80) {
+    buf[offset++] = (v & 0x7f) | 0x80
+    v >>>= 7
   }
+  buf[offset++] = v
+  return offset
+}
+
+function writeBytesField(buf: Uint8Array, offset: number, tag: number, data: Uint8Array): number {
+  buf[offset++] = tag
+  offset = writeUintVarint(buf, offset, data.length)
+  buf.set(data, offset)
+  return offset + data.length
 }
 
 export function marshalPbbp2Frame(frame: Pbbp2Frame): Uint8Array<ArrayBuffer> {
-  const out: number[] = []
-  appendVarintField(out, 1, frame.seqId)
-  appendVarintField(out, 2, frame.logId)
-  appendVarintField(out, 3, BigInt(frame.service))
-  appendVarintField(out, 4, BigInt(frame.method))
-  for (const h of frame.headers) {
-    const hb: number[] = []
-    appendBytesField(hb, 1, encoder.encode(h.key))
-    appendBytesField(hb, 2, encoder.encode(h.value))
-    appendBytesField(out, 5, new Uint8Array(hb))
+  const serviceBig = BigInt(frame.service)
+  const methodBig = BigInt(frame.method)
+
+  const encodedHeaders: Array<{ keyBytes: Uint8Array; valBytes: Uint8Array; bodyLen: number }> = []
+  let total =
+    1 + varintSize(frame.seqId) +
+    1 + varintSize(frame.logId) +
+    1 + varintSize(serviceBig) +
+    1 + varintSize(methodBig)
+
+  for (let i = 0; i < frame.headers.length; i++) {
+    const h = frame.headers[i]
+    const keyBytes = encoder.encode(h.key)
+    const valBytes = encoder.encode(h.value)
+    const bodyLen = 1 + uintVarintSize(keyBytes.length) + keyBytes.length + 1 + uintVarintSize(valBytes.length) + valBytes.length
+    encodedHeaders.push({ keyBytes, valBytes, bodyLen })
+    total += 1 + uintVarintSize(bodyLen) + bodyLen
   }
-  appendBytesField(out, 6, encoder.encode(frame.payloadEncoding))
-  appendBytesField(out, 7, encoder.encode(frame.payloadType))
+
+  const payloadEncodingBytes = encoder.encode(frame.payloadEncoding)
+  const payloadTypeBytes = encoder.encode(frame.payloadType)
+  const logIdNewBytes = encoder.encode(frame.logIdNew)
+
+  total += 1 + uintVarintSize(payloadEncodingBytes.length) + payloadEncodingBytes.length
+  total += 1 + uintVarintSize(payloadTypeBytes.length) + payloadTypeBytes.length
   if (frame.payload !== undefined) {
-    appendBytesField(out, 8, frame.payload)
+    total += 1 + uintVarintSize(frame.payload.length) + frame.payload.length
   }
-  appendBytesField(out, 9, encoder.encode(frame.logIdNew))
-  return new Uint8Array(out)
+  total += 1 + uintVarintSize(logIdNewBytes.length) + logIdNewBytes.length
+
+  const out = new Uint8Array(total)
+  let offset = 0
+
+  out[offset++] = 1 << 3
+  offset = writeVarint(out, offset, frame.seqId)
+  out[offset++] = 2 << 3
+  offset = writeVarint(out, offset, frame.logId)
+  out[offset++] = 3 << 3
+  offset = writeVarint(out, offset, serviceBig)
+  out[offset++] = 4 << 3
+  offset = writeVarint(out, offset, methodBig)
+
+  for (let i = 0; i < encodedHeaders.length; i++) {
+    const { keyBytes, valBytes, bodyLen } = encodedHeaders[i]
+    out[offset++] = (5 << 3) | 2
+    offset = writeUintVarint(out, offset, bodyLen)
+    offset = writeBytesField(out, offset, (1 << 3) | 2, keyBytes)
+    offset = writeBytesField(out, offset, (2 << 3) | 2, valBytes)
+  }
+
+  offset = writeBytesField(out, offset, (6 << 3) | 2, payloadEncodingBytes)
+  offset = writeBytesField(out, offset, (7 << 3) | 2, payloadTypeBytes)
+  if (frame.payload !== undefined) {
+    offset = writeBytesField(out, offset, (8 << 3) | 2, frame.payload)
+  }
+  writeBytesField(out, offset, (9 << 3) | 2, logIdNewBytes)
+
+  return out
 }
 
 function readVarint(buf: Uint8Array, offset: number): { value: bigint; nextOffset: number } | null {
@@ -180,32 +247,53 @@ export function unmarshalPbbp2Frame(buf: Uint8Array): Pbbp2Frame | null {
   return ok ? frame : null
 }
 
-/** Reassembles multi-part Feishu WebSocket data frames (`sum` / `seq` headers). */
+/** Reassembles multi-part Feishu WebSocket data frames (`sum` / `seq` headers) with strict memory bounds. */
 export class FrameFragmentAssembler {
-  private readonly partials = new Map<string, { parts: (Uint8Array | null)[]; updatedAt: number }>()
+  private readonly partials = new Map<string, { parts: (Uint8Array | null)[]; totalBytes: number; updatedAt: number }>()
   private readonly ttlMs: number
 
   constructor(ttlMs = 10_000) {
     this.ttlMs = ttlMs
   }
 
+  get partialCount(): number {
+    return this.partials.size
+  }
+
   push(messageId: string, sum: number, seq: number, chunk: Uint8Array, now: number): Uint8Array | null {
-    if (sum <= 1) return chunk
-    if (seq < 0 || seq >= sum) return null
+    if (!Number.isInteger(sum) || !Number.isInteger(seq) || sum <= 0) return null
+    if (sum === 1) {
+      if (seq !== 0 || chunk.length > MAX_FRAGMENT_MESSAGE_BYTES) return null
+      return chunk
+    }
+    if (sum > MAX_FRAGMENT_SUM || seq < 0 || seq >= sum) return null
+    if (chunk.length > MAX_FRAGMENT_MESSAGE_BYTES) return null
+
+    this.sweep(now, messageId)
 
     let entry = this.partials.get(messageId)
     if (!entry || entry.parts.length !== sum) {
-      entry = { parts: new Array<Uint8Array | null>(sum).fill(null), updatedAt: now }
+      if (!entry && this.partials.size >= MAX_FRAGMENT_PARTIALS) {
+        return null
+      }
+      entry = { parts: new Array<Uint8Array | null>(sum).fill(null), totalBytes: 0, updatedAt: now }
       this.partials.set(messageId, entry)
     }
+
+    const prevLen = entry.parts[seq]?.length ?? 0
+    const nextTotalBytes = entry.totalBytes - prevLen + chunk.length
+    if (nextTotalBytes > MAX_FRAGMENT_MESSAGE_BYTES) {
+      this.partials.delete(messageId)
+      return null
+    }
+
     entry.updatedAt = now
+    entry.totalBytes = nextTotalBytes
     entry.parts[seq] = chunk
-    this.sweep(now, messageId)
 
     if (entry.parts.some((p) => p === null)) return null
 
-    const totalLen = entry.parts.reduce((acc, part) => acc + (part?.length ?? 0), 0)
-    const combined = new Uint8Array(totalLen)
+    const combined = new Uint8Array(entry.totalBytes)
     let offset = 0
     for (const part of entry.parts) {
       if (!part) return null
