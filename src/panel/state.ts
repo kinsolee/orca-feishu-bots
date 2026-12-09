@@ -4,6 +4,7 @@ import { lookupKnownWebhookBot } from '../core/routes'
 import { createSerialQueue, errText } from '../core/utils'
 import '../protocol'
 import {
+  DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
   type AddBotDraft,
   type AddMode,
@@ -38,8 +39,8 @@ export const EMPTY_ADD_DRAFT: AddBotDraft = {
 }
 export const EMPTY_EDIT_DRAFT: EditBotDraft = {
   ...EMPTY_ADD_DRAFT,
-  clearWebhook: false, botRoutes: '', clearBotRoutes: false, allowedChatIds: '',
-  allowGroupPrefixWithoutMention: false, groupReplyMode: 'in-place', autoConnect: true
+  clearWebhook: false, fastWebhookUrl: '', clearFastWebhook: false, botRoutes: '', clearBotRoutes: false, allowedChatIds: '',
+  allowGroupPrefixWithoutMention: false, groupReplyMode: 'in-place', sessionMode: DEFAULT_SESSION_MODE, autoConnect: true
 }
 export const EMPTY_ROUTE_DRAFT: AddRouteDraft = { botId: '', routeName: '', routeNameCustom: false, webhookUrl: '' }
 const EMPTY_RESTORED: RestoredDraftScopes = { add: false, edit: false, import: false }
@@ -81,7 +82,9 @@ const buildEditDraftFromBot = (bot: BotProfileSnapshot): EditBotDraft => ({
   name: bot.name, appId: bot.appId, domain: bot.domain, targetBot: bot.targetBot,
   allowedChatIds: bot.allowedChatIds.join('\n'),
   allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention,
-  groupReplyMode: bot.groupReplyMode, autoConnect: bot.autoConnect
+  groupReplyMode: bot.groupReplyMode,
+  sessionMode: bot.sessionMode ?? DEFAULT_SESSION_MODE,
+  autoConnect: bot.autoConnect
 })
 
 function buildDraftPayload(): PanelDraftState {
@@ -315,9 +318,10 @@ export async function submitUpdateBot(botId: string): Promise<void> {
         botId, name: d.name.trim(), appId: d.appId.trim(),
         ...(d.appSecret.trim() ? { appSecret: d.appSecret.trim() } : {}),
         domain: d.domain, targetBot, ...webhookField,
+        ...(d.clearFastWebhook ? { fastWebhookUrl: '' } : d.fastWebhookUrl?.trim() ? { fastWebhookUrl: d.fastWebhookUrl.trim() } : {}),
         ...(d.clearBotRoutes ? { botRoutes: '' } : d.botRoutes.trim() ? { botRoutes: d.botRoutes.trim() } : {}),
         allowedChatIds: d.allowedChatIds, allowGroupPrefixWithoutMention: d.allowGroupPrefixWithoutMention,
-        groupReplyMode: d.groupReplyMode, autoConnect: d.autoConnect
+        groupReplyMode: d.groupReplyMode, sessionMode: d.sessionMode ?? DEFAULT_SESSION_MODE, autoConnect: d.autoConnect
       }),
     '已保存配置',
     async () => { patchDrafts({ editingBotId: null, edit: { ...EMPTY_EDIT_DRAFT } }, false); await clearDraftScope('edit') }

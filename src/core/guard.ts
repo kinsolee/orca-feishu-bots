@@ -26,6 +26,14 @@ export function stripLeadingMentions(text: string): string {
 
 export const isPairCommand = (text: string): boolean => /^\/pair(?=$|[\s:：])/i.test(text.trim())
 
+export type LocalCommandName = 'status' | 'bots' | 'cancel' | 'help'
+
+export function extractLocalCommand(text: string, options: { stripMentions?: boolean } = {}): LocalCommandName | null {
+  const clean = options.stripMentions === false ? text.trim() : stripLeadingMentions(text)
+  const m = /^\/(status|bots|cancel|help)\s*$/i.exec(clean)
+  return m ? (m[1].toLowerCase() as LocalCommandName) : null
+}
+
 export function extractPairingAttempt(text: string): string | null {
   const clean = text.trim()
   return /^\/pair\s+(\d{6})$/i.exec(clean)?.[1] ?? (/^\d{6}$/.test(clean) ? clean : null)
@@ -93,7 +101,8 @@ export function evaluateNotifyTarget(
 }
 
 export type GuardDecision =
-  | { action: 'dispatch'; targetBot: string; webhookUrl: string; promptText: string; replyInThreadPreferred: boolean }
+  | { action: 'dispatch'; targetBot: string; webhookUrl: string; promptText: string; replyInThreadPreferred: boolean; routeExplicit?: boolean }
+  | { action: 'local_command'; command: LocalCommandName; replyInThreadPreferred: boolean }
   | { action: 'pair_success'; nextOwnerState: OwnerPairingState; replyText: string; via: 'code' | 'prebound' }
   | {
       action: 'reply_only'
@@ -191,18 +200,23 @@ export function evaluateIncomingMessage(msg: FeishuIncomingMessage, ctx: GuardCo
       return { action: 'reply_only', reason: 'already_paired', replyText: '你的飞书账号已完成 Owner 认主，直接发消息即可对话；如需换绑请在 Orca「Feishu Bots」面板撤销配对。' }
     }
     const match = extractBotRouteCommand(msg.text, routes)
+    if (!match.matched) {
+      const localCmd = extractLocalCommand(msg.text)
+      if (localCmd) return { action: 'local_command', command: localCmd, replyInThreadPreferred: Boolean(msg.threadId) }
+    }
     const route = match.matched ? match.route : defaultRoute
     const promptText = match.matched ? match.prompt : msg.text.trim()
     if (!promptText) {
       return { action: 'reply_only', reason: 'empty_prompt', replyText: match.matched ? `请在 \`/${route.name}\` 后附带具体任务内容。` : '请输入具体需求内容后再发送给 Orca Bot。' }
     }
-    return { action: 'dispatch', targetBot: route.name, webhookUrl: route.webhookUrl, promptText, replyInThreadPreferred: Boolean(msg.threadId) }
+    return { action: 'dispatch', targetBot: route.name, webhookUrl: route.webhookUrl, promptText, replyInThreadPreferred: Boolean(msg.threadId), routeExplicit: match.matched }
   }
 
   if (!ctx.allowedChatIds.includes(msg.chatId)) return { action: 'ignore', reason: 'group_not_allowed' }
   const mentioned = Boolean(ctx.botOpenId && msg.mentions?.some((m) => m.openId === ctx.botOpenId))
   const match = extractBotRouteCommand(msg.text, routes, { stripMentions: mentioned })
-  if (!match.matched && !(mentioned && !match.prompt.startsWith('/'))) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+  const localCmd = !match.matched ? extractLocalCommand(msg.text, { stripMentions: mentioned }) : null
+  if (!match.matched && !localCmd && !(mentioned && !match.prompt.startsWith('/'))) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
 
   const route = match.matched ? match.route : defaultRoute
   const isOwner = Boolean(ownerState.ownerOpenId) && msg.senderOpenId === ownerState.ownerOpenId
@@ -210,6 +224,7 @@ export function evaluateIncomingMessage(msg: FeishuIncomingMessage, ctx: GuardCo
   if (!isOwner) {
     return { action: 'reply_only', reason: 'unauthorized_sender', replyText: `仅已配对的本机 Owner 可在白名单群内唤醒 Orca Bot (${route.name})。` }
   }
+  if (localCmd) return { action: 'local_command', command: localCmd, replyInThreadPreferred: Boolean(msg.threadId) }
   if (!match.prompt) {
     return {
       action: 'reply_only', reason: 'empty_prompt',
@@ -218,5 +233,5 @@ export function evaluateIncomingMessage(msg: FeishuIncomingMessage, ctx: GuardCo
         : '请在 `@机器人` 后附带具体任务内容，例如：`@机器人 帮我看下当前改动`。'
     }
   }
-  return { action: 'dispatch', targetBot: route.name, webhookUrl: route.webhookUrl, promptText: match.prompt, replyInThreadPreferred: Boolean(msg.threadId) }
+  return { action: 'dispatch', targetBot: route.name, webhookUrl: route.webhookUrl, promptText: match.prompt, replyInThreadPreferred: Boolean(msg.threadId), routeExplicit: match.matched }
 }

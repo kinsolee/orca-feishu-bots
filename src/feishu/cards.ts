@@ -171,6 +171,31 @@ export function buildNoticeCard(text: string, source: { chatId: string; domain: 
   }))
 }
 
+export function buildLocalCommandCard(params: {
+  botName: string
+  title: string
+  markdown: string
+  source?: { chatId: string; domain: string }
+}): Record<string, unknown> {
+  const botName = trimTrunc(params.botName, MAX_BOT_NAME_RUNES)
+  const title = trimTrunc(params.title, 64)
+  const source = params.source
+    ? { chatId: trimTrunc(params.source.chatId, MAX_SOURCE_CHAT_ID_RUNES), domain: params.source.domain }
+    : undefined
+  return fitCard(trimTrunc(params.markdown, CARD_TEXT_LIMITS.answer), (content) => {
+    const elements: Record<string, unknown>[] = [{ tag: 'markdown', content }]
+    if (source) elements.push(...sourceElements(source))
+    elements.push({ tag: 'hr' })
+    elements.push({ tag: 'markdown', content: `<font color="grey">Bot: ${botName} · Local Command · 0 Token</font>` })
+    return {
+      schema: '2.0',
+      config: { wide_screen_mode: true, update_multi: true },
+      header: { template: 'turquoise', title: { tag: 'plain_text', content: `${botName} · ${title}` } },
+      body: { elements }
+    }
+  })
+}
+
 export function buildStageCard(input: BuildStageCardParams): Record<string, unknown> {
   const params = {
     ...input,

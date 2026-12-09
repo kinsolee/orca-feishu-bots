@@ -3,8 +3,23 @@ import type { FeishuChatType } from '../types'
 import { sleepUnref, unrefTimer } from './utils'
 
 export interface BotDispatchPayload {
-  request_id: string; conversation_key: string; chat_type: FeishuChatType; message_id: string
-  thread_id?: string; sender_name: string; target_bot: string; text: string; received_at: string
+  target_bot: string; chat_type: FeishuChatType; sender_name: string; thread_id?: string
+  message_id: string; received_at: string; conversation_key: string; request_id: string; text: string
+}
+
+/** Orders static/session-stable fields before per-request dynamic fields (`request_id`, `conversation_key`, `text`) for Prompt Cache alignment. */
+export function buildCacheFriendlyPayload(payload: BotDispatchPayload): BotDispatchPayload {
+  return {
+    target_bot: payload.target_bot,
+    chat_type: payload.chat_type,
+    sender_name: payload.sender_name,
+    ...(payload.thread_id ? { thread_id: payload.thread_id } : {}),
+    message_id: payload.message_id,
+    received_at: payload.received_at,
+    conversation_key: payload.conversation_key,
+    request_id: payload.request_id,
+    text: payload.text
+  }
 }
 export interface BotDispatchOptions { webhookUrl?: string }
 export interface BotDispatchResult { accepted: boolean; statusCode?: number; attempts?: number; error?: string }
@@ -94,6 +109,8 @@ export class OrcaWebhookDispatcher implements BotDispatcher {
     let lastStatusCode: number | undefined, lastError = 'unknown error'
     const tag = (attempt: number) => `(bot=${payload.target_bot}, request_id=${payload.request_id}, attempt=${attempt}/${total})`
 
+    const orderedPayload = buildCacheFriendlyPayload(payload)
+    const bodyJson = JSON.stringify(orderedPayload)
     for (let i = 0; i < total; i++) {
       const attempt = i + 1, delayMs = this.retryDelaysMs[i] ?? 0
       if (i > 0 && delayMs > 0) await this.sleepImpl(delayMs)
@@ -103,7 +120,7 @@ export class OrcaWebhookDispatcher implements BotDispatcher {
         const res = await this.fetchImpl(webhookUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Orca-Feishu-Request-Id': payload.request_id, 'X-Orca-Feishu-Attempt': String(attempt) },
-          body: JSON.stringify(payload), signal: controller.signal
+          body: bodyJson, signal: controller.signal
         })
         if (res.ok) return { accepted: true, statusCode: res.status, attempts: attempt }
         lastStatusCode = res.status

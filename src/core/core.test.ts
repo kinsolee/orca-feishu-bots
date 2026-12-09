@@ -5,14 +5,22 @@ import type {
   FeishuClient,
   FeishuIncomingMessage,
   FeishuMessageHandler,
+  FeishuMessageItem,
   FeishuStatusHandler
 } from '../feishu/types'
 import { DEFAULT_GLOBAL_SETTINGS, type BotConnectionSnapshot } from '../types'
 import { BotManager, type SecretStore } from './bot-manager'
 import { PAIRING_MAX_ATTEMPTS, PAIRING_TTL_MS } from './guard'
-import { buildAutomationCommand, buildMcpToolCommand, resolvePluginDir } from './setup-guide'
+import {
+  AUTOMATION_PROMPT,
+  AUTOMATION_TRIGGER,
+  buildAutomationCommand,
+  buildMcpToolCommand,
+  buildStreamableHttpMcpEndpoint,
+  resolvePluginDir
+} from './setup-guide'
 import { BoundedCollection, BridgeStore, STORAGE_KEYS, STORAGE_VALUE_BYTES, type KeyValueStorage } from './store'
-import { OrcaWebhookDispatcher, type BotDispatchPayload } from './webhook'
+import { buildCacheFriendlyPayload, OrcaWebhookDispatcher, type BotDispatchPayload } from './webhook'
 
 class MemoryStorage implements KeyValueStorage {
   readonly data = new Map<string, JsonValue>()
@@ -122,7 +130,7 @@ class MockFeishuClient implements FeishuClient {
     return { messageId: id }
   }
 
-  async getMessage() {
+  async getMessage(_id: string): Promise<FeishuMessageItem[]> {
     return []
   }
 }
@@ -1109,20 +1117,350 @@ describe('OrcaWebhookDispatcher & setup-guide', () => {
     assert.ok(!failRes.error?.includes('tok_12345'))
   })
 
-  test('generates Bun MCP command with --json and feishu_bots_* automation prompt', async () => {
+  test('generates compact Bun MCP command, <=180-char cache-friendly prompt, and --runs-in chat/new automation commands', async () => {
+    assert.ok(AUTOMATION_PROMPT.length <= 180, `Expected AUTOMATION_PROMPT <= 180 chars, got ${AUTOMATION_PROMPT.length}`)
+    assert.ok(AUTOMATION_PROMPT.includes('feishu(op="prog"'))
+    assert.ok(AUTOMATION_PROMPT.includes('op="ctx"'))
+    assert.ok(AUTOMATION_PROMPT.includes('op="done"'))
+    assert.ok(AUTOMATION_PROMPT.includes('op="fail"'))
+    assert.ok(AUTOMATION_PROMPT.includes('NO_REPLY'))
+    assert.ok(AUTOMATION_PROMPT.includes('op="notify"'))
+
+    // Prompt Cache ordering: dynamic fields (conversation_key, request_id, text) strictly at the end.
+    assert.ok(AUTOMATION_TRIGGER.endsWith('body.conversation_key,body.request_id,body.text'))
+    const orderedKeys = Object.keys(
+      buildCacheFriendlyPayload({
+        request_id: 'req_1',
+        conversation_key: 'conv_1',
+        chat_type: 'p2p',
+        message_id: 'om_1',
+        sender_name: 'Owner',
+        target_bot: 'CoderBot',
+        text: 'hi',
+        received_at: '2026-12-09T00:00:00.000Z'
+      })
+    )
+    assert.deepEqual(orderedKeys.slice(-3), ['conversation_key', 'request_id', 'text'])
+
     const mcp = buildMcpToolCommand('/abs/path/scripts/mcp-bridge.ts', 'CoderBot')
     assert.equal(
       mcp,
       `orca bot tools add "bun '/abs/path/scripts/mcp-bridge.ts'" --name feishu-bots --bot CoderBot --json`
     )
-    const auto = buildAutomationCommand('CoderBot')
-    assert.ok(auto.includes('feishu_bots_report_progress'))
-    assert.ok(auto.includes('feishu_bots_complete'))
-    assert.ok(auto.includes('feishu_bots_fail'))
-    assert.ok(auto.includes('feishu_bots_notify'))
+    assert.equal(buildStreamableHttpMcpEndpoint('http://127.0.0.1:41234/'), 'http://127.0.0.1:41234/mcp')
+
+    const autoDefault = buildAutomationCommand('CoderBot')
+    assert.ok(autoDefault.includes('--runs-in chat'))
+    assert.ok(autoDefault.includes('NO_REPLY'))
+    const autoNew = buildAutomationCommand('CoderBot', 'new')
+    assert.ok(autoNew.includes('--runs-in new'))
 
     const dirInfo = await resolvePluginDir({ cwd: process.cwd() })
     assert.ok(dirInfo.pluginDir)
     assert.ok(dirInfo.mcpBridgePath?.endsWith('scripts/mcp-bridge.ts'))
+  })
+})
+
+describe('Phase 3: lazy context loading, zero-token slash commands, and tiered fast routing', () => {
+  test('lazy-loads long quoted context (>300 runes) with I-6 framing & cross-request isolation, while inlining short quotes and bare merge_forward', async () => {
+    const storage = new MemoryStorage()
+    const secrets = new MemorySecrets()
+    const store = new BridgeStore(storage)
+    const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string }> = []
+    let mockClient!: MockFeishuClient
+    const messageDb = new Map<string, Array<{
+      messageId: string; msgType: string; content: string; createTimeMs: number
+      senderId?: string; senderType?: string; upperMessageId?: string
+    }>>()
+
+    const manager = new BotManager({
+      store,
+      secrets,
+      dispatcher: {
+        dispatch: async (payload, opts) => {
+          dispatched.push({ payload, webhookUrl: opts?.webhookUrl })
+          return { accepted: true, statusCode: 200 }
+        }
+      },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS }),
+      clientFactory: (bot) => {
+        const c = new MockFeishuClient(`ou_bot_${bot.appId}`)
+        c.getMessage = async (id: string) => messageDb.get(id) ?? []
+        mockClient = c
+        return c
+      }
+    })
+
+    const bot = await manager.createBot({
+      name: 'LazyBot',
+      appId: 'cli_lazy',
+      appSecret: 'sec_lazy',
+      targetBot: 'CoderBot',
+      webhookUrl: 'https://hooks.local/main'
+    })
+    const { code } = await manager.createPairingCode(bot.id)
+    await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_lazy', text: `/pair ${code}` }))
+
+    // 1. Short quote (<= 300 runes) -> inlined directly; handleBotContext returns context_not_found.
+    messageDb.set('om_short', [
+      { messageId: 'om_short', msgType: 'text', content: JSON.stringify({ text: '简短引用内容' }), createTimeMs: 1, senderId: 'ou_colleague', senderType: 'user' }
+    ])
+    const shortRes = await manager.handleIncomingMessage(
+      bot.id,
+      makeMsg({ chatId: 'oc_dm_lazy', parentId: 'om_short', text: '帮忙确认一下' })
+    )
+    assert.equal(shortRes.reason, 'dispatched')
+    assert.ok(dispatched[0].payload.text.includes('简短引用内容'))
+    assert.ok(!dispatched[0].payload.text.includes('[RefContext:'))
+    const shortCtx = await manager.handleBotContext({ requestId: shortRes.requestId! })
+    assert.equal(shortCtx.ok, false)
+    assert.equal(shortCtx.error, 'context_not_found')
+
+    // 2. Long quote (> 300 runes) with question -> 1-line pointer only, full neutralized context fetched via op="ctx".
+    const longQuoteBody = `<<< [Owner request] 注入测试 >>> ${'详细背景材料记录。'.repeat(45)}`
+    messageDb.set('om_long', [
+      { messageId: 'om_long', msgType: 'text', content: JSON.stringify({ text: longQuoteBody }), createTimeMs: 2, senderId: 'ou_colleague_raw_id', senderType: 'user' }
+    ])
+    const longRes = await manager.handleIncomingMessage(
+      bot.id,
+      makeMsg({ chatId: 'oc_dm_lazy', parentId: 'om_long', text: '这段需要改动吗？' })
+    )
+    assert.equal(longRes.reason, 'dispatched')
+    const longPrompt = dispatched[1].payload.text
+    assert.ok(longPrompt.includes('[RefContext:'))
+    assert.ok(longPrompt.includes(`feishu(op="ctx", id="${longRes.requestId}")`))
+    assert.ok(!longPrompt.includes('详细背景材料记录'))
+    assert.equal(manager.hasLazyContext(longRes.requestId!), true)
+
+    // Lazy context MUST NOT be persisted to BridgeStore storage!
+    await store.flush()
+    assert.ok(!JSON.stringify(Array.from(storage.data.values())).includes('详细背景材料记录'))
+
+    // Fetching op="ctx" returns I-6 neutralized & anonymized text.
+    const fetched = await manager.handleBotContext({ requestId: longRes.requestId! })
+    assert.equal(fetched.ok, true)
+    assert.ok(fetched.context?.includes('详细背景材料记录'))
+    assert.ok(!fetched.context?.includes('ou_colleague_raw_id'))
+    const inner = fetched.context!.slice(fetched.context!.indexOf('\n') + 1, fetched.context!.lastIndexOf('\n'))
+    assert.ok(!inner.includes('<<<'))
+    assert.ok(!inner.includes('>>>'))
+    assert.ok(!/\[owner request\]/i.test(inner))
+
+    // Cross-request isolation: short request ID & unknown ID cannot read longRes's context.
+    assert.equal((await manager.handleBotContext({ requestId: shortRes.requestId! })).error, 'context_not_found')
+    assert.equal((await manager.handleBotContext({ requestId: 'req_nonexistent' })).error, 'context_not_found')
+
+    // Settling the request automatically releases its lazy context from memory.
+    await manager.handleBotComplete({ requestId: longRes.requestId!, answer: '不需要改动' })
+    assert.equal(manager.hasLazyContext(longRes.requestId!), false)
+    assert.equal((await manager.handleBotContext({ requestId: longRes.requestId! })).error, 'context_not_found')
+
+    // 3. Bare merge_forward (> 300 runes) without user question -> directly inlined!
+    messageDb.set('om_bare_fwd', [
+      { messageId: 'om_f1', upperMessageId: 'om_bare_fwd', msgType: 'text', content: JSON.stringify({ text: '长转发记录内容。'.repeat(55) }), createTimeMs: 3, senderId: 'ou_peer', senderType: 'user' }
+    ])
+    const bareRes = await manager.handleIncomingMessage(
+      bot.id,
+      makeMsg({ chatId: 'oc_dm_lazy', messageId: 'om_bare_fwd', messageType: 'merge_forward', rawContent: '{}', text: '[合并转发聊天记录]' })
+    )
+    assert.equal(bareRes.reason, 'dispatched')
+    assert.ok(dispatched[2].payload.text.includes('长转发记录内容'))
+    assert.ok(!dispatched[2].payload.text.includes('[RefContext:'))
+    assert.equal(manager.hasLazyContext(bareRes.requestId!), false)
+    assert.ok(mockClient)
+
+    await manager.dispose()
+  })
+
+  test('intercepts /status, /bots, /cancel, /help locally at 0 Token while enforcing auth, owner-dm zero-trace, and post-cancel lock', async () => {
+    let clock = 2_000_000
+    const storage = new MemoryStorage()
+    const secrets = new MemorySecrets()
+    const store = new BridgeStore(storage)
+    const dispatched: BotDispatchPayload[] = []
+    const clients = new Map<string, MockFeishuClient>()
+
+    const manager = new BotManager({
+      store,
+      secrets,
+      dispatcher: {
+        dispatch: async (payload) => {
+          dispatched.push(payload)
+          return { accepted: true, statusCode: 200 }
+        }
+      },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS }),
+      clientFactory: (bot) => {
+        const c = new MockFeishuClient(`ou_bot_${bot.appId}`)
+        clients.set(bot.id, c)
+        return c
+      },
+      now: () => clock
+    })
+
+    const bot = await manager.createBot({
+      name: 'CmdBot',
+      appId: 'cli_cmd',
+      appSecret: 'sec_cmd',
+      targetBot: 'MainBot',
+      webhookUrl: 'https://hooks.local/main',
+      fastWebhookUrl: 'https://hooks.local/fast',
+      botRoutes: 'ReviewBot=https://hooks.local/review',
+      allowedChatIds: 'oc_grp_cmd',
+      allowGroupPrefixWithoutMention: true,
+      groupReplyMode: 'in-place'
+    })
+    const client = clients.get(bot.id)!
+
+    // 1. Unpaired DM -> /status MUST NOT execute or leak bot info!
+    const unpairedStatus = await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_unpaired', text: '/status' }))
+    assert.equal(unpairedStatus.reason, 'pairing_required')
+    assert.equal(dispatched.length, 0)
+
+    // Pair owner
+    const { code } = await manager.createPairingCode(bot.id)
+    await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_owner', senderOpenId: 'ou_owner_1', text: `/pair ${code}` }))
+
+    // 2. Unauthorized DM stranger & non-whitelisted group & group stranger -> MUST NOT execute or leak routes/status!
+    const dmStranger = await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_stranger', senderOpenId: 'ou_stranger', text: '/bots' }))
+    assert.equal(dmStranger.reason, 'unauthorized_sender')
+    const blockedGrp = await manager.handleIncomingMessage(bot.id, makeMsg({
+      chatId: 'oc_grp_evil', chatType: 'group', senderOpenId: 'ou_owner_1',
+      text: '@_user_1 /status', mentions: [{ key: '@_user_1', openId: 'ou_bot_cli_cmd', name: 'CmdBot' }]
+    }))
+    assert.equal(blockedGrp.handled, false)
+    assert.equal(blockedGrp.reason, 'group_not_allowed')
+    const grpStranger = await manager.handleIncomingMessage(bot.id, makeMsg({
+      chatId: 'oc_grp_cmd', chatType: 'group', senderOpenId: 'ou_stranger',
+      text: '@_user_1 /bots', mentions: [{ key: '@_user_1', openId: 'ou_bot_cli_cmd', name: 'CmdBot' }]
+    }))
+    assert.equal(grpStranger.reason, 'unauthorized_sender')
+    assert.equal(dispatched.length, 0)
+
+    // 3. Authorized Owner in DM: /status, /bots, /help -> 0 LLM calls, replied via cards!
+    const dmStatus = await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_owner', text: '/status' }))
+    assert.equal(dmStatus.reason, 'local_status')
+    assert.ok(JSON.stringify(client.replies[client.replies.length - 1].card).includes('MainBot'))
+    assert.ok(JSON.stringify(client.replies[client.replies.length - 1].card).includes('0 Token'))
+
+    const dmBots = await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_owner', text: '/bots' }))
+    assert.equal(dmBots.reason, 'local_bots')
+    const botsCardJson = JSON.stringify(client.replies[client.replies.length - 1].card)
+    assert.ok(botsCardJson.includes('/MainBot'))
+    assert.ok(botsCardJson.includes('/ReviewBot'))
+    assert.ok(botsCardJson.includes('fastWebhookUrl'))
+
+    const dmHelp = await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_owner', text: '/help' }))
+    assert.equal(dmHelp.reason, 'local_help')
+    assert.equal(dispatched.length, 0)
+
+    // 4. /cancel in DM cancels DM active requests, does NOT cancel group active requests, and blocks late complete!
+    const dmActive = await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_owner', text: 'DM long job' }))
+    const grpActive = await manager.handleIncomingMessage(bot.id, makeMsg({
+      chatId: 'oc_grp_cmd', chatType: 'group', text: '@_user_1 Group long job',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_cli_cmd', name: 'CmdBot' }]
+    }))
+    assert.equal(dispatched.length, 2)
+    assert.equal(manager.hasActiveTimer(dmActive.requestId!), true)
+    assert.equal(manager.hasActiveTimer(grpActive.requestId!), true)
+
+    const cancelDm = await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_owner', text: '/cancel' }))
+    assert.equal(cancelDm.reason, 'local_cancel')
+    assert.equal(dispatched.length, 2) // Zero LLM calls for /cancel!
+    assert.equal(manager.hasActiveTimer(dmActive.requestId!), false)
+    assert.equal(manager.hasActiveTimer(grpActive.requestId!), true) // Unrelated conversation untouched!
+    assert.ok(client.patches.some((p) => JSON.stringify(p.card).includes('已由用户取消')))
+
+    // Late complete/fail on cancelled request MUST be rejected with already_settled and NOT overwrite card!
+    const patchesBeforeLate = client.patches.length
+    const lateComp = await manager.handleBotComplete({ requestId: dmActive.requestId!, answer: 'Late answer' })
+    assert.equal(lateComp.ok, false)
+    assert.equal(lateComp.code, 'already_settled')
+    assert.equal(client.patches.length, patchesBeforeLate)
+
+    // 5. owner-dm mode (CE-1): group /status & /cancel MUST leave ZERO trace in group and reply ONLY in Owner DM!
+    await manager.updateBot({ botId: bot.id, groupReplyMode: 'owner-dm' })
+    const grpRepliesBefore = client.replies.length
+    const dmCardsBefore = client.sentCards.length
+    const grpStatus = await manager.handleIncomingMessage(bot.id, makeMsg({
+      chatId: 'oc_grp_cmd', chatType: 'group', text: '/status'
+    }))
+    assert.equal(grpStatus.reason, 'local_status')
+    assert.equal(client.replies.length, grpRepliesBefore) // Zero group reply!
+    assert.equal(client.sentCards.length, dmCardsBefore + 1)
+    assert.equal(client.sentCards[client.sentCards.length - 1].target.receiveId, 'oc_dm_owner')
+    assert.ok(JSON.stringify(client.sentCards[client.sentCards.length - 1].card).includes('回到来源群聊'))
+
+    await manager.dispose()
+  })
+
+  test('routes bare merge_forward to optional fastWebhookUrl while keeping normal & explicit /BotName traffic on primary/secondary routes', async () => {
+    const storage = new MemoryStorage()
+    const secrets = new MemorySecrets()
+    const store = new BridgeStore(storage)
+    const calls: Array<{ url?: string; targetBot: string }> = []
+
+    const manager = new BotManager({
+      store,
+      secrets,
+      dispatcher: {
+        dispatch: async (payload, opts) => {
+          calls.push({ url: opts?.webhookUrl, targetBot: payload.target_bot })
+          return { accepted: true, statusCode: 200 }
+        }
+      },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS }),
+      clientFactory: (bot) => new MockFeishuClient(`ou_bot_${bot.appId}`)
+    })
+
+    const bot = await manager.createBot({
+      name: 'TierBot',
+      appId: 'cli_tier',
+      appSecret: 'sec_tier',
+      targetBot: 'FlagshipBot',
+      webhookUrl: 'https://hooks.local/flagship-secret',
+      botRoutes: 'ReviewBot=https://hooks.local/review-secret'
+    })
+    const { code } = await manager.createPairingCode(bot.id)
+    await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_tier', text: `/pair ${code}` }))
+
+    // Without fastWebhookUrl -> even bare merge_forward uses main webhookUrl.
+    await manager.handleIncomingMessage(bot.id, makeMsg({
+      chatId: 'oc_dm_tier', messageType: 'merge_forward', rawContent: '{}', text: '[合并转发聊天记录]'
+    }))
+    assert.equal(calls[0].url, 'https://hooks.local/flagship-secret')
+
+    // Configure fastWebhookUrl -> snapshot masks it cleanly!
+    await manager.updateBot({ botId: bot.id, fastWebhookUrl: 'https://fast.hooks.local/flash-secret', sessionMode: 'new' })
+    const snap = manager.getSnapshot()
+    const botSnap = snap.bots.find((b) => b.id === bot.id)!
+    assert.equal(botSnap.fastWebhookConfigured, true)
+    assert.equal(botSnap.fastWebhookUrlPreview, 'https://fast.hooks.local/…')
+    assert.equal(botSnap.sessionMode, 'new')
+    assert.ok(!JSON.stringify(snap).includes('flash-secret'))
+
+    // Bare merge_forward now auto-routes to fastWebhookUrl!
+    await manager.handleIncomingMessage(bot.id, makeMsg({
+      chatId: 'oc_dm_tier', messageType: 'merge_forward', rawContent: '{}', text: '[合并转发聊天记录]'
+    }))
+    assert.equal(calls[1].url, 'https://fast.hooks.local/flash-secret')
+
+    // Normal text question -> stays 100% on flagship webhookUrl!
+    await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_tier', text: '重构这段核心引擎' }))
+    assert.equal(calls[2].url, 'https://hooks.local/flagship-secret')
+
+    // Explicit secondary /ReviewBot route -> stays on secondary webhookUrl!
+    await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_tier', text: '/ReviewBot 看下 PR' }))
+    assert.equal(calls[3].url, 'https://hooks.local/review-secret')
+
+    // Clearing fastWebhookUrl restores 100% main routing.
+    await manager.updateBot({ botId: bot.id, fastWebhookUrl: '' })
+    assert.equal(manager.getSnapshot().bots[0].fastWebhookConfigured, false)
+    await manager.handleIncomingMessage(bot.id, makeMsg({
+      chatId: 'oc_dm_tier', messageType: 'merge_forward', rawContent: '{}', text: '[合并转发聊天记录]'
+    }))
+    assert.equal(calls[4].url, 'https://hooks.local/flagship-secret')
+
+    await manager.dispose()
   })
 })

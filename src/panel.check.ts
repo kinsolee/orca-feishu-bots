@@ -57,10 +57,13 @@ const ONLINE_BOTS: BridgeSnapshot['bots'] = [
     hasAppSecret: true,
     webhookConfigured: true,
     webhookUrlPreview: 'https://hooks.orca.local/…',
+    fastWebhookConfigured: true,
+    fastWebhookUrlPreview: 'https://fast.orca.local/…',
     routes: [{ name: 'CoderBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.local/…', isDefault: true }],
     allowedChatIds: ['oc_group_alpha'],
     allowGroupPrefixWithoutMention: false,
     groupReplyMode: 'in-place',
+    sessionMode: 'chat',
     autoConnect: true,
     connection: {
       state: 'connected',
@@ -95,6 +98,7 @@ const ONLINE_BOTS: BridgeSnapshot['bots'] = [
     allowedChatIds: ['oc_group_alpha', 'oc_group_beta'],
     allowGroupPrefixWithoutMention: true,
     groupReplyMode: 'owner-dm',
+    sessionMode: 'new',
     autoConnect: true,
     connection: {
       state: 'connected',

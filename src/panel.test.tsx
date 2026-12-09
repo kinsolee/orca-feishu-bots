@@ -177,7 +177,10 @@ describe('Feishu Bots declarative panel', () => {
               {
                 ...SAMPLE_BOT,
                 name: input.name ?? SAMPLE_BOT.name,
-                groupReplyMode: input.groupReplyMode ?? SAMPLE_BOT.groupReplyMode
+                groupReplyMode: input.groupReplyMode ?? SAMPLE_BOT.groupReplyMode,
+                sessionMode: input.sessionMode ?? SAMPLE_BOT.sessionMode,
+                fastWebhookConfigured: input.fastWebhookUrl !== undefined ? Boolean(input.fastWebhookUrl) : SAMPLE_BOT.fastWebhookConfigured,
+                fastWebhookUrlPreview: input.fastWebhookUrl ? 'https://fast.orca.local/…' : ''
               }
             ]
           }
@@ -201,17 +204,30 @@ describe('Feishu Bots declarative panel', () => {
     assert.equal(panel.find({ label: '展示名称' }), null)
     assert.equal(updates.length, 0)
 
-    // Edit again, change name and groupReplyMode, save.
+    // Edit again, change name, groupReplyMode, sessionMode, and fastWebhookUrl, then save.
     await panel.press({ role: 'button', text: '编辑' })
     await panel.type({ label: '展示名称' }, 'Coder Pro', { replace: true })
     await panel.select({ label: '群聊回复模式' }, 'owner-dm')
+    await panel.select({ label: 'Automation 会话模式' }, 'new')
+    await panel.type({ label: '轻量快模型 Webhook URL（可选，留空保持不变）' }, 'https://fast.orca.local/flash', { replace: true })
     await panel.press({ role: 'button', text: '保存' })
 
     assert.equal(updates.length, 1)
     assert.equal(updates[0].name, 'Coder Pro')
     assert.equal(updates[0].groupReplyMode, 'owner-dm')
+    assert.equal(updates[0].sessionMode, 'new')
+    assert.equal(updates[0].fastWebhookUrl, 'https://fast.orca.local/flash')
     assert.equal(panel.find({ label: '展示名称' }), null)
     assert.ok(panel.find({ text: 'Coder Pro' }))
+    assert.ok(JSON.stringify(panel.find({ label: '机器人配置' })).includes('https://fast.orca.local/…'))
+
+    // Edit again and clear fastWebhookUrl via checkbox without echoing plaintext URL.
+    await panel.press({ role: 'button', text: '编辑' })
+    assert.ok(panel.find({ label: '清空已保存的轻量 Webhook URL' }))
+    await panel.toggle({ label: '清空已保存的轻量 Webhook URL' })
+    await panel.press({ role: 'button', text: '保存' })
+    assert.equal(updates.length, 2)
+    assert.equal(updates[1].fastWebhookUrl, '')
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])

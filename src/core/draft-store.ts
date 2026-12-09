@@ -1,6 +1,7 @@
 // Worker-side panel draft store: keeps live form drafts (including in-memory appSecret)
 // across declarative panel unmount/remount, and persists ONLY non-secret fields to `storage:own`.
 import {
+  DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
   type AddBotDraft,
   type AddMode,
@@ -44,10 +45,13 @@ export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftS
   if (editingBotId !== undefined) out.editingBotId = editingBotId
   if (isPlainObject(raw.editDraft)) {
     out.editDraft = {
-      ...baseBotDraft(raw.editDraft), clearWebhook: Boolean(raw.editDraft.clearWebhook), botRoutes: str(raw.editDraft.botRoutes),
+      ...baseBotDraft(raw.editDraft), clearWebhook: Boolean(raw.editDraft.clearWebhook),
+      fastWebhookUrl: str(raw.editDraft.fastWebhookUrl, 4096), clearFastWebhook: Boolean(raw.editDraft.clearFastWebhook),
+      botRoutes: str(raw.editDraft.botRoutes),
       clearBotRoutes: Boolean(raw.editDraft.clearBotRoutes), allowedChatIds: str(raw.editDraft.allowedChatIds),
       allowGroupPrefixWithoutMention: Boolean(raw.editDraft.allowGroupPrefixWithoutMention),
       groupReplyMode: raw.editDraft.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
+      sessionMode: raw.editDraft.sessionMode === 'new' ? 'new' : DEFAULT_SESSION_MODE,
       autoConnect: raw.editDraft.autoConnect !== false
     } as EditBotDraft
   }

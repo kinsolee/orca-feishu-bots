@@ -21,7 +21,14 @@ import {
   type KeyValueItem
 } from 'orca'
 import { lookupKnownWebhookBot } from '../core/routes'
-import type { BotProfileSnapshot, GroupReplyMode, KnownWebhookBotInfo, LocalOrcaBot } from '../types'
+import {
+  DEFAULT_SESSION_MODE,
+  type BotProfileSnapshot,
+  type BotSessionMode,
+  type GroupReplyMode,
+  type KnownWebhookBotInfo,
+  type LocalOrcaBot
+} from '../types'
 import { connectionBadge } from './bot-list'
 import { DOMAIN_OPTIONS, OrcaBotPicker, WebhookField } from './orca-bot-picker'
 import {
@@ -48,6 +55,11 @@ import {
 const GROUP_REPLY_OPTIONS = [
   { value: 'in-place', label: '群内直接引用回复（默认）' },
   { value: 'owner-dm', label: 'Owner 私聊回复（群内不留痕）' }
+] as const
+
+const SESSION_MODE_OPTIONS = [
+  { value: 'chat', label: '热会话复用 --runs-in chat（默认）' },
+  { value: 'new', label: '每次新建会话 --runs-in new' }
 ] as const
 
 export function BotDetail(props: {
@@ -108,6 +120,20 @@ export function BotDetail(props: {
               onChange={(v) => updateEditDraft((d) => ({ ...d, clearWebhook: v, webhookUrl: v ? '' : d.webhookUrl }))}
             />
           ) : null}
+          <Input
+            label="轻量快模型 Webhook URL（可选，留空保持不变）"
+            value={draft.fastWebhookUrl ?? ''}
+            placeholder={bot.fastWebhookConfigured ? `当前: ${bot.fastWebhookUrlPreview}` : 'https://...（自动分流纯转发摘要）'}
+            disabled={Boolean(draft.clearFastWebhook)}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, fastWebhookUrl: v }))}
+          />
+          {bot.fastWebhookConfigured ? (
+            <Checkbox
+              label="清空已保存的轻量 Webhook URL"
+              checked={Boolean(draft.clearFastWebhook)}
+              onChange={(v) => updateEditDraft((d) => ({ ...d, clearFastWebhook: v, fastWebhookUrl: v ? '' : d.fastWebhookUrl }))}
+            />
+          ) : null}
           <Textarea
             label="次要 /<BotName> 路由（可选，每行 BotName=URL）"
             value={draft.botRoutes}
@@ -135,6 +161,12 @@ export function BotDetail(props: {
             value={draft.groupReplyMode}
             options={GROUP_REPLY_OPTIONS}
             onChange={(v) => updateEditDraft((d) => ({ ...d, groupReplyMode: v as GroupReplyMode }))}
+          />
+          <Select
+            label="Automation 会话模式"
+            value={draft.sessionMode ?? DEFAULT_SESSION_MODE}
+            options={SESSION_MODE_OPTIONS}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, sessionMode: v as BotSessionMode }))}
           />
           <Switch
             label="白名单群内允许 Owner 免 @ 直接 /<BotName> 触发"
@@ -165,6 +197,8 @@ export function BotDetail(props: {
     { label: '平台', value: bot.domain.includes('larksuite.com') ? 'Lark' : 'Feishu' },
     { label: 'Orca Bot', value: bot.targetBot, code: true },
     { label: 'Webhook', value: primaryRouteConfigured ? bot.webhookUrlPreview : '未配置', tone: primaryRouteConfigured ? 'success' : 'warning', code: primaryRouteConfigured },
+    ...(bot.fastWebhookConfigured ? [{ label: '轻量快路由', value: bot.fastWebhookUrlPreview || '已配置', tone: 'success' as const, code: true }] : []),
+    { label: '会话模式', value: (bot.sessionMode ?? DEFAULT_SESSION_MODE) === 'new' ? '每次新建 (--runs-in new)' : '热会话复用 (--runs-in chat)' },
     { label: '群回复模式', value: bot.groupReplyMode === 'owner-dm' ? 'Owner 私聊（群内无痕）' : '群内直接引用回复' },
     { label: '白名单群聊', value: bot.allowedChatIds.length > 0 ? `${bot.allowedChatIds.length} 个` : '未配置' },
     {

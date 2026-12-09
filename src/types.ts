@@ -6,6 +6,8 @@ export const LARK_OPEN_DOMAIN = 'https://open.larksuite.com'
 
 export type FeishuChatType = 'p2p' | 'group'
 export type GroupReplyMode = 'in-place' | 'owner-dm'
+export type BotSessionMode = 'chat' | 'new'
+export const DEFAULT_SESSION_MODE: BotSessionMode = 'chat'
 export type ConnectionState = 'offline' | 'connecting' | 'connected' | 'error'
 export type BotInfoStatus = 'idle' | 'ok' | 'retrying' | 'error'
 export type OwnerPairingStatus = 'unpaired' | 'awaiting_first_dm' | 'paired'
@@ -44,10 +46,12 @@ export interface BotCoreFields {
   domain: string
   targetBot: string
   webhookUrl: string
+  fastWebhookUrl?: string
   botRoutes: string
   allowedChatIds: string
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode
+  sessionMode?: BotSessionMode
   autoConnect: boolean
 }
 
@@ -164,11 +168,13 @@ export interface BotStats {
 
 /** Public, redacted view of a BotProfile sent to the panel. */
 export interface BotProfileSnapshot
-  extends Omit<BotCoreFields, 'webhookUrl' | 'botRoutes' | 'allowedChatIds'> {
+  extends Omit<BotCoreFields, 'webhookUrl' | 'fastWebhookUrl' | 'botRoutes' | 'allowedChatIds'> {
   id: string
   hasAppSecret: boolean
   webhookConfigured: boolean
   webhookUrlPreview: string
+  fastWebhookConfigured?: boolean
+  fastWebhookUrlPreview?: string
   routes: BotRouteSummary[]
   allowedChatIds: string[]
   connection: BotConnectionSnapshot
@@ -321,6 +327,7 @@ export interface EditBotDraft extends BotCoreFields {
   appSecret: string
   targetBotCustom?: boolean
   clearWebhook: boolean
+  clearFastWebhook?: boolean
   clearBotRoutes: boolean
 }
 

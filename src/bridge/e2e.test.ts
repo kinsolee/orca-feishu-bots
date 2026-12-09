@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, describe, test } from 'orca/testing'
-import { LocalCallbackServer } from './callback-server'
+import { COMPACT_MCP_TOOLS, LEGACY_MCP_TOOLS, LocalCallbackServer } from './callback-server'
 
 function runMcpLines(
   lines: Record<string, unknown>[],
@@ -53,10 +53,16 @@ function runMcpLines(
 }
 
 describe('LocalCallbackServer + scripts/mcp-bridge.ts end-to-end', () => {
-  test('authenticates callbacks, rejects bad tokens, and serves 4 feishu_bots_* tools over bun stdio MCP', async () => {
+  test('enforces compact single-tool feishu schema (<= 360 chars), serves compact + legacy 4 tools, /callback/context, and ORCA_FEISHU_LEGACY_TOOLS=1 fallback', async () => {
+    const compactChars = JSON.stringify(COMPACT_MCP_TOOLS).length
+    const legacyChars = JSON.stringify(LEGACY_MCP_TOOLS).length
+    assert.ok(compactChars <= 360, `Expected compact MCP schema <= 360 chars, got ${compactChars}`)
+    assert.ok(compactChars / legacyChars < 0.2, `Expected >80% schema reduction (${compactChars} vs ${legacyChars})`)
+
     const dir = await mkdtemp(join(tmpdir(), 'feishu-bots-e2e-'))
     const runtimeFile = join(dir, 'runtime.json')
     const seenCalls: Array<{ kind: string; payload: unknown }> = []
+    const lazyStore = new Map<string, string>([['req_lazy_1', '<<<REFERENCE_CONTEXT\nUser 1: Full thread\nREFERENCE_CONTEXT>>>']])
 
     const server = new LocalCallbackServer({
       port: 0,
@@ -77,6 +83,12 @@ describe('LocalCallbackServer + scripts/mcp-bridge.ts end-to-end', () => {
         onNotify: async (input) => {
           seenCalls.push({ kind: 'notify', payload: input })
           return { ok: true, delivery: 'new_message', notify_id: 'ntf_e2e' }
+        },
+        onContext: async (input) => {
+          seenCalls.push({ kind: 'context', payload: input })
+          const ctx = lazyStore.get(input.requestId)
+          if (!ctx) return { ok: false, code: 'not_found', error: 'context_not_found' }
+          return { ok: true, request_id: input.requestId, context: ctx }
         }
       }
     })
@@ -103,66 +115,87 @@ describe('LocalCallbackServer + scripts/mcp-bridge.ts end-to-end', () => {
       const oversizedJson = (await oversized.json()) as { ok: boolean; error: string }
       assert.deepEqual(oversizedJson, { ok: false, error: 'payload_too_large' })
 
-      // End-to-end over real `bun scripts/mcp-bridge.ts`.
+      // Direct HTTP /callback/context -> 200 when present, 404 context_not_found when absent.
+      const ctxOk = await fetch(`${started.callbackUrl}/callback/context`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${started.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ request_id: 'req_lazy_1' })
+      })
+      assert.equal(ctxOk.status, 200)
+      const ctxOkJson = (await ctxOk.json()) as { ok: boolean; context: string }
+      assert.equal(ctxOkJson.ok, true)
+      assert.ok(ctxOkJson.context.includes('Full thread'))
+
+      const ctxMiss = await fetch(`${started.callbackUrl}/callback/context`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${started.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ request_id: 'req_missing' })
+      })
+      assert.equal(ctxMiss.status, 404)
+      const ctxMissJson = (await ctxMiss.json()) as { ok: boolean; error: string }
+      assert.equal(ctxMissJson.ok, false)
+      assert.equal(ctxMissJson.error, 'context_not_found')
+
+      // End-to-end over real `bun scripts/mcp-bridge.ts`: default lists ONLY compact `feishu`,
+      // while tools/call supports BOTH `feishu(op=...)` and all 4 legacy `feishu_bots_*` tool names!
       const replies = await runMcpLines(
         [
           { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
           { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-          {
-            jsonrpc: '2.0',
-            id: 3,
-            method: 'tools/call',
-            params: {
-              name: 'feishu_bots_report_progress',
-              arguments: { request_id: 'req_42', text: 'Running tests', stage: 'Test' }
-            }
-          },
-          {
-            jsonrpc: '2.0',
-            id: 4,
-            method: 'tools/call',
-            params: {
-              name: 'feishu_bots_complete',
-              arguments: { request_id: 'req_42', answer: 'All passed!' }
-            }
-          },
-          {
-            jsonrpc: '2.0',
-            id: 5,
-            method: 'tools/call',
-            params: {
-              name: 'feishu_bots_notify',
-              arguments: { conversation_key: 'conv_abc', text: 'Nightly build ok' }
-            }
-          }
+          { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'prog', id: 'req_42', t: 'Running tests', st: 'Test' } } },
+          { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'ctx', id: 'req_lazy_1' } } },
+          { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'ctx', id: 'req_nope' } } },
+          { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'done', id: 'req_42', t: 'All passed!' } } },
+          { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'fail', id: 'req_43', t: 'Boom' } } },
+          { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'notify', ck: 'conv_abc', t: 'Nightly build ok' } } },
+          // 100% backwards-compatible legacy 4 tool names & legacy field names:
+          { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'feishu_bots_report_progress', arguments: { request_id: 'req_old', text: 'Legacy prog', stage: 'Build' } } },
+          { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'feishu_bots_complete', arguments: { request_id: 'req_old', answer: 'Legacy done' } } },
+          { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'feishu_bots_fail', arguments: { request_id: 'req_old2', error: 'Legacy fail' } } },
+          { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'feishu_bots_notify', arguments: { conversation_key: 'conv_old', text: 'Legacy notify' } } }
         ],
         { ORCA_FEISHU_BOTS_RUNTIME: runtimeFile }
       )
 
       const byId = new Map(replies.map((r) => [r.id, r]))
       const listRes = byId.get(2)!.result as { tools: Array<{ name: string }> }
-      assert.deepEqual(
-        listRes.tools.map((t) => t.name),
-        ['feishu_bots_report_progress', 'feishu_bots_complete', 'feishu_bots_fail', 'feishu_bots_notify']
-      )
+      assert.deepEqual(listRes.tools.map((t) => t.name), ['feishu'])
 
-      const call3 = byId.get(3)!.result as { isError: boolean; content: Array<{ text: string }> }
-      assert.equal(call3.isError, false)
-      assert.equal(JSON.parse(call3.content[0].text).ok, true)
+      const parseCall = (id: number) => {
+        const res = byId.get(id)!.result as { isError: boolean; content: Array<{ text: string }> }
+        return { isError: res.isError, body: JSON.parse(res.content[0].text) as Record<string, unknown> }
+      }
+      assert.equal(parseCall(3).isError, false)
+      assert.equal(parseCall(4).body.ok, true)
+      assert.ok(String(parseCall(4).body.context).includes('Full thread'))
+      assert.equal(parseCall(5).isError, true)
+      assert.equal(parseCall(5).body.error, 'context_not_found')
+      assert.equal(parseCall(6).body.ok, true)
+      assert.equal(parseCall(7).body.ok, true)
+      assert.equal(parseCall(8).body.notify_id, 'ntf_e2e')
+      for (const id of [9, 10, 11, 12]) {
+        assert.equal(parseCall(id).isError, false)
+        assert.equal(parseCall(id).body.ok, true)
+      }
 
-      const call4 = byId.get(4)!.result as { isError: boolean; content: Array<{ text: string }> }
-      assert.equal(call4.isError, false)
-      assert.equal(JSON.parse(call4.content[0].text).ok, true)
-
-      const call5 = byId.get(5)!.result as { isError: boolean; content: Array<{ text: string }> }
-      assert.equal(call5.isError, false)
-      assert.equal(JSON.parse(call5.content[0].text).notify_id, 'ntf_e2e')
-
-      assert.equal(seenCalls.length, 3)
-      const kinds = new Set(seenCalls.map((c) => c.kind))
-      assert.ok(kinds.has('progress'))
-      assert.ok(kinds.has('complete'))
-      assert.ok(kinds.has('notify'))
+      // ORCA_FEISHU_LEGACY_TOOLS=1 fallback lists all 4 legacy tool names in tools/list.
+      const prevEnv = process.env.ORCA_FEISHU_LEGACY_TOOLS
+      process.env.ORCA_FEISHU_LEGACY_TOOLS = '1'
+      try {
+        const legacyListRes = await fetch(`${started.callbackUrl}/mcp`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${started.token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/list', params: {} })
+        })
+        const legacyListJson = (await legacyListRes.json()) as { result: { tools: Array<{ name: string }> } }
+        assert.deepEqual(
+          legacyListJson.result.tools.map((t) => t.name),
+          ['feishu_bots_report_progress', 'feishu_bots_complete', 'feishu_bots_fail', 'feishu_bots_notify']
+        )
+      } finally {
+        if (prevEnv === undefined) delete process.env.ORCA_FEISHU_LEGACY_TOOLS
+        else process.env.ORCA_FEISHU_LEGACY_TOOLS = prevEnv
+      }
     } finally {
       await server.stop()
       await rm(dir, { recursive: true, force: true })

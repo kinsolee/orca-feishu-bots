@@ -11,9 +11,12 @@ import { errText, isPlainObject } from '../core/utils'
 export interface CallbackOutcome {
   ok: boolean
   code?: 'not_found' | 'already_settled' | 'invalid_params' | 'forbidden' | 'unavailable' | 'delivery_failed'
+  error?: string
   message?: string
   delivery?: 'new_message'
   notify_id?: string
+  request_id?: string
+  context?: string
 }
 
 export interface CallbackHandlers {
@@ -21,12 +24,14 @@ export interface CallbackHandlers {
   onComplete(input: { requestId: string; answer: string }): Promise<CallbackOutcome>
   onFail(input: { requestId: string; error: string }): Promise<CallbackOutcome>
   onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
+  onContext?(input: { requestId: string }): Promise<CallbackOutcome>
 }
 
 export interface CallbackServerOptions {
   port?: number
   token?: string
   runtimeFilePath?: string | null
+  legacyTools?: boolean
   handlers: CallbackHandlers
   log?: (msg: string) => void
   onActivity?: () => void
@@ -34,19 +39,51 @@ export interface CallbackServerOptions {
 
 export interface CallbackRuntimeDescriptor { callbackUrl: string; token: string; pid: number; updatedAt: number }
 
-type CallbackKind = 'progress' | 'complete' | 'fail' | 'notify'
+type CallbackKind = 'progress' | 'complete' | 'fail' | 'notify' | 'context'
 const MAX_BODY_BYTES = 1024 * 1024
 const STATUS_BY_CODE: Record<NonNullable<CallbackOutcome['code']>, number> = {
   not_found: 404, already_settled: 409, forbidden: 403, unavailable: 503, delivery_failed: 502, invalid_params: 400
 }
 const PATH_TO_KIND: Record<string, CallbackKind> = {
-  '/callback/progress': 'progress', '/callback/complete': 'complete', '/callback/fail': 'fail', '/callback/notify': 'notify'
+  '/callback/progress': 'progress',
+  '/callback/complete': 'complete',
+  '/callback/fail': 'fail',
+  '/callback/notify': 'notify',
+  '/callback/context': 'context'
 }
 const TOOL_TO_KIND: Record<string, CallbackKind> = {
-  feishu_bots_report_progress: 'progress', feishu_bots_complete: 'complete', feishu_bots_fail: 'fail', feishu_bots_notify: 'notify'
+  feishu_bots_report_progress: 'progress',
+  feishu_bots_complete: 'complete',
+  feishu_bots_fail: 'fail',
+  feishu_bots_notify: 'notify'
+}
+const OP_TO_KIND: Record<string, CallbackKind> = {
+  prog: 'progress',
+  done: 'complete',
+  fail: 'fail',
+  notify: 'notify',
+  ctx: 'context'
 }
 
-const TOOL_SPECS = [
+export const COMPACT_MCP_TOOLS = [
+  {
+    name: 'feishu',
+    description: 'Feishu bridge: done/fail/prog/ctx(id,t?,st?) or notify(ck,t).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        op: { type: 'string' as const, enum: ['done', 'fail', 'prog', 'notify', 'ctx'] as const },
+        id: { type: 'string' as const },
+        ck: { type: 'string' as const },
+        t: { type: 'string' as const },
+        st: { type: 'string' as const }
+      },
+      required: ['op'] as const
+    }
+  }
+] as const
+
+const LEGACY_TOOL_SPECS = [
   ['feishu_bots_report_progress', 'Report an interim progress update to the Feishu card bound to `request_id`.', {
     request_id: 'Opaque request_id from the Feishu webhook payload.',
     text: 'Concise progress update shown on the Feishu card.',
@@ -66,7 +103,7 @@ const TOOL_SPECS = [
   }, ['conversation_key', 'text']]
 ] as const
 
-export const MCP_TOOLS = TOOL_SPECS.map(([name, description, props, required]) => ({
+export const LEGACY_MCP_TOOLS = LEGACY_TOOL_SPECS.map(([name, description, props, required]) => ({
   name,
   description,
   inputSchema: {
@@ -75,6 +112,10 @@ export const MCP_TOOLS = TOOL_SPECS.map(([name, description, props, required]) =
     required
   }
 }))
+
+export const MCP_TOOLS = COMPACT_MCP_TOOLS
+export const getMcpTools = (legacy = process.env.ORCA_FEISHU_LEGACY_TOOLS === '1') =>
+  legacy ? LEGACY_MCP_TOOLS : COMPACT_MCP_TOOLS
 
 let cachedVersion: Promise<string> | null = null
 const getPackageVersion = (): Promise<string> =>
@@ -125,15 +166,28 @@ const verifyBearer = (header: string | undefined, expected: string): boolean => 
   return a.length === b.length && timingSafeEqual(a, b)
 }
 
-const reqField = (body: Record<string, unknown>, key: string, trim = true): string | CallbackOutcome => {
-  const val = typeof body[key] === 'string' ? (trim ? body[key].trim() : body[key]) : ''
-  return val.trim() ? val : { ok: false, code: 'invalid_params', message: `Missing required string field: ${key}` }
+const reqAnyField = (body: Record<string, unknown>, keys: readonly string[], trim = true): string | CallbackOutcome => {
+  for (const key of keys) {
+    if (typeof body[key] === 'string') {
+      const val = trim ? body[key].trim() : body[key]
+      if (val.trim()) return val
+    }
+  }
+  return { ok: false, code: 'invalid_params', message: `Missing required string field: ${keys[0]}` }
+}
+
+const optAnyField = (body: Record<string, unknown>, keys: readonly string[]): string | undefined => {
+  for (const key of keys) {
+    if (typeof body[key] === 'string' && body[key].trim()) return body[key].trim()
+  }
+  return undefined
 }
 
 export class LocalCallbackServer {
   private readonly requestedPort: number
   private readonly token: string
   private readonly runtimeFilePath: string | null
+  private readonly legacyTools?: boolean
   private readonly handlers: CallbackHandlers
   private readonly log: (msg: string) => void
   private readonly onActivity: () => void
@@ -144,6 +198,7 @@ export class LocalCallbackServer {
     this.requestedPort = options.port ?? 0
     this.token = options.token ?? randomBytes(32).toString('hex')
     this.runtimeFilePath = options.runtimeFilePath === undefined ? defaultRuntimeDescriptorPath() : options.runtimeFilePath
+    this.legacyTools = options.legacyTools
     this.handlers = options.handlers
     this.log = options.log ?? (() => undefined)
     this.onActivity = options.onActivity ?? (() => undefined)
@@ -209,19 +264,24 @@ export class LocalCallbackServer {
 
   private async dispatchCallback(kind: CallbackKind, body: Record<string, unknown>): Promise<CallbackOutcome> {
     if (kind === 'notify') {
-      const ck = reqField(body, 'conversation_key'); if (typeof ck !== 'string') return ck
-      const text = reqField(body, 'text', false); return typeof text === 'string' ? this.handlers.onNotify({ conversationKey: ck, text }) : text
+      const ck = reqAnyField(body, ['conversation_key', 'ck']); if (typeof ck !== 'string') return ck
+      const text = reqAnyField(body, ['text', 't'], false); return typeof text === 'string' ? this.handlers.onNotify({ conversationKey: ck, text }) : text
     }
-    const requestId = reqField(body, 'request_id'); if (typeof requestId !== 'string') return requestId
+    const requestId = reqAnyField(body, ['request_id', 'id']); if (typeof requestId !== 'string') return requestId
+    if (kind === 'context') {
+      return this.handlers.onContext
+        ? this.handlers.onContext({ requestId })
+        : { ok: false, code: 'not_found', error: 'context_not_found', message: 'Lazy context is unavailable.' }
+    }
     if (kind === 'progress') {
-      const text = reqField(body, 'text'); if (typeof text !== 'string') return text
-      return this.handlers.onProgress({ requestId, text, stage: typeof body.stage === 'string' ? body.stage.trim() : undefined })
+      const text = reqAnyField(body, ['text', 't']); if (typeof text !== 'string') return text
+      return this.handlers.onProgress({ requestId, text, stage: optAnyField(body, ['stage', 'st']) })
     }
     if (kind === 'complete') {
-      const answer = reqField(body, 'answer', false)
+      const answer = reqAnyField(body, ['answer', 't'], false)
       return typeof answer === 'string' ? this.handlers.onComplete({ requestId, answer }) : answer
     }
-    return this.handlers.onFail({ requestId, error: typeof body.error === 'string' && body.error.trim() ? body.error.trim() : 'Unknown error' })
+    return this.handlers.onFail({ requestId, error: optAnyField(body, ['error', 't']) ?? 'Unknown error' })
   }
 
   private async handleMcpJsonRpc(body: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -233,13 +293,30 @@ export class LocalCallbackServer {
       }
     }
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} }
-    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } }
+    if (method === 'tools/list') {
+      const useLegacy = this.legacyTools ?? process.env.ORCA_FEISHU_LEGACY_TOOLS === '1'
+      return { jsonrpc: '2.0', id, result: { tools: getMcpTools(useLegacy) } }
+    }
     if (method === 'tools/call') {
       const params = isPlainObject(body.params) ? body.params : {}
       const toolName = typeof params.name === 'string' ? params.name : ''
-      const kind = Object.prototype.hasOwnProperty.call(TOOL_TO_KIND, toolName) ? TOOL_TO_KIND[toolName] : undefined
-      if (!kind) return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${toolName}` } }
-      const outcome = await this.dispatchCallback(kind, isPlainObject(params.arguments) ? params.arguments : {})
+      const args = isPlainObject(params.arguments) ? params.arguments : {}
+      let kind: CallbackKind | undefined
+      if (toolName === 'feishu') {
+        const op = typeof args.op === 'string' ? args.op.trim() : ''
+        kind = Object.prototype.hasOwnProperty.call(OP_TO_KIND, op) ? OP_TO_KIND[op] : undefined
+        if (!kind) {
+          const outcome: CallbackOutcome = {
+            ok: false, code: 'invalid_params', error: 'invalid_op',
+            message: 'Missing or invalid op (expected: done, fail, prog, notify, ctx)'
+          }
+          return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify(outcome) }] } }
+        }
+      } else {
+        kind = Object.prototype.hasOwnProperty.call(TOOL_TO_KIND, toolName) ? TOOL_TO_KIND[toolName] : undefined
+        if (!kind) return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${toolName}` } }
+      }
+      const outcome = await this.dispatchCallback(kind, args)
       return { jsonrpc: '2.0', id, result: { isError: !outcome.ok, content: [{ type: 'text', text: JSON.stringify(outcome) }] } }
     }
     return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported MCP method: ${method}` } }

@@ -103,7 +103,7 @@ export const summarizeText = (text: string, maxLen: number): string => {
 export const alreadySettledOutcome = (existing: BridgeRequestRecord): CallbackOutcome => ({
   ok: false,
   code: 'already_settled',
-  message: `Request ${existing.requestId} is already settled (${existing.outcome ?? existing.status}); use feishu_bots_notify(conversation_key, text) for follow-ups.`
+  message: `Request ${existing.requestId} is already settled (${existing.outcome ?? existing.status}); use feishu(op="notify", ck, t) for follow-ups.`
 })
 
 export function ownerDmTargetFor(

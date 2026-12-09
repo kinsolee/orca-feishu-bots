@@ -1,6 +1,11 @@
 // Compact Owner pairing & Bun MCP / Automation setup panel for the selected bot.
 import { Badge, Button, Code, CodeView, Collapsible, Input, KeyValue, read, RelativeTime, Row, Select, Stack, Text, type KeyValueItem } from 'orca'
-import { buildAutomationCommand, buildBotSetupChecklist, buildMcpToolCommand } from '../core/setup-commands'
+import {
+  buildAutomationCommand,
+  buildBotSetupChecklist,
+  buildMcpToolCommand,
+  buildStreamableHttpMcpEndpoint
+} from '../core/setup-commands'
 import type { BotProfileSnapshot, SetupSnapshot } from '../types'
 import { ownerBadge } from './bot-list'
 import {
@@ -84,8 +89,11 @@ export function OwnerAndSetup(props: {
               <Badge key={step.id} tone={step.done ? 'success' : 'neutral'}>{step.label}</Badge>
             ))}
           </Row>
-          <CodeView label="1. 挂载 MCP 回传工具" language="bash" code={buildMcpToolCommand(setup.mcpBridgePath, bot.targetBot)} wrap />
-          <CodeView label="2. 创建 Webhook Automation" language="bash" code={buildAutomationCommand(bot.targetBot)} wrap />
+          <CodeView label="1. 挂载 MCP 回传工具（极简 stdio 代理）" language="bash" code={buildMcpToolCommand(setup.mcpBridgePath, bot.targetBot)} wrap />
+          <Text size="xs" muted>
+            也可直连本机 Streamable HTTP {buildStreamableHttpMcpEndpoint(setup.callbackUrl)}（Bearer Token 见 ~/.orca-feishu-bots/runtime.json）以消除 stdio 冷启动。
+          </Text>
+          <CodeView label="2. 创建 Webhook Automation" language="bash" code={buildAutomationCommand(bot.targetBot, bot.sessionMode)} wrap />
         </Stack>
       </Collapsible>
     </Stack>

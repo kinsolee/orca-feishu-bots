@@ -113,10 +113,12 @@ describe('Config backup export & import validation', () => {
       domain: LARK_OPEN_DOMAIN,
       targetBot: 'CoderBot',
       webhookUrl: 'https://hooks.orca.local/coder-token',
+      fastWebhookUrl: 'https://hooks.orca.local/fast-token',
       botRoutes: 'ReviewBot=https://hooks.orca.local/review-token\nOpsBot=https://hooks.orca.local/ops-token',
       allowedChatIds: 'oc_grp_1\noc_grp_2',
       allowGroupPrefixWithoutMention: true,
       groupReplyMode: 'owner-dm',
+      sessionMode: 'new',
       autoConnect: true
     })
 
@@ -141,6 +143,8 @@ describe('Config backup export & import validation', () => {
     assert.equal(exportedBot.domain, 'lark')
     assert.equal(exportedBot.targetBot, 'CoderBot')
     assert.equal(exportedBot.webhookUrl, 'https://hooks.orca.local/coder-token')
+    assert.equal(exportedBot.fastWebhookUrl, 'https://hooks.orca.local/fast-token')
+    assert.equal(exportedBot.sessionMode, 'new')
     assert.deepEqual(exportedBot.botRoutes, [
       { name: 'ReviewBot', webhookUrl: 'https://hooks.orca.local/review-token' },
       { name: 'OpsBot', webhookUrl: 'https://hooks.orca.local/ops-token' }
@@ -282,6 +286,18 @@ describe('Config backup export & import validation', () => {
       () => parseAndValidateConfigBackup(wrap({ bots: [{ ...validBot, groupReplyMode: 'broadcast' }] })),
       /groupReplyMode/
     )
+    assert.throws(
+      () => parseAndValidateConfigBackup(wrap({ bots: [{ ...validBot, sessionMode: 'invalid' }] })),
+      /sessionMode/
+    )
+    assert.throws(
+      () => parseAndValidateConfigBackup(wrap({ bots: [{ ...validBot, fastWebhookUrl: 'ftp://bad.local/fast' }] })),
+      /fastWebhookUrl协议无效/
+    )
+    // Legacy v1 backups without sessionMode/fastWebhookUrl default safely to sessionMode='chat'.
+    const legacyDefault = parseAndValidateConfigBackup(wrap({ bots: [validBot] }))
+    assert.equal(legacyDefault.bots[0].sessionMode, 'chat')
+    assert.equal(legacyDefault.bots[0].fastWebhookUrl, undefined)
     assert.throws(
       () => parseAndValidateConfigBackup(wrap({ bots: [{ ...validBot, allowedGroups: ['bad group id'] }] })),
       /白名单群 ID 格式无效/

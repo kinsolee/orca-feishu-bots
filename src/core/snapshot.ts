@@ -1,5 +1,6 @@
 // Pure builder for the redacted public BridgeSnapshot sent to the panel.
 import {
+  DEFAULT_SESSION_MODE,
   getOwnerPairingStatus,
   maskFeishuId,
   type BotConnectionSnapshot,
@@ -68,15 +69,20 @@ export function buildBridgeSnapshot(params: {
     const { defaultRoute, routes } = resolveBotRoutes(bot)
     const rawConn = getConnectionStatus(bot)
     const rawOwner = store.peekOwnerState(bot.id)
+    const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
     return {
       id: bot.id, name: bot.name, appId: bot.appId, domain: bot.domain, targetBot: defaultRoute.name,
       hasAppSecret: hasAppSecret(bot.id),
       webhookConfigured: routes.some((r) => r.webhookUrl.trim().length > 0),
       webhookUrlPreview: maskWebhookUrl(defaultRoute.webhookUrl),
+      fastWebhookConfigured: fastUrl.length > 0,
+      fastWebhookUrlPreview: maskWebhookUrl(fastUrl),
       routes: summarizeBotRoutes(routes),
       allowedChatIds: parseAllowedChatIds(bot.allowedChatIds),
       allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention,
-      groupReplyMode: bot.groupReplyMode, autoConnect: bot.autoConnect,
+      groupReplyMode: bot.groupReplyMode,
+      sessionMode: bot.sessionMode === 'new' ? 'new' : DEFAULT_SESSION_MODE,
+      autoConnect: bot.autoConnect,
       connection: { ...rawConn, botOpenId: maskFeishuId(rawConn.botOpenId) },
       ownerStatus: getOwnerPairingStatus(rawOwner),
       ownerPairing: maskOwnerState(rawOwner),

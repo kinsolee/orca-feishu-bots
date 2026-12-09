@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import * as fc from 'fast-check'
 import type { JsonValue } from 'orca/host'
-import { LocalCallbackServer } from '../src/bridge/callback-server'
+import { COMPACT_MCP_TOOLS, LocalCallbackServer } from '../src/bridge/callback-server'
 import { BotManager, type SecretStore } from '../src/core/bot-manager'
 import {
   buildConfigBackup,
@@ -14,6 +14,7 @@ import {
 } from '../src/core/config-backup'
 import { PanelDraftStore } from '../src/core/draft-store'
 import { evaluateIncomingMessage, extractBotRouteCommand, generatePairingCode } from '../src/core/guard'
+import { AUTOMATION_PROMPT } from '../src/core/setup-commands'
 import {
   isValidBotName,
   lookupKnownWebhookBot,
@@ -30,6 +31,13 @@ import {
   MAX_CARD_BYTES,
   truncateUtf8
 } from '../src/feishu/cards'
+import {
+  LAZY_CONTEXT_THRESHOLD_RUNES,
+  preparePromptWithContext,
+  runeLength,
+  UNTRUSTED_CONTEXT_CLOSE,
+  UNTRUSTED_CONTEXT_OPEN
+} from '../src/feishu/context'
 import {
   FRAME_METHOD_CONTROL,
   FRAME_METHOD_DATA,
@@ -422,10 +430,12 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
       domain: fc.constantFrom(FEISHU_OPEN_DOMAIN, LARK_OPEN_DOMAIN),
       targetBot: arbValidBotName(),
       webhookUrl: fc.oneof(fc.constant(''), arbHttpUrl()),
+      fastWebhookUrl: fc.oneof(fc.constant(''), arbHttpUrl()),
       extraRoutes: fc.array(fc.record({ name: arbValidBotName(), webhookUrl: arbHttpUrl() }), { maxLength: 3 }),
       allowedGroups: fc.array(arbIdentifier('oc_'), { maxLength: 3 }),
       allowGroupPrefixWithoutMention: fc.boolean(),
       groupReplyMode: fc.constantFrom<'in-place' | 'owner-dm'>('in-place', 'owner-dm'),
+      sessionMode: fc.constantFrom<'chat' | 'new'>('chat', 'new'),
       autoConnect: fc.boolean(),
       ownerKind: fc.constantFrom<'none' | 'paired' | 'prebound'>('none', 'paired', 'prebound')
     })
@@ -459,10 +469,12 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
             domain: item.domain,
             targetBot: item.targetBot,
             webhookUrl: item.webhookUrl,
+            ...(item.fastWebhookUrl ? { fastWebhookUrl: item.fastWebhookUrl } : {}),
             botRoutes: serializeExtraBotRoutes(uniqueRoutes),
             allowedChatIds: item.allowedGroups.join('\n'),
             allowGroupPrefixWithoutMention: item.allowGroupPrefixWithoutMention,
             groupReplyMode: item.groupReplyMode,
+            sessionMode: item.sessionMode,
             autoConnect: item.autoConnect,
             createdAt: 1000,
             updatedAt: 2000
@@ -495,6 +507,10 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
 
         const validated = parseAndValidateConfigBackup(json)
         assert.equal(validated.bots.length, profiles.length)
+        for (let idx = 0; idx < profiles.length; idx++) {
+          assert.equal(validated.bots[idx].sessionMode, profiles[idx].sessionMode)
+          assert.equal(validated.bots[idx].fastWebhookUrl ?? '', profiles[idx].fastWebhookUrl ?? '')
+        }
 
         // Mutate 1: inject appSecret -> must throw
         const withSecret = structuredClone(backup) as unknown as { bots: Array<Record<string, unknown>> }
@@ -1728,6 +1744,86 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
             assert.equal(decision.nextOwnerState.ownerUnionId, newUnionId)
             assert.equal(decision.nextOwnerState.ownerName, undefined)
           }
+        }
+      ),
+      { numRuns: PURE_RUNS }
+    )
+  })
+
+  // P12: Phase 3 protocol invariants (compact budgets, lazy context I-6, zero-token command auth, backup roundtrip)
+  test('P12: Phase 3 compact budgets, lazy context threshold + I-6 fence safety, and local command auth boundary', () => {
+    assert.ok(JSON.stringify(COMPACT_MCP_TOOLS).length <= 360)
+    assert.ok(AUTOMATION_PROMPT.length <= 180)
+
+    // 1. Lazy context threshold & I-6 neutralization across arbitrary adversarial strings.
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.constantFrom('a', '中', '🚀', '<<<', '>>>', '[Owner request]', '[  OWNER   REQUEST ]', '\n', '正文内容'),
+          { minLength: 1, maxLength: 120 }
+        ).map((parts) => parts.join('')),
+        fc.boolean(),
+        arbIdentifier('req_'),
+        (rawRef, isBareMergeForward, requestId) => {
+          const quoted = `[Quoted message]\nUser 1: ${rawRef}`
+          const prepared = preparePromptWithContext({
+            promptText: '请分析',
+            ctx: { quoted, messageCount: 1 },
+            isBareMergeForward,
+            requestId
+          })
+          const refRunes = runeLength(quoted.replace(/\r\n|[\r\u0085\u000b\u000c\u2028\u2029]/g, '\n'))
+          if (isBareMergeForward || refRunes <= LAZY_CONTEXT_THRESHOLD_RUNES) {
+            assert.equal(prepared.inlined, true)
+            assert.equal(prepared.lazyContext, undefined)
+            assert.ok(prepared.prompt.startsWith(UNTRUSTED_CONTEXT_OPEN))
+          } else {
+            assert.equal(prepared.inlined, false)
+            assert.ok(prepared.prompt.includes(`[RefContext:`))
+            assert.ok(prepared.prompt.includes(`feishu(op="ctx", id="${requestId}")`))
+            assert.ok(prepared.lazyContext?.startsWith(UNTRUSTED_CONTEXT_OPEN))
+            assert.ok(prepared.lazyContext?.endsWith(UNTRUSTED_CONTEXT_CLOSE))
+            const inner = prepared.lazyContext!.slice(
+              UNTRUSTED_CONTEXT_OPEN.length,
+              prepared.lazyContext!.length - UNTRUSTED_CONTEXT_CLOSE.length
+            )
+            assert.ok(!inner.includes('<<<'))
+            assert.ok(!inner.includes('>>>'))
+            assert.ok(!/\[\s*owner\s+request\s*\]/i.test(inner))
+          }
+        }
+      ),
+      { numRuns: PURE_RUNS }
+    )
+
+    // 2. Unauthorized senders (unpaired, wrong DM user, non-whitelisted group, group stranger) NEVER trigger local_command!
+    fc.assert(
+      fc.property(
+        fc.constantFrom('/status', '/bots', '/cancel', '/help', '/STATUS', '  /Help  '),
+        fc.constantFrom<'p2p' | 'group'>('p2p', 'group'),
+        fc.boolean(),
+        (cmdText, chatType, paired) => {
+          const decision = evaluateIncomingMessage(
+            makeIncomingMsg({
+              chatType,
+              chatId: chatType === 'p2p' ? 'oc_dm_stranger' : 'oc_grp_allowed',
+              senderOpenId: 'ou_unauthorized_user',
+              text: chatType === 'group' ? `@_user_1 ${cmdText}` : cmdText,
+              mentions: chatType === 'group' ? [{ key: '@_user_1', openId: 'ou_bot_1', name: 'Bot' }] : []
+            }),
+            {
+              ownerState: paired ? { ownerOpenId: 'ou_real_owner', ownerDmChatId: 'oc_dm_owner' } : {},
+              allowedChatIds: ['oc_grp_allowed'],
+              defaultRoute: { name: 'MainBot', webhookUrl: 'https://hooks.local/1', isDefault: true },
+              routes: [{ name: 'MainBot', webhookUrl: 'https://hooks.local/1', isDefault: true }],
+              botOpenId: 'ou_bot_1',
+              allowGroupPrefixWithoutMention: true,
+              appId: 'cli_p12',
+              now: 1000
+            }
+          )
+          assert.notEqual(decision.action, 'local_command')
+          assert.notEqual(decision.action, 'dispatch')
         }
       ),
       { numRuns: PURE_RUNS }

@@ -2,11 +2,19 @@
 // Bot progress/complete/fail/notify callbacks, timeout sweeping, and reconnect delivery flush.
 import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from '../bridge/callback-server'
-import { buildNoticeCard } from '../feishu/cards'
-import { buildMessageContext, composePromptWithContext, CONTEXT_LIMITS } from '../feishu/context'
+import { buildLocalCommandCard, buildNoticeCard } from '../feishu/cards'
+import { buildMessageContext, CONTEXT_LIMITS, preparePromptWithContext } from '../feishu/context'
 import type { FeishuClient, FeishuIncomingMessage } from '../feishu/types'
-import { maskFeishuId, type BotConnectionSnapshot, type BotProfile, type BridgeRequestRecord, type GlobalSettings, type OwnerPairingState } from '../types'
-import { buildConversationKey, evaluateIncomingMessage, parseAllowedChatIds } from './guard'
+import {
+  DEFAULT_SESSION_MODE,
+  maskFeishuId,
+  type BotConnectionSnapshot,
+  type BotProfile,
+  type BridgeRequestRecord,
+  type GlobalSettings,
+  type OwnerPairingState
+} from '../types'
+import { buildConversationKey, evaluateIncomingMessage, parseAllowedChatIds, type LocalCommandName } from './guard'
 import {
   alreadySettledOutcome,
   authorizeRecordDelivery,
@@ -25,6 +33,17 @@ import { createKeyedSerialQueue, errText, unrefTimer } from './utils'
 import type { BotDispatcher } from './webhook'
 
 const TIMEOUT_RETRY_MS = 30_000, PREPARING_TIMEOUT_RETRY_MS = 5_000, LAZY_BOT_INFO_WAIT_MS = 1_500
+export const MAX_LAZY_CONTEXTS = 200
+
+function formatUptime(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000))
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  if (min < 60) return `${min}m ${sec % 60}s`
+  const hr = Math.floor(min / 60)
+  if (hr < 24) return `${hr}h ${min % 60}m`
+  return `${Math.floor(hr / 24)}d ${hr % 24}h`
+}
 
 export interface IncomingResult { handled: boolean; reason?: string; requestId?: string }
 export interface RequestEngineEnv {
@@ -40,9 +59,11 @@ export interface RequestEngineEnv {
   log: (msg: string) => void
 }
 type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
+type LocalCommandDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'local_command' }>
 
 export class RequestEngine {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly lazyContexts = new Map<string, string>()
   private readonly withRequestLock = createKeyedSerialQueue()
   private readonly preparingRequestIds = new Set<string>()
   private readonly lateDeliveries = new Set<string>()
@@ -57,7 +78,19 @@ export class RequestEngine {
     void task.finally(() => this.backgroundTasks.delete(task))
   }
 
+  private storeLazyContext(requestId: string, text: string): void {
+    this.lazyContexts.delete(requestId)
+    this.lazyContexts.set(requestId, text)
+    while (this.lazyContexts.size > MAX_LAZY_CONTEXTS) {
+      const oldest = this.lazyContexts.keys().next().value
+      if (oldest === undefined || oldest === requestId) break
+      this.lazyContexts.delete(oldest)
+    }
+  }
+
   hasActiveTimer = (requestId: string): boolean => this.timers.has(requestId)
+  hasLazyContext = (requestId: string): boolean => this.lazyContexts.has(requestId)
+  lazyContextCount = (): number => this.lazyContexts.size
 
   private deliveryEnv(): DeliveryEnv {
     return {
@@ -80,6 +113,7 @@ export class RequestEngine {
     this.disposed = true
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
+    this.lazyContexts.clear()
     this.pendingReactions.clear()
   }
 
@@ -166,6 +200,12 @@ export class RequestEngine {
       }
     }
 
+    if (decision.action === 'local_command') {
+      return {
+        completion: this.handleLocalCommand({ bot, msg, decision, ownerState, client, conn, currentNow })
+      }
+    }
+
     const { record, conv, timeoutMs } = gate.accepted!
     const existingBinding = this.env.store.getBinding(conv.conversationKey)
     await this.env.store.upsertBinding({
@@ -246,18 +286,28 @@ export class RequestEngine {
       })
 
       const context = await buildMessageContext({ client, msg, ownerOpenId: this.env.store.getOwnerState(bot.id).ownerOpenId, log: this.env.log })
-      promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')
+      const prepared = preparePromptWithContext({
+        promptText: decision.promptText,
+        ctx: context,
+        isBareMergeForward: msg.messageType === 'merge_forward',
+        requestId
+      })
+      promptForBot = prepared.prompt
+      if (prepared.lazyContext) this.storeLazyContext(requestId, prepared.lazyContext)
     }
 
     if (await this.withRequestLock(requestId, async () => this.isSettled(requestId))) {
+      this.lazyContexts.delete(requestId)
       return { handled: true, reason: 'already_settled', requestId }
     }
 
+    const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
+    const useFastRoute = Boolean(fastUrl && !decision.routeExplicit && msg.messageType === 'merge_forward')
     const dispatchRes = await this.env.dispatcher.dispatch({
-      request_id: requestId, conversation_key: record.conversationKey, chat_type: msg.chatType,
-      message_id: msg.messageId, thread_id: msg.threadId, sender_name: displaySenderName(record.senderName),
-      target_bot: targetBot, text: promptForBot, received_at: new Date(currentNow).toISOString()
-    }, { webhookUrl: decision.webhookUrl })
+      target_bot: targetBot, chat_type: msg.chatType, sender_name: displaySenderName(record.senderName),
+      thread_id: msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
+      conversation_key: record.conversationKey, request_id: requestId, text: promptForBot
+    }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl })
 
     if (!dispatchRes.accepted) {
       return this.withRequestLock(requestId, async (): Promise<IncomingResult> => {
@@ -319,6 +369,127 @@ export class RequestEngine {
 
   handleBotNotify = (input: { conversationKey: string; text: string }): Promise<CallbackOutcome> =>
     deliverBotNotify(this.deliveryEnv(), input)
+
+  async handleBotContext(input: { requestId: string }): Promise<CallbackOutcome> {
+    await this.env.store.load()
+    const req = this.env.store.getRequest(input.requestId)
+    const context = this.lazyContexts.get(input.requestId)
+    if (!req || req.kind === 'notify' || !context) {
+      return { ok: false, code: 'not_found', error: 'context_not_found', message: `No lazy context found for request_id: ${input.requestId}` }
+    }
+    const auth = authorizeRecordDelivery(this.deliveryEnv(), req)
+    if (!auth.ok) return { ok: false, code: 'forbidden', error: 'forbidden', message: auth.message }
+    return { ok: true, request_id: input.requestId, context }
+  }
+
+  private findActiveConversationRequests(botId: string, msg: FeishuIncomingMessage): BridgeRequestRecord[] {
+    return this.env.store.listAllRequests().filter((r) => {
+      if (r.botId !== botId || r.kind === 'notify' || r.outcome || r.status === 'posted') return false
+      if (r.chatId !== msg.chatId) return false
+      if (msg.chatType === 'p2p') return true
+      return msg.threadId ? r.threadId === msg.threadId : !r.threadId
+    })
+  }
+
+  private async handleLocalCommand(input: {
+    bot: BotProfile
+    msg: FeishuIncomingMessage
+    decision: LocalCommandDecision
+    ownerState: OwnerPairingState
+    client: FeishuClient | null
+    conn: BotConnectionSnapshot
+    currentNow: number
+  }): Promise<IncomingResult> {
+    const { bot, msg, decision, ownerState, client, conn, currentNow } = input
+    const { defaultRoute, routes } = resolveBotRoutes(bot)
+    const cmd: LocalCommandName = decision.command
+    let title = '指令'
+    let markdown = ''
+
+    if (cmd === 'status') {
+      title = '运行状态'
+      const stateLabel =
+        conn.state === 'connected' ? '在线' : conn.state === 'connecting' ? '连接中' : conn.state === 'error' ? '连接异常' : '离线'
+      const uptime = conn.state === 'connected' && conn.since > 0 ? formatUptime(currentNow - conn.since) : '-'
+      const health = conn.botInfoStatus === 'ok' ? '健康' : conn.botInfoStatus === 'retrying' ? `重试中(${conn.botInfoRetryCount})` : conn.botInfoStatus
+      const convActive = this.findActiveConversationRequests(bot.id, msg)
+      const botActive = this.env.store.listAllRequests().filter((r) => r.botId === bot.id && r.kind !== 'notify' && !r.outcome && r.status !== 'posted')
+      const sessionMode = bot.sessionMode === 'new' ? 'new（每次新建会话）' : `${DEFAULT_SESSION_MODE}（热会话复用）`
+      markdown = [
+        `- **连接状态**：${stateLabel}（在线时长 ${uptime} · 健康度：${health}）`,
+        `- **主路由**：\`${defaultRoute.name}\`（Webhook ${defaultRoute.webhookUrl ? '已配置' : '未配置'}）`,
+        `- **会话模式**：\`${sessionMode}\``,
+        `- **轻量快路由**：${bot.fastWebhookUrl?.trim() ? '已配置（纯转发摘要自动分流）' : '未配置'}`,
+        `- **活跃请求**：当前会话 **${convActive.length}** 条 · 本机器人共 **${botActive.length}** 条`
+      ].join('\n')
+    } else if (cmd === 'bots') {
+      title = '可用路由列表'
+      const lines = routes.map((r) =>
+        `- **\`/${r.name}\`**（${r.isDefault ? '默认主路由' : '次要路由'} · ${r.webhookUrl ? '已配置' : '未配置'}）`
+      )
+      if (bot.fastWebhookUrl?.trim()) {
+        lines.push('- **轻量快模型路由**（`fastWebhookUrl` · 已配置，自动承接纯转发摘要）')
+      }
+      lines.push('', '发送 `/<Bot名> <任务>` 可切换到对应路由（群内需 `@机器人` 或开启免 `@`）。')
+      markdown = lines.join('\n')
+    } else if (cmd === 'cancel') {
+      title = '取消请求'
+      const targets = this.findActiveConversationRequests(bot.id, msg)
+      const cancelledIds: string[] = []
+      for (const req of targets) {
+        const cancelled = await this.withRequestLock(req.requestId, async () => {
+          const cur = this.env.store.getRequest(req.requestId)
+          if (!cur || cur.outcome || cur.status === 'posted') return false
+          const at = this.env.now()
+          this.clearTimer(req.requestId)
+          this.lazyContexts.delete(req.requestId)
+          const staged = await this.env.store.updateRequest(req.requestId, (r) => ({
+            ...r, status: 'failed', outcome: 'failed', errorMessage: '已由用户取消', completedAt: at, updatedAt: at
+          }))
+          if (staged) await deliverTerminalCard(this.deliveryEnv(), staged)
+          return true
+        })
+        if (cancelled) cancelledIds.push(req.requestId)
+      }
+      if (cancelledIds.length > 0) this.env.emitSnapshot()
+      markdown = cancelledIds.length > 0
+        ? `已取消当前会话的 **${cancelledIds.length}** 条进行中请求：\n${cancelledIds.map((id) => `- \`${id}\``).join('\n')}`
+        : '当前会话没有进行中的请求。'
+    } else {
+      title = '本地指令帮助'
+      markdown = [
+        '以下指令在本地直接响应（**0 Token**，不唤醒 LLM）：',
+        '- `/status` — 查看连接状态、会话模式与当前活跃请求',
+        '- `/bots` — 列出主路由、次要 `/Bot名` 路由与轻量路由',
+        '- `/cancel` — 取消当前会话所有进行中的请求',
+        '- `/help` — 查看本帮助说明',
+        '',
+        '路由切换：私聊发 `/<Bot名> <任务>`，白名单群内发 `@机器人 /<Bot名> <任务>`。'
+      ].join('\n')
+    }
+
+    const uuid = `cmd-${cmd}-${msg.messageId}`.slice(0, 50)
+    const privateTarget = ownerDmTargetFor(msg, bot.groupReplyMode, ownerState)
+    const card = buildLocalCommandCard({
+      botName: bot.name,
+      title,
+      markdown,
+      source: privateTarget ? { chatId: msg.chatId, domain: bot.domain } : undefined
+    })
+
+    if (msg.chatType === 'group' && bot.groupReplyMode === 'owner-dm') {
+      if (client && privateTarget) {
+        await sendOwnerDmCard(client, privateTarget, card, uuid, this.env.log).catch((err) =>
+          this.env.log(`owner DM local command card failed: ${errText(err)}`)
+        )
+      } else {
+        this.env.log(`owner-dm mode: suppressed group local command reply (${cmd})`)
+      }
+    } else if (client) {
+      await client.replyCard({ messageId: msg.messageId, card, replyInThread: decision.replyInThreadPreferred, uuid })
+    }
+    return { handled: true, reason: `local_${cmd}` }
+  }
 
   async handleTimeout(requestId: string): Promise<boolean> {
     if (this.disposed) return false
@@ -385,6 +556,7 @@ export class RequestEngine {
     }))
     if (!staged) return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }
     this.clearTimer(requestId)
+    this.lazyContexts.delete(requestId)
     if (outcome === 'timeout' || outcome === 'failed') {
       this.env.onNotify?.(`Feishu Bots 请求${outcome === 'timeout' ? '超时' : '失败'}`, `${staged.requestId}: ${staged.errorMessage ?? ''}`.slice(0, 140))
     }

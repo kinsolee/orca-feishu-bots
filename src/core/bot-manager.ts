@@ -6,6 +6,7 @@ import type { FeishuClient, FeishuIncomingMessage } from '../feishu/types'
 import { FeishuWsClient } from '../feishu/ws-client'
 import type { AddBotRouteInput, CreateBotInput, RemoveBotRouteInput, UpdateBotInput } from '../protocol'
 import {
+  DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
   secretKeyForBot,
   type BotConnectionSnapshot,
@@ -55,6 +56,18 @@ const normalizeDomain = (raw: string | undefined, fb = FEISHU_OPEN_DOMAIN): stri
 
 const assertValidTargetBot = (name: string, msg = INVALID_TARGET_BOT_MSG): void => {
   if (!name || name.length > 80 || !isValidBotName(name)) throw new Error(msg)
+}
+
+const normalizeOptionalFastWebhookUrl = (raw: string | undefined): string => {
+  const clean = raw?.trim() ?? ''
+  if (!clean) return ''
+  if (/[\r\n]/.test(clean) || clean.length > 2048) throw new Error('轻量路由 Webhook URL 格式无效')
+  let parsed: URL
+  try { parsed = new URL(clean) } catch { throw new Error('轻量路由 Webhook URL 格式无效（必须为 http:// 或 https:// 链接）') }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.host) {
+    throw new Error('轻量路由 Webhook URL 协议无效（仅支持 http:// 或 https://）')
+  }
+  return clean
 }
 
 export class BotManager {
@@ -121,6 +134,8 @@ export class BotManager {
   }
 
   hasActiveTimer = (requestId: string): boolean => this.engine.hasActiveTimer(requestId)
+  hasLazyContext = (requestId: string): boolean => this.engine.hasLazyContext(requestId)
+  lazyContextCount = (): number => this.engine.lazyContextCount()
   hasRuntime = (botId: string): boolean => this.runtimes.has(botId)
 
   async refreshLocalOrcaBots(options?: { emit?: boolean }): Promise<LocalOrcaBot[]> {
@@ -163,12 +178,15 @@ export class BotManager {
     if (!appSecret) throw new Error('Feishu App Secret 不能为空')
     assertValidTargetBot(targetBot)
 
+    const fastWebhookUrl = normalizeOptionalFastWebhookUrl(input.fastWebhookUrl)
     const profile = this.makeProfile({
       name, appId, domain: normalizeDomain(input.domain), targetBot,
       webhookUrl: input.webhookUrl?.trim() || this.resolveSavedWebhook(input.reuseWebhookFromBot ?? '', false),
+      ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes: input.botRoutes?.trim() ?? '', allowedChatIds: input.allowedChatIds?.trim() ?? '',
       allowGroupPrefixWithoutMention: Boolean(input.allowGroupPrefixWithoutMention),
       groupReplyMode: input.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
+      sessionMode: input.sessionMode === 'new' ? 'new' : DEFAULT_SESSION_MODE,
       autoConnect: input.autoConnect !== false
     }, this.now())
 
@@ -205,13 +223,24 @@ export class BotManager {
         assertValidTargetBot(nextTargetBot)
       }
 
+      const nextFastWebhookUrl =
+        input.fastWebhookUrl !== undefined
+          ? normalizeOptionalFastWebhookUrl(input.fastWebhookUrl)
+          : existing.fastWebhookUrl
+      const nextSessionMode =
+        input.sessionMode === 'chat' || input.sessionMode === 'new'
+          ? input.sessionMode
+          : existing.sessionMode ?? DEFAULT_SESSION_MODE
+
       const updated = this.makeProfile({
         name: input.name !== undefined ? input.name.trim() || existing.name : existing.name,
         appId: nextAppId || existing.appId, domain: nextDomain, targetBot: nextTargetBot, webhookUrl: nextWebhookUrl,
+        ...(nextFastWebhookUrl ? { fastWebhookUrl: nextFastWebhookUrl } : {}),
         botRoutes: input.botRoutes !== undefined ? input.botRoutes.trim() : existing.botRoutes,
         allowedChatIds: input.allowedChatIds !== undefined ? input.allowedChatIds.trim() : existing.allowedChatIds,
         allowGroupPrefixWithoutMention: input.allowGroupPrefixWithoutMention ?? existing.allowGroupPrefixWithoutMention,
         groupReplyMode: input.groupReplyMode === 'owner-dm' || input.groupReplyMode === 'in-place' ? input.groupReplyMode : existing.groupReplyMode,
+        sessionMode: nextSessionMode,
         autoConnect: input.autoConnect ?? existing.autoConnect
       }, this.now(), existing)
 
@@ -462,6 +491,7 @@ export class BotManager {
   handleBotComplete = (i: { requestId: string; answer: string }) => this.engine.handleBotComplete(i)
   handleBotFail = (i: { requestId: string; error: string }) => this.engine.handleBotFail(i)
   handleBotNotify = (i: { conversationKey: string; text: string }) => this.engine.handleBotNotify(i)
+  handleBotContext = (i: { requestId: string }) => this.engine.handleBotContext(i)
   sweepTimeouts = (nowOverride?: number) => this.engine.sweepTimeouts(nowOverride)
   flushPendingDeliveries = (targetBotId?: string) => this.engine.flushPendingDeliveries(targetBotId)
 

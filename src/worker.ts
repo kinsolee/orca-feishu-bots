@@ -82,7 +82,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       port, runtimeFilePath: resolveRuntimeFilePath(),
       handlers: {
         onProgress: (i) => manager.handleBotProgress(i), onComplete: (i) => manager.handleBotComplete(i),
-        onFail: (i) => manager.handleBotFail(i), onNotify: (i) => manager.handleBotNotify(i)
+        onFail: (i) => manager.handleBotFail(i), onNotify: (i) => manager.handleBotNotify(i),
+        onContext: (i) => manager.handleBotContext(i)
       },
       onActivity: () => void store.recordMcpSeen(now()).then(() => manager.emitSnapshot()).catch(() => undefined),
       log

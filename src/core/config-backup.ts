@@ -2,10 +2,12 @@
 // NEVER reads, accepts, or serializes `appSecret` (secrets stay strictly in OS vault `secrets:own`).
 import {
   CONFIG_BACKUP_SCHEMA_VERSION,
+  DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
   LARK_OPEN_DOMAIN,
   type BotCoreFields,
   type BotProfile,
+  type BotSessionMode,
   type ConfigBackupDomain,
   type ConfigBackupOwnerV1,
   type ConfigBackupV1,
@@ -78,10 +80,12 @@ export function buildConfigBackup(
       return {
         name: bot.name, appId: bot.appId, domain: domainToBackupKey(bot.domain), targetBot: bot.targetBot,
         webhookUrl: bot.webhookUrl,
+        ...(bot.fastWebhookUrl?.trim() ? { fastWebhookUrl: bot.fastWebhookUrl.trim() } : {}),
         botRoutes: parseExtraBotRoutes(bot.botRoutes).map(({ name, webhookUrl }) => ({ name, webhookUrl })),
         allowedGroups: parseAllowedChatIds(bot.allowedChatIds),
         allowGroupPrefixWithoutMention: Boolean(bot.allowGroupPrefixWithoutMention),
         groupReplyMode: bot.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
+        sessionMode: bot.sessionMode === 'new' ? 'new' : DEFAULT_SESSION_MODE,
         autoConnect: bot.autoConnect !== false,
         owner: buildOwnerRecord({
           ownerOpenId: clean(o.ownerOpenId), ownerDmChatId: clean(o.ownerDmChatId), ownerUnionId: clean(o.ownerUnionId),
@@ -219,15 +223,22 @@ export function parseAndValidateConfigBackup(rawJson: string): ValidatedConfigBa
     if (mode !== undefined && mode !== 'in-place' && mode !== 'owner-dm') {
       throw new Error(`${p}的 groupReplyMode 仅支持 in-place 或 owner-dm`)
     }
+    const sessionMode = rawBot.sessionMode
+    if (sessionMode !== undefined && sessionMode !== 'chat' && sessionMode !== 'new') {
+      throw new Error(`${p}的 sessionMode 仅支持 chat 或 new`)
+    }
+    const fastWebhookUrl = httpUrl(rawBot.fastWebhookUrl, `${p}的 fastWebhookUrl`, false)
 
     return {
       name: reqStr(rawBot.name, `${p}缺少有效的 name`, `${p}的名称不能为空且不能超过 ${MAX_NAME_LEN} 字符`, MAX_NAME_LEN),
       appId, domain,
       targetBot: reqStr(rawBot.targetBot, `${p}缺少有效的 targetBot`, `${p}的 targetBot 格式无效`, MAX_NAME_LEN, VALID_BOT_NAME_RE),
       webhookUrl: httpUrl(rawBot.webhookUrl, `${p}的 webhookUrl`, false),
+      ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes, allowedChatIds,
       allowGroupPrefixWithoutMention: optBool(rawBot.allowGroupPrefixWithoutMention, `${p}的 allowGroupPrefixWithoutMention`, false),
       groupReplyMode: (mode ?? 'in-place') as GroupReplyMode,
+      sessionMode: (sessionMode ?? DEFAULT_SESSION_MODE) as BotSessionMode,
       autoConnect: optBool(rawBot.autoConnect, `${p}的 autoConnect`, true),
       owner: validateOwner(rawBot.owner, appId, p)
     }
