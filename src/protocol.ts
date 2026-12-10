@@ -81,6 +81,7 @@ declare module 'orca' {
     'history.compact': { output: HistoryMaintenanceResult }
     'history.prune': { input: { retention: HistoryPruneRetention }; output: HistoryMaintenanceResult }
     'history.clear': { output: HistoryMaintenanceResult }
+    'memberRejections.clear': { output: BridgeSnapshot }
   }
 
   interface PluginPanelEvents {

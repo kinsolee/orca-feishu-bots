@@ -10,6 +10,7 @@ import type {
   DailyUsageBucket,
   HistoryPruneRetention,
   OwnerPairingState,
+  MemberRejection,
   StorageStats
 } from '../types'
 import { applyRollupDelta, buildRequestRollupEntries, cloneBucket } from './usage-rollup'
@@ -213,6 +214,8 @@ export interface HistoryMaintenanceStats {
 }
 
 export class BridgeStore {
+  private readonly memberRejectionsCol: BoundedCollection
+  private memberRejections: MemberRejection[] = []
   private readonly legacyBindings: BoundedCollection
   private readonly legacyRequests: BoundedCollection
   private readonly activeRequestsCol: BoundedCollection
@@ -261,6 +264,7 @@ export class BridgeStore {
   private requestsRootIsV2 = false
 
   constructor(private readonly storage: KeyValueStorage) {
+    this.memberRejectionsCol = new BoundedCollection(storage, 'feishu-bots:member-rejections:v1')
     this.legacyBindings = new BoundedCollection(storage, STORAGE_KEYS.bindings)
     this.legacyRequests = new BoundedCollection(storage, STORAGE_KEYS.requests)
     this.activeRequestsCol = new BoundedCollection(storage, `${STORAGE_KEYS.requests}:active`)
@@ -288,6 +292,7 @@ export class BridgeStore {
   }
 
   private async loadState(): Promise<void> {
+    this.memberRejections = (await this.memberRejectionsCol.load()).filter((entry) => isPlainObject(entry) && typeof entry.botId === 'string' && typeof entry.openId === 'string') as unknown as MemberRejection[]
     const [rawBots, rawOwners, rawDedupeRoot, rawBindingsRoot, rawRequestsRoot, rawSetup] = await Promise.all([
       this.storage.get(STORAGE_KEYS.bots),
       this.storage.get(STORAGE_KEYS.owners),
@@ -598,6 +603,38 @@ export class BridgeStore {
     })
   }
 
+  getMemberRejections(botId: string, appId: string): MemberRejection[] {
+    return structuredClone(this.memberRejections.filter((entry) => entry.botId === botId && entry.appId === appId))
+  }
+
+  async saveMemberRejection(entry: MemberRejection): Promise<void> {
+    return this.enqueue(async () => {
+      await this.load()
+      const sameGroup = this.memberRejections.filter((item) => item.botId === entry.botId && item.chatId === entry.chatId).slice(0, 19)
+      const others = this.memberRejections.filter((item) => item.botId !== entry.botId || item.chatId !== entry.chatId)
+      const next = [entry, ...sameGroup, ...others].sort((left, right) => right.at - left.at).slice(0, 1000)
+      await this.memberRejectionsCol.save(next as unknown as JsonValue[])
+      this.memberRejections = next
+    })
+  }
+
+  async clearMemberRejections(botId: string): Promise<void> {
+    return this.enqueue(async () => {
+      await this.load()
+      const next = this.memberRejections.filter((entry) => entry.botId !== botId)
+      await this.memberRejectionsCol.save(next as unknown as JsonValue[])
+      this.memberRejections = next
+    })
+  }
+
+  async clearAllMemberRejections(): Promise<void> {
+    return this.enqueue(async () => {
+      await this.load()
+      await this.memberRejectionsCol.save([])
+      this.memberRejections = []
+    })
+  }
+
   async deleteBot(botId: string): Promise<boolean> {
     return this.enqueue(async () => {
       await this.load()
@@ -606,6 +643,9 @@ export class BridgeStore {
       nextBots.delete(botId)
       await writeBoundedValue(this.storage, STORAGE_KEYS.bots, Array.from(nextBots.values()))
       this.botsMap = nextBots
+      const remainingRejections = this.memberRejections.filter((entry) => entry.botId !== botId)
+      await this.memberRejectionsCol.save(remainingRejections)
+      this.memberRejections = remainingRejections
       if (this.ownersMap.has(botId)) {
         const nextOwners = new Map(this.ownersMap)
         nextOwners.delete(botId)
@@ -1147,6 +1187,11 @@ export class BridgeStore {
       this.usageRollupMap.clear()
       this.usageLedgerMap.clear()
       this.dirtyUsageRollup = true
+
+      if (this.memberRejections.length > 0) {
+        await this.memberRejectionsCol.save([])
+        this.memberRejections = []
+      }
 
       const dedupeBotsToDelete = Array.from(new Set([...this.dedupeByBot.keys(), ...this.persistedDedupeBots]))
       for (const botId of dedupeBotsToDelete) {

@@ -33,6 +33,7 @@ import {
 import { connectionBadge } from './bot-list'
 import { DOMAIN_OPTIONS, OrcaBotPicker, WebhookField } from './orca-bot-picker'
 import { AccessAndOwnerSection, SetupAndTechSection } from './owner-setup'
+import { MemberAccessEditor } from './member-access'
 import {
   busyAtom,
   cancelEditMode,
@@ -156,6 +157,7 @@ export function BotEditForm(props: {
             checked={draft.allowGroupPrefixWithoutMention}
             onChange={(v) => updateEditDraft((d) => ({ ...d, allowGroupPrefixWithoutMention: v }))}
           />
+          <MemberAccessEditor draft={draft} rejections={bot.recentMemberRejections ?? []} onChange={updateEditDraft} />
           <Select
             label="Automation 会话模式"
             value={draft.sessionMode ?? DEFAULT_SESSION_MODE}

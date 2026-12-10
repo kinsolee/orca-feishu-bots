@@ -37,6 +37,27 @@ import {
 import type { FeishuIncomingMessage, FeishuMessageItem } from './types'
 import { FeishuWsClient, parseFeishuReceiveEvent } from './ws-client'
 
+describe('Group member name lookup', () => {
+  test('uses open_id pagination, returns matching names and bounds large groups to three pages', async () => {
+    const urls: string[] = []
+    let includeTarget = true
+    const client = new FeishuOpenApiClient({ appId: 'cli_test', appSecret: 'test', domain: 'https://open.feishu.cn', fetchImpl: (async (input) => {
+      const url = String(input)
+      if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: 'fake-token', expire: 7200 }))
+      urls.push(url)
+      const token = new URL(url).searchParams.get('page_token')
+      return new Response(JSON.stringify({ code: 0, data: { items: token && includeTarget ? [{ member_id: 'ou_target', name: ' 妈妈 ' }] : [{ member_id: 'ou_other', name: 'Other' }], has_more: true, page_token: `page-${urls.length}` } }))
+    }) as typeof fetch })
+    assert.equal(await client.getChatMemberName('oc_group', 'ou_target'), '妈妈')
+    assert.equal(urls.length, 2)
+    assert.ok(urls.every((url) => url.includes('/chats/oc_group/members?') && url.includes('member_id_type=open_id')))
+    assert.equal(new URL(urls[1]).searchParams.get('page_token'), 'page-1')
+    includeTarget = false
+    assert.equal(await client.getChatMemberName('oc_group', 'ou_missing'), undefined)
+    assert.equal(urls.length, 5)
+  })
+})
+
 // Minimal RFC 6455 binary WebSocket frame encoder/decoder for loopback WS reconnect tests.
 function encodeWsBinary(payload: Uint8Array): Uint8Array {
   const len = payload.length

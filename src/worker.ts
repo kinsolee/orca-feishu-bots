@@ -285,6 +285,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     panels.handle('history.compact', () => manager.compactHistory()),
     panels.handle('history.prune', ({ retention }) => manager.pruneHistory(retention)),
     panels.handle('history.clear', () => manager.clearHistoryAndStats()),
+    snapRpc('memberRejections.clear', () => manager.clearMemberRejections()),
     orca.commands.register('feishu-bots.reconnect', async () => {
       await manager.reconnectAll()
       const s = manager.getSnapshot().stats

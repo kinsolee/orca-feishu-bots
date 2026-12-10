@@ -1,6 +1,7 @@
 // Request state machine: Phase 1 durable acceptance, Phase 2 context & webhook dispatch,
 // Bot progress/complete/fail/notify callbacks, timeout sweeping, and reconnect delivery flush.
 import { randomUUID } from 'node:crypto'
+import { MemberNoticeThrottle, MemberRateLimiter, memberPayload, neutralizeMemberText, rosterLabels, safeMemberLabel, senderHeader, resolveMemberIdentity } from './member-access'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { deliverOutboundMessage, type OutboundMessageInput } from './outbound-message'
 import { buildLocalCommandCard, buildNoticeCard } from '../feishu/cards'
@@ -71,6 +72,9 @@ type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { ac
 type LocalCommandDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'local_command' }>
 
 export class RequestEngine {
+  private readonly memberRateLimiter = new MemberRateLimiter()
+  private readonly memberNoticeThrottle = new MemberNoticeThrottle()
+  private readonly memberNames = new Map<string, { name?: string; expiresAt: number }>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly lazyContexts = new Map<string, string>()
   private readonly withRequestLock = createKeyedSerialQueue()
@@ -159,10 +163,40 @@ export class RequestEngine {
       this.env.updateClientStatus(botId, conn)
     }
 
+    const ownerStateBeforeGate = this.env.store.getOwnerState(botId)
+    const rosterLabel = bot.groupAccess?.[msg.chatId]?.roster?.find((entry) => entry.openId === msg.senderOpenId)?.label
+    const wantsMemberName = Boolean(
+      bot.enableMemberAccess && ownerStateBeforeGate.ownerOpenId && client?.getChatMemberName && msg.chatType === 'group' && !msg.senderName && !rosterLabel
+      && msg.senderOpenId !== ownerStateBeforeGate.ownerOpenId && !this.env.store.hasMessageId(botId, msg.messageId)
+      && this.memberNoticeThrottle.peek(botId, msg.senderOpenId, currentNow)
+    )
+    if (wantsMemberName) {
+      const preview = evaluateIncomingMessage(msg, { ownerState: this.env.store.getOwnerState(botId), allowedChatIds, defaultRoute, routes, botOpenId: conn.botOpenId, enableMemberAccess: true, groupAccess: bot.groupAccess, appId: bot.appId, now: currentNow })
+      const lookupName = client?.getChatMemberName?.bind(client)
+      if (lookupName && preview.action !== 'ignore') {
+        const key = JSON.stringify([botId, bot.appId, bot.domain, msg.chatId, msg.senderOpenId])
+        let cached = this.memberNames.get(key)
+        if (!cached || cached.expiresAt <= currentNow) {
+          const controller = new AbortController()
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const name = await Promise.race([
+            lookupName(msg.chatId, msg.senderOpenId, controller.signal).catch(() => undefined),
+            new Promise<undefined>((resolve) => { timer = setTimeout(() => { controller.abort(); resolve(undefined) }, 2_000) })
+          ])
+          if (timer) clearTimeout(timer)
+          cached = { name, expiresAt: currentNow + 60_000 }
+          if (this.memberNames.size >= 1_000) this.memberNames.delete(this.memberNames.keys().next().value!)
+          this.memberNames.set(key, cached)
+        }
+        if (cached.name) msg = { ...msg, senderName: cached.name }
+      }
+    }
+
     const gate = await this.env.serializeGuard(async () => {
       const ownerState = this.env.store.getOwnerState(botId)
-      const decision = evaluateIncomingMessage(msg, {
+      let decision = evaluateIncomingMessage(msg, {
         ownerState, allowedChatIds, defaultRoute, routes, botOpenId: conn.botOpenId,
+        enableMemberAccess: bot.enableMemberAccess, groupAccess: bot.groupAccess, memberRejectionText: bot.memberRejectionText,
         allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention, appId: bot.appId, now: currentNow
       })
       if (decision.action === 'ignore' || this.env.store.hasMessageId(botId, msg.messageId) || this.env.store.hasRequestForMessage(botId, msg.messageId)) {
@@ -170,11 +204,33 @@ export class RequestEngine {
       }
       if (!(await this.env.store.claimMessageId(botId, msg.messageId, currentNow))) return { decision, ownerState, claimed: false }
 
+      if (decision.action === 'dispatch' && decision.identity && decision.identity.role !== 'owner' && !this.memberRateLimiter.allows(botId, msg.senderOpenId, currentNow)) {
+        decision = { action: 'reply_only', reason: 'member_rate_limited', replyText: '请求太频繁，请稍后再试（每分钟最多 5 次）。' }
+      }
+
+      if (decision.action === 'reply_only' && decision.reason.startsWith('member_') && !this.memberNoticeThrottle.consume(botId, msg.senderOpenId, currentNow, decision.reason)) {
+        decision = { action: 'reply_only', reason: 'member_notice_throttled', replyText: '' }
+      }
+
+      if (decision.action === 'reply_only' && decision.reason === 'member_denied') {
+        const identity = resolveMemberIdentity({ senderOpenId: msg.senderOpenId, senderName: msg.senderName, ownerOpenId: ownerState.ownerOpenId, ownerName: ownerState.ownerName, access: bot.groupAccess?.[msg.chatId] })
+        const denied = this.buildRequestRecord(msg, { action: 'dispatch', targetBot: defaultRoute.name, webhookUrl: defaultRoute.webhookUrl, promptText: '', replyInThreadPreferred: false, routeExplicit: false }, bot, ownerState, currentNow).record
+        const label = safeMemberLabel(identity?.label || msg.senderName?.trim() || '未命名成员')
+        try {
+          await this.env.store.saveRequest({ ...denied, senderName: label, senderLabel: label, denialReason: decision.reason, status: 'failed', outcome: 'failed', errorMessage: decision.replyText })
+        } catch (err) {
+          await this.env.store.releaseMessageId(botId, msg.messageId).catch(() => undefined)
+          throw err
+        }
+        await this.env.store.saveMemberRejection({ botId, appId: bot.appId, chatId: msg.chatId, openId: msg.senderOpenId, label, messageId: msg.messageId, at: currentNow, reason: decision.reason }).catch((err) => this.env.log(`member rejection history failed: ${errText(err)}`))
+      }
+
       if (decision.action === 'dispatch') {
         const accepted = this.buildRequestRecord(msg, decision, bot, ownerState, currentNow)
         this.preparingRequestIds.add(accepted.record.requestId)
         try {
           await this.env.store.saveRequest(accepted.record)
+          if (decision.identity && decision.identity.role !== 'owner') this.memberRateLimiter.consume(botId, msg.senderOpenId, currentNow)
         } catch (err) {
           this.preparingRequestIds.delete(accepted.record.requestId)
           await this.env.store.releaseMessageId(botId, msg.messageId).catch(() => undefined)
@@ -197,17 +253,19 @@ export class RequestEngine {
     const { decision, ownerState } = gate
     if (decision.action === 'ignore') return done({ handled: false, reason: decision.reason })
     if (!gate.claimed) return done({ handled: false, reason: 'duplicate_message' })
+    if (decision.action === 'reply_only' && decision.reason === 'member_notice_throttled') return done({ handled: true, reason: decision.reason })
 
     if (decision.action === 'pair_success' || decision.action === 'reply_only') {
       this.env.emitSnapshot()
       return {
         completion: (async (): Promise<IncomingResult> => {
           const uuid = `${decision.action === 'pair_success' ? 'pair' : 'guard'}-${msg.messageId}`.slice(0, 50)
-          const privateTarget = decision.action === 'reply_only' ? ownerDmTargetFor(msg, bot.groupReplyMode, ownerState) : undefined
+          const memberDenied = decision.action === 'reply_only' && decision.reason.startsWith('member_')
+          const privateTarget = decision.action === 'reply_only' && !memberDenied ? ownerDmTargetFor(msg, bot.groupReplyMode, ownerState) : undefined
           if (client && privateTarget) {
             await sendOwnerDmCard(client, privateTarget, buildNoticeCard(decision.replyText, { chatId: msg.chatId, domain: bot.domain }), uuid, this.env.log)
               .catch((err) => this.env.log(`owner DM notice failed: ${errText(err)}`))
-          } else if (decision.action === 'reply_only' && msg.chatType === 'group' && bot.groupReplyMode === 'owner-dm') {
+          } else if (!memberDenied && decision.action === 'reply_only' && msg.chatType === 'group' && bot.groupReplyMode === 'owner-dm') {
             this.env.log(`owner-dm mode: suppressed group reply (${decision.reason})`)
           } else if (client) {
             await client.replyText({ messageId: msg.messageId, text: decision.replyText, replyInThread: false, uuid })
@@ -260,7 +318,8 @@ export class RequestEngine {
         ...(msg.parentId !== undefined ? { parentId: msg.parentId } : {}),
         ...(msg.threadId !== undefined ? { threadId: msg.threadId } : {}),
         conversationKey: conv.conversationKey, senderOpenId: msg.senderOpenId,
-        senderName: msg.senderName?.trim() || ownerState.ownerName || 'Owner', rawText: msg.text,
+        senderName: decision.identity?.label || msg.senderName?.trim() || ownerState.ownerName || 'Owner', rawText: msg.text,
+        ...(decision.identity ? { senderRole: decision.identity.role, senderLabel: decision.identity.label } : {}),
         promptText: decision.promptText, targetBot: decision.targetBot, status: 'received' as const,
         ...(ownerDm !== undefined ? { ownerDm } : {}), progressHistory: [],
         createdAt: currentNow, updatedAt: currentNow, deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
@@ -284,7 +343,7 @@ export class RequestEngine {
     const { msg, decision, record, bot, client, timeoutMs, currentNow } = input
     const { requestId, targetBot, ownerDm } = record
 
-    let promptForBot = decision.promptText
+    let promptForBot = decision.identity && decision.identity.role !== 'owner' ? neutralizeMemberText(decision.promptText) : decision.promptText
     if (client) {
       await this.withRequestLock(requestId, async () => {
         if (this.isSettled(requestId)) return
@@ -309,12 +368,13 @@ export class RequestEngine {
         } catch (err) { this.env.log(`initial card failed for ${requestId}: ${errText(err)}`) }
       })
 
-      const context = await buildMessageContext({ client, msg, ownerOpenId: this.env.store.getOwnerState(bot.id).ownerOpenId, log: this.env.log })
+      const context = await buildMessageContext({ client, msg, ownerOpenId: this.env.store.getOwnerState(bot.id).ownerOpenId, roster: rosterLabels(bot, msg.chatId), log: this.env.log })
       const prepared = preparePromptWithContext({
         promptText: decision.promptText,
         ctx: context,
         isBareMergeForward: msg.messageType === 'merge_forward',
-        requestId
+        requestId,
+        identity: decision.identity
       })
       promptForBot = prepared.prompt
       if (prepared.lazyContext) this.storeLazyContext(requestId, prepared.lazyContext)
@@ -337,9 +397,10 @@ export class RequestEngine {
     })
     const dispatchRes = await this.env.dispatcher.dispatch({
       target_bot: targetBot, chat_type: msg.chatType, sender_name: displaySenderName(record.senderName),
+      ...memberPayload(decision.identity),
       thread_id: msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
       ...(withRelay.relay ? { relay: withRelay.relay } : {}),
-      conversation_key: record.conversationKey, request_id: requestId, text: withRelay.text
+      conversation_key: record.conversationKey, request_id: requestId, text: decision.identity ? `${senderHeader(decision.identity)}\n${withRelay.text}` : withRelay.text
     }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl })
 
     if (!dispatchRes.accepted) {
@@ -500,6 +561,7 @@ export class RequestEngine {
         conversationKey: conv.conversationKey,
         senderOpenId: targetOwnerState.ownerOpenId!,
         senderName: displaySenderName(sourceRecord.senderName),
+        ...(targetBot.enableMemberAccess ? { senderRole: 'owner' as const, senderLabel: resolveMemberIdentity({ senderOpenId: targetOwnerState.ownerOpenId!, ownerOpenId: targetOwnerState.ownerOpenId, ownerName: targetOwnerState.ownerName })!.label } : {}),
         rawText: handoffSummary,
         promptText: handoffSummary,
         targetBot: targetRouteName,
@@ -646,10 +708,10 @@ export class RequestEngine {
       })
 
       const promptBody = buildRelayHandoffPrompt({
-        rootPrompt: input.rootPromptHint,
-        fromBotName: sourceBot.name,
-        previousAnswer: input.previousAnswer,
-        handoffTask: input.handoffPrompt
+        rootPrompt: targetBot.enableMemberAccess && input.rootPromptHint ? neutralizeMemberText(input.rootPromptHint) : input.rootPromptHint,
+        fromBotName: targetBot.enableMemberAccess ? neutralizeMemberText(sourceBot.name) : sourceBot.name,
+        previousAnswer: targetBot.enableMemberAccess ? neutralizeMemberText(input.previousAnswer) : input.previousAnswer,
+        handoffTask: targetBot.enableMemberAccess && input.handoffPrompt ? neutralizeMemberText(input.handoffPrompt) : input.handoffPrompt
       })
       const withRelay = attachGroupRelayPromptContext({
         record: relayRecord,
@@ -665,13 +727,14 @@ export class RequestEngine {
           target_bot: targetRouteName,
           chat_type: 'group',
           sender_name: displaySenderName(relayRecord.senderName),
+          ...memberPayload(relayRecord.senderRole ? { role: relayRecord.senderRole, label: relayRecord.senderLabel! } : undefined),
           thread_id: sentReply.threadId ?? relayRecord.threadId,
           message_id: anchorMessageId,
           received_at: new Date(currentNow).toISOString(),
           ...(withRelay.relay ? { relay: withRelay.relay } : {}),
           conversation_key: relayRecord.conversationKey,
           request_id: relayRecord.requestId,
-          text: withRelay.text
+          text: relayRecord.senderRole ? `${senderHeader({ role: relayRecord.senderRole, label: relayRecord.senderLabel! })}\n${withRelay.text}` : withRelay.text
         },
         { webhookUrl: targetWebhookUrl }
       )

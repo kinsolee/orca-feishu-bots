@@ -9,6 +9,7 @@ import {
   type AddRouteDraft,
   type DraftClearScope,
   type EditBotDraft,
+  type GroupAccess,
   type PanelDraftState
 } from '../types'
 import { serializedBytes, STORAGE_KEYS, STORAGE_VALUE_BYTES, writeBoundedValue, type KeyValueStorage } from './store'
@@ -20,6 +21,17 @@ const CLEAR_FIELDS: Record<Exclude<DraftClearScope, 'all'>, readonly (keyof Pane
   import: ['importJsonDraft'], owner: ['ownerNameDraft', 'copyOwnerSource'], route: ['routeDraft']
 }
 const str = (v: unknown, max = 20_000, fb = ''): string => (typeof v === 'string' ? v.slice(0, max) : fb)
+const groupDraft = (raw: unknown): Record<string, GroupAccess> => {
+  if (!isPlainObject(raw)) return {}
+  return Object.fromEntries(Object.entries(raw).slice(0, 100).filter(([key, value]) => /^[A-Za-z0-9_-]{1,200}$/.test(key) && isPlainObject(value)).map(([key, value]) => {
+    const entry = value as Record<string, unknown>
+    return [key, {
+      wake: entry.wake === 'all' || entry.wake === 'roster' ? entry.wake : 'owner',
+      allRole: entry.allRole === 'decider' ? 'decider' : 'member',
+      roster: Array.isArray(entry.roster) ? entry.roster.filter(isPlainObject).slice(0, 100).map((member) => ({ openId: str(member.openId, 200), label: str(member.label, 80), role: member.role === 'decider' ? 'decider' : 'member' })) : []
+    } as GroupAccess]
+  }))
+}
 const optNullableId = (v: unknown): string | null | undefined =>
   v === null ? null : typeof v === 'string' && v.trim() ? v.trim().slice(0, 128) : undefined
 
@@ -50,6 +62,8 @@ export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftS
       botRoutes: str(raw.editDraft.botRoutes),
       clearBotRoutes: Boolean(raw.editDraft.clearBotRoutes), allowedChatIds: str(raw.editDraft.allowedChatIds),
       enableOutboundMessages: raw.editDraft.enableOutboundMessages === true,
+      enableMemberAccess: raw.editDraft.enableMemberAccess === true,
+      groupAccess: groupDraft(raw.editDraft.groupAccess), memberRejectionText: str(raw.editDraft.memberRejectionText, 500),
       allowedFileRoots: Array.isArray(raw.editDraft.allowedFileRoots) ? raw.editDraft.allowedFileRoots.filter((root): root is string => typeof root === 'string') : [],
       allowGroupPrefixWithoutMention: Boolean(raw.editDraft.allowGroupPrefixWithoutMention),
       groupReplyMode: raw.editDraft.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',

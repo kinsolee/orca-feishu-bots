@@ -12,7 +12,7 @@ import {
 } from '../types'
 import { BotManager, type SecretStore } from './bot-manager'
 import { MAX_IMPORT_BOTS, parseAndValidateConfigBackup } from './config-backup'
-import { PanelDraftStore, stripDraftSecretsForStorage } from './draft-store'
+import { normalizePanelDraft, PanelDraftStore, stripDraftSecretsForStorage } from './draft-store'
 import { parseExtraBotRoutes } from './routes'
 import { BridgeStore, STORAGE_KEYS, type KeyValueStorage } from './store'
 
@@ -129,6 +129,9 @@ describe('Config backup export & import validation', () => {
       groupReplyMode: 'owner-dm',
       sessionMode: 'new',
       enableOutboundMessages: true,
+      enableMemberAccess: true,
+      groupAccess: { oc_grp_1: { wake: 'roster', roster: [{ openId: 'ou_mom', label: '妈妈', role: 'decider' }] }, oc_grp_2: { wake: 'all', allRole: 'member' } },
+      memberRejectionText: '请联系管理员',
       allowedFileRoots: ['/Volumes/cases', '/tmp/approved'],
       autoConnect: true
     })
@@ -157,6 +160,23 @@ describe('Config backup export & import validation', () => {
     assert.equal(exportedBot.fastWebhookUrl, 'https://hooks.orca.local/fast-token')
     assert.equal(exportedBot.sessionMode, 'new')
     assert.equal(exportedBot.enableOutboundMessages, true)
+    assert.equal(exportedBot.enableMemberAccess, true)
+    assert.equal(exportedBot.groupAccess?.oc_grp_1.roster?.[0].label, '妈妈')
+    assert.equal(exportedBot.groupAccess?.oc_grp_2.wake, 'all')
+    assert.equal(exportedBot.memberRejectionText, '请联系管理员')
+    const restored = await manager.importConfig(json)
+    assert.equal(restored.snapshot.bots[0].groupAccess?.oc_grp_1.roster?.[0].role, 'decider')
+    assert.equal(restored.snapshot.bots[0].enableMemberAccess, true)
+    const legacy = JSON.parse(json)
+    delete legacy.bots[0].enableMemberAccess
+    delete legacy.bots[0].groupAccess
+    delete legacy.bots[0].memberRejectionText
+    const migrated = await manager.importConfig(JSON.stringify(legacy))
+    assert.equal(migrated.snapshot.bots[0].enableMemberAccess, false)
+    assert.deepEqual(Object.keys(migrated.snapshot.bots[0].groupAccess ?? {}), [])
+    const invalid = JSON.parse(json)
+    invalid.bots[0].groupAccess.oc_grp_1.roster[0].role = 'owner'
+    assert.throws(() => parseAndValidateConfigBackup(JSON.stringify(invalid)), /role/)
     assert.deepEqual(exportedBot.allowedFileRoots, ['/Volumes/cases', '/tmp/approved'])
     assert.deepEqual(exportedBot.botRoutes, [
       { name: 'ReviewBot', webhookUrl: 'https://hooks.orca.local/review-token' },
@@ -452,6 +472,11 @@ describe('Config backup export & import validation', () => {
 })
 
 describe('PanelDraftStore memory vs storage secret boundary', () => {
+  test('retains incomplete member roster drafts for later editing', () => {
+    const draft = normalizePanelDraft({ editDraft: { enableMemberAccess: true, groupAccess: { oc_group: { wake: 'roster', roster: [{ openId: '', label: '', role: 'decider' }] } } } })
+    assert.equal(draft?.editDraft?.enableMemberAccess, true)
+    assert.deepEqual(draft?.editDraft?.groupAccess?.oc_group.roster, [{ openId: '', label: '', role: 'decider' }])
+  })
   test('keeps appSecret in worker memory only and strictly strips it before writing to storage', async () => {
     const storage = new MemoryStorage()
     const draftStore = new PanelDraftStore(storage, { now: () => 1_765_000_000_000 })

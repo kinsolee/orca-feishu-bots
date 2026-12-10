@@ -1,6 +1,8 @@
 // Message content parsing + bounded quoted (`parent_id`) & recursive `merge_forward` expansion
 // with sender anonymization and untrusted reference framing.
 import { errText, isPlainObject, unrefTimer } from '../core/utils'
+import { neutralizeMemberText } from '../core/member-access'
+import type { MemberIdentity } from '../types'
 import { truncateRunes } from './cards'
 import type { FeishuClient, FeishuIncomingMessage, FeishuMention, FeishuMessageItem } from './types'
 
@@ -127,11 +129,12 @@ export function parseRawMessageItems(rawItems: unknown): FeishuMessageItem[] {
 /** Anonymizes sender IDs to `Owner`, `Bot`, or `User N` so no raw open_id/app_id reaches the Bot. */
 export class SenderLabeler {
   private readonly labels = new Map<string, string>()
-  constructor(private readonly ownerOpenId?: string) {}
+  constructor(private readonly ownerOpenId?: string, private readonly roster?: ReadonlyMap<string, string>) {}
   label(item: FeishuMessageItem): string {
     if (item.senderType === 'app') return 'Bot'
     if (!item.senderId) return 'Unknown'
     if (this.ownerOpenId && item.senderId === this.ownerOpenId) return 'Owner'
+    if (this.roster?.has(item.senderId)) return this.roster.get(item.senderId)!
     let lbl = this.labels.get(item.senderId)
     if (!lbl) { lbl = `User ${this.labels.size + 1}`; this.labels.set(item.senderId, lbl) }
     return lbl
@@ -210,14 +213,14 @@ async function renderQuotedTranscript(client: Pick<FeishuClient, 'getMessage'>, 
 }
 
 export async function buildMessageContext(params: {
-  client: Pick<FeishuClient, 'getMessage'>; msg: FeishuIncomingMessage; ownerOpenId?: string; timeoutMs?: number; log?: (msg: string) => void
+  client: Pick<FeishuClient, 'getMessage'>; msg: FeishuIncomingMessage; ownerOpenId?: string; roster?: ReadonlyMap<string, string>; timeoutMs?: number; log?: (msg: string) => void
 }): Promise<MessageContext> {
   const { client, msg, log } = params
   const wantQuoted = Boolean(msg.parentId), wantForwarded = msg.messageType === 'merge_forward'
   if (!wantQuoted && !wantForwarded) return {}
 
   const controller = new AbortController()
-  const shared: SharedBudget = { rendered: 0, truncated: false, labeler: new SenderLabeler(params.ownerOpenId), signal: controller.signal }
+  const shared: SharedBudget = { rendered: 0, truncated: false, labeler: new SenderLabeler(params.ownerOpenId, params.roster), signal: controller.signal }
   const result: MessageContext = {}
   const work = (async () => {
     if (wantQuoted) {
@@ -270,20 +273,24 @@ export function preparePromptWithContext(params: {
   isBareMergeForward: boolean
   requestId: string
   thresholdRunes?: number
+  identity?: MemberIdentity
 }): PreparedPromptContext {
   const { promptText, ctx, isBareMergeForward, requestId, thresholdRunes = LAZY_CONTEXT_THRESHOLD_RUNES } = params
-  const blocks = [ctx.quoted, ctx.forwarded].filter((b): b is string => Boolean(b)).map(neutralizeReferenceText)
-  const task = isBareMergeForward ? BARE_FORWARD_TASK : promptText
+  const identity = params.identity
+  const neutralize = identity ? neutralizeMemberText : neutralizeReferenceText
+  const blocks = [ctx.quoted, ctx.forwarded].filter((b): b is string => Boolean(b)).map(neutralize)
+  const task = isBareMergeForward ? (identity && identity.role !== 'owner' ? BARE_FORWARD_TASK.replace(/the Owner/gi, 'the sender') : BARE_FORWARD_TASK) : identity && identity.role !== 'owner' ? neutralizeMemberText(promptText) : promptText
+  const requestHeader = identity && identity.role !== 'owner' ? '[Sender request]' : OWNER_REQUEST_HEADER
   if (!blocks.length) return { prompt: task, refRunes: 0, messageCount: 0, inlined: true }
 
   const rawRefBody = blocks.join('\n')
   const refRunes = runeLength(rawRefBody)
   const messageCount = ctx.messageCount ?? Math.max(1, blocks.reduce((n, b) => n + Math.max(1, b.split('\n').length - 1), 0))
-  const framedRef = [UNTRUSTED_CONTEXT_OPEN, ...blocks, UNTRUSTED_CONTEXT_CLOSE].join('\n')
+  const framedRef = [identity ? UNTRUSTED_CONTEXT_OPEN.replace('the Owner', 'the verified sender') : UNTRUSTED_CONTEXT_OPEN, ...blocks, UNTRUSTED_CONTEXT_CLOSE].join('\n')
 
   if (isBareMergeForward || refRunes <= thresholdRunes) {
     return {
-      prompt: [framedRef, '', OWNER_REQUEST_HEADER, task].join('\n'),
+      prompt: [framedRef, '', requestHeader, task].join('\n'),
       refRunes,
       messageCount,
       inlined: true
@@ -295,7 +302,7 @@ export function preparePromptWithContext(params: {
   const msgLabel = messageCount === 1 ? '1 msg' : `${messageCount} msgs`
   const pointer = `[RefContext: ${kind} ~${refRunes} runes, ${msgLabel}; call feishu(op="ctx", id="${requestId}") if needed]`
   return {
-    prompt: [pointer, '', OWNER_REQUEST_HEADER, task].join('\n'),
+    prompt: [pointer, '', requestHeader, task].join('\n'),
     lazyContext: framedRef,
     refRunes,
     messageCount,
