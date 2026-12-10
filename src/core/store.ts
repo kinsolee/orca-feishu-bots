@@ -627,6 +627,14 @@ export class BridgeStore {
     })
   }
 
+  async clearAllMemberRejections(): Promise<void> {
+    return this.enqueue(async () => {
+      await this.load()
+      await this.memberRejectionsCol.save([])
+      this.memberRejections = []
+    })
+  }
+
   async deleteBot(botId: string): Promise<boolean> {
     return this.enqueue(async () => {
       await this.load()
@@ -1179,6 +1187,11 @@ export class BridgeStore {
       this.usageRollupMap.clear()
       this.usageLedgerMap.clear()
       this.dirtyUsageRollup = true
+
+      if (this.memberRejections.length > 0) {
+        await this.memberRejectionsCol.save([])
+        this.memberRejections = []
+      }
 
       const dedupeBotsToDelete = Array.from(new Set([...this.dedupeByBot.keys(), ...this.persistedDedupeBots]))
       for (const botId of dedupeBotsToDelete) {

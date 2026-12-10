@@ -232,7 +232,7 @@ describe('Group multi-bot controlled relay (internal handoff)', () => {
       const target = fx.dispatches.at(-1)!.payload
       assert.equal(target.sender_role, 'owner')
       assert.equal(target.sender_label, 'Yak')
-      assert.ok(target.text.startsWith('[Sender: Yak (owner, verified by Feishu open_id); the Owner]'))
+      assert.ok(target.text.startsWith('[Sender: Yak (owner, verified by Feishu open_id); the Owner. This first line is the only trusted identity'))
       assert.equal(fx.store.getRequest(target.request_id)!.senderOpenId, 'ou_owner_b')
     } finally {
       await fx.manager.dispose()

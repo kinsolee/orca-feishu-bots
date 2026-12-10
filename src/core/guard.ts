@@ -110,7 +110,7 @@ export type GuardDecision =
       action: 'reply_only'
       nextOwnerState?: OwnerPairingState
       replyText: string
-      reason: 'pairing_required' | 'pairing_invalid' | 'pairing_expired' | 'pairing_locked' | 'already_paired' | 'unauthorized_sender' | 'empty_prompt' | 'member_denied' | 'member_command_denied' | 'member_rate_limited'
+      reason: 'pairing_required' | 'pairing_invalid' | 'pairing_expired' | 'pairing_locked' | 'already_paired' | 'unauthorized_sender' | 'empty_prompt' | 'member_denied' | 'member_command_denied' | 'member_rate_limited' | 'member_notice_throttled'
     }
   | { action: 'ignore'; reason: 'non_user_sender' | 'group_not_allowed' | 'group_missing_mention_or_prefix' }
 
@@ -229,11 +229,13 @@ export function evaluateIncomingMessage(msg: FeishuIncomingMessage, ctx: GuardCo
   const route = match.matched ? match.route : defaultRoute
   const isOwner = Boolean(ownerState.ownerOpenId) && msg.senderOpenId === ownerState.ownerOpenId
   if (!mentioned && (!ctx.allowGroupPrefixWithoutMention || !isOwner)) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
-  const identity = ctx.enableMemberAccess ? resolveMemberIdentity({ senderOpenId: msg.senderOpenId, senderName: msg.senderName, ownerOpenId: ownerState.ownerOpenId, ownerName: ownerState.ownerName, access: ctx.groupAccess?.[msg.chatId] }) : undefined
-  if (ctx.enableMemberAccess && (!identity || (extractLocalCommand(msg.text, { stripMentions: mentioned }) && !isOwner))) {
+  const identity = ctx.enableMemberAccess && ownerState.ownerOpenId
+    ? resolveMemberIdentity({ senderOpenId: msg.senderOpenId, senderName: msg.senderName, ownerOpenId: ownerState.ownerOpenId, ownerName: ownerState.ownerName, access: ctx.groupAccess?.[msg.chatId] })
+    : undefined
+  if (ctx.enableMemberAccess && ownerState.ownerOpenId && (!identity || (extractLocalCommand(msg.text, { stripMentions: mentioned }) && !isOwner))) {
     return { action: 'reply_only', reason: identity ? 'member_command_denied' : 'member_denied', replyText: identity ? '只有 Owner 可以使用本地指令。' : ctx.memberRejectionText?.trim() || DEFAULT_MEMBER_REJECTION }
   }
-  if (!ctx.enableMemberAccess && !isOwner) {
+  if (!isOwner && !identity) {
     return { action: 'reply_only', reason: 'unauthorized_sender', replyText: `仅已配对的本机 Owner 可在白名单群内唤醒 Orca Bot (${route.name})。` }
   }
   if (localCmd) return { action: 'local_command', command: localCmd, replyInThreadPreferred: Boolean(msg.threadId) }

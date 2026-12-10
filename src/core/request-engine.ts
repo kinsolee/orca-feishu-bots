@@ -1,7 +1,7 @@
 // Request state machine: Phase 1 durable acceptance, Phase 2 context & webhook dispatch,
 // Bot progress/complete/fail/notify callbacks, timeout sweeping, and reconnect delivery flush.
 import { randomUUID } from 'node:crypto'
-import { MemberRateLimiter, memberPayload, neutralizeMemberText, rosterLabels, senderHeader, resolveMemberIdentity } from './member-access'
+import { MemberNoticeThrottle, MemberRateLimiter, memberPayload, neutralizeMemberText, rosterLabels, safeMemberLabel, senderHeader, resolveMemberIdentity } from './member-access'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { deliverOutboundMessage, type OutboundMessageInput } from './outbound-message'
 import { buildLocalCommandCard, buildNoticeCard } from '../feishu/cards'
@@ -73,6 +73,7 @@ type LocalCommandDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, 
 
 export class RequestEngine {
   private readonly memberRateLimiter = new MemberRateLimiter()
+  private readonly memberNoticeThrottle = new MemberNoticeThrottle()
   private readonly memberNames = new Map<string, { name?: string; expiresAt: number }>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly lazyContexts = new Map<string, string>()
@@ -162,16 +163,24 @@ export class RequestEngine {
       this.env.updateClientStatus(botId, conn)
     }
 
-    if (bot.enableMemberAccess && client?.getChatMemberName && msg.chatType === 'group' && !msg.senderName && msg.senderOpenId !== this.env.store.getOwnerState(botId).ownerOpenId && !this.env.store.hasMessageId(botId, msg.messageId)) {
+    const ownerStateBeforeGate = this.env.store.getOwnerState(botId)
+    const rosterLabel = bot.groupAccess?.[msg.chatId]?.roster?.find((entry) => entry.openId === msg.senderOpenId)?.label
+    const wantsMemberName = Boolean(
+      bot.enableMemberAccess && ownerStateBeforeGate.ownerOpenId && client?.getChatMemberName && msg.chatType === 'group' && !msg.senderName && !rosterLabel
+      && msg.senderOpenId !== ownerStateBeforeGate.ownerOpenId && !this.env.store.hasMessageId(botId, msg.messageId)
+      && this.memberNoticeThrottle.peek(botId, msg.senderOpenId, currentNow)
+    )
+    if (wantsMemberName) {
       const preview = evaluateIncomingMessage(msg, { ownerState: this.env.store.getOwnerState(botId), allowedChatIds, defaultRoute, routes, botOpenId: conn.botOpenId, enableMemberAccess: true, groupAccess: bot.groupAccess, appId: bot.appId, now: currentNow })
-      if (preview.action !== 'ignore') {
+      const lookupName = client?.getChatMemberName?.bind(client)
+      if (lookupName && preview.action !== 'ignore') {
         const key = JSON.stringify([botId, bot.appId, bot.domain, msg.chatId, msg.senderOpenId])
         let cached = this.memberNames.get(key)
         if (!cached || cached.expiresAt <= currentNow) {
           const controller = new AbortController()
           let timer: ReturnType<typeof setTimeout> | undefined
           const name = await Promise.race([
-            client.getChatMemberName(msg.chatId, msg.senderOpenId, controller.signal).catch(() => undefined),
+            lookupName(msg.chatId, msg.senderOpenId, controller.signal).catch(() => undefined),
             new Promise<undefined>((resolve) => { timer = setTimeout(() => { controller.abort(); resolve(undefined) }, 2_000) })
           ])
           if (timer) clearTimeout(timer)
@@ -199,16 +208,21 @@ export class RequestEngine {
         decision = { action: 'reply_only', reason: 'member_rate_limited', replyText: '请求太频繁，请稍后再试（每分钟最多 5 次）。' }
       }
 
-      if (decision.action === 'reply_only' && decision.reason.startsWith('member_')) {
+      if (decision.action === 'reply_only' && decision.reason.startsWith('member_') && !this.memberNoticeThrottle.consume(botId, msg.senderOpenId, currentNow, decision.reason)) {
+        decision = { action: 'reply_only', reason: 'member_notice_throttled', replyText: '' }
+      }
+
+      if (decision.action === 'reply_only' && decision.reason === 'member_denied') {
         const identity = resolveMemberIdentity({ senderOpenId: msg.senderOpenId, senderName: msg.senderName, ownerOpenId: ownerState.ownerOpenId, ownerName: ownerState.ownerName, access: bot.groupAccess?.[msg.chatId] })
-        const denied = this.buildRequestRecord(msg, { action: 'dispatch', targetBot: defaultRoute.name, webhookUrl: defaultRoute.webhookUrl, promptText: '', replyInThreadPreferred: false, routeExplicit: false, ...(identity ? { identity } : {}) }, bot, ownerState, currentNow).record
+        const denied = this.buildRequestRecord(msg, { action: 'dispatch', targetBot: defaultRoute.name, webhookUrl: defaultRoute.webhookUrl, promptText: '', replyInThreadPreferred: false, routeExplicit: false }, bot, ownerState, currentNow).record
+        const label = safeMemberLabel(identity?.label || msg.senderName?.trim() || '未命名成员')
         try {
-          await this.env.store.saveRequest({ ...denied, senderName: identity?.label || msg.senderName?.trim() || '未命名成员', senderLabel: identity?.label || msg.senderName?.trim() || '未命名成员', denialReason: decision.reason, status: 'failed', outcome: 'failed', errorMessage: decision.replyText })
+          await this.env.store.saveRequest({ ...denied, senderName: label, senderLabel: label, denialReason: decision.reason, status: 'failed', outcome: 'failed', errorMessage: decision.replyText })
         } catch (err) {
           await this.env.store.releaseMessageId(botId, msg.messageId).catch(() => undefined)
           throw err
         }
-        await this.env.store.saveMemberRejection({ botId, appId: bot.appId, chatId: msg.chatId, openId: msg.senderOpenId, label: identity?.label || msg.senderName?.trim() || '未命名成员', messageId: msg.messageId, at: currentNow, reason: decision.reason }).catch((err) => this.env.log(`member rejection history failed: ${errText(err)}`))
+        await this.env.store.saveMemberRejection({ botId, appId: bot.appId, chatId: msg.chatId, openId: msg.senderOpenId, label, messageId: msg.messageId, at: currentNow, reason: decision.reason }).catch((err) => this.env.log(`member rejection history failed: ${errText(err)}`))
       }
 
       if (decision.action === 'dispatch') {
@@ -239,6 +253,7 @@ export class RequestEngine {
     const { decision, ownerState } = gate
     if (decision.action === 'ignore') return done({ handled: false, reason: decision.reason })
     if (!gate.claimed) return done({ handled: false, reason: 'duplicate_message' })
+    if (decision.action === 'reply_only' && decision.reason === 'member_notice_throttled') return done({ handled: true, reason: decision.reason })
 
     if (decision.action === 'pair_success' || decision.action === 'reply_only') {
       this.env.emitSnapshot()

@@ -724,6 +724,10 @@ export async function runClearHistory(): Promise<void> {
   )
 }
 
+export async function runClearMemberRejections(): Promise<void> {
+  await snapRpc(() => plugin.request('memberRejections.clear'), '已清空全部被拒记录')
+}
+
 // --- Bot CRUD, Owner, Registration & Backup Actions ---
 
 export async function submitUpdateBot(botId: string): Promise<void> {

@@ -52,7 +52,7 @@ export interface BotRouteSummary {
 /** Shared editable fields across BotProfile, snapshots, backup entries, RPC inputs, and form drafts. */
 export type MemberRole = 'decider' | 'member'
 export type SenderRole = 'owner' | MemberRole
-export interface MemberIdentity { role: SenderRole; label: string }
+export interface MemberIdentity { role: SenderRole; label: string; nameVerified?: boolean }
 export interface GroupMember { openId: string; label: string; role: MemberRole }
 export interface GroupAccess { wake: 'owner' | 'roster' | 'all'; roster?: GroupMember[]; allRole?: MemberRole }
 export interface MemberRejection { botId: string; appId: string; chatId: string; openId: string; label: string; messageId: string; at: number; reason: string }
