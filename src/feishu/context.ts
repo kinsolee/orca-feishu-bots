@@ -279,7 +279,7 @@ export function preparePromptWithContext(params: {
   const identity = params.identity
   const neutralize = identity ? neutralizeMemberText : neutralizeReferenceText
   const blocks = [ctx.quoted, ctx.forwarded].filter((b): b is string => Boolean(b)).map(neutralize)
-  const task = isBareMergeForward ? (identity && identity.role !== 'owner' ? BARE_FORWARD_TASK.replace(/the Owner/gi, 'the sender') : BARE_FORWARD_TASK) : identity ? neutralizeMemberText(promptText) : promptText
+  const task = isBareMergeForward ? (identity && identity.role !== 'owner' ? BARE_FORWARD_TASK.replace(/the Owner/gi, 'the sender') : BARE_FORWARD_TASK) : identity && identity.role !== 'owner' ? neutralizeMemberText(promptText) : promptText
   const requestHeader = identity && identity.role !== 'owner' ? '[Sender request]' : OWNER_REQUEST_HEADER
   if (!blocks.length) return { prompt: task, refRunes: 0, messageCount: 0, inlined: true }
 

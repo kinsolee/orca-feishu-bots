@@ -343,7 +343,7 @@ export class RequestEngine {
     const { msg, decision, record, bot, client, timeoutMs, currentNow } = input
     const { requestId, targetBot, ownerDm } = record
 
-    let promptForBot = decision.identity ? neutralizeMemberText(decision.promptText) : decision.promptText
+    let promptForBot = decision.identity && decision.identity.role !== 'owner' ? neutralizeMemberText(decision.promptText) : decision.promptText
     if (client) {
       await this.withRequestLock(requestId, async () => {
         if (this.isSettled(requestId)) return

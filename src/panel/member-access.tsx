@@ -1,6 +1,6 @@
 import { Button, Card, Input, Row, Select, Stack, Switch, Text, Textarea, read } from 'orca'
 import type { EditBotDraft, GroupAccess, MemberRejection, MemberRole } from '../types'
-import { DEFAULT_MEMBER_REJECTION, safeMemberLabel } from '../core/member-access'
+import { DEFAULT_MEMBER_REJECTION, suggestedMemberLabel } from '../core/member-access'
 import { busyAtom, runClearMemberRejections } from './state'
 
 const WAKE_OPTIONS = [
@@ -30,7 +30,7 @@ export function MemberAccessEditor(props: {
     const members = current.groupAccess?.[chatId]?.roster ?? []
     if (members.some((member) => member.openId === entry.openId)) return current
     const access = current.groupAccess?.[chatId] ?? { wake: 'owner' as const }
-    return { ...current, groupAccess: { ...current.groupAccess, [chatId]: { ...access, roster: [...members, { openId: entry.openId, label: safeMemberLabel(entry.label), role: 'member' }] } } }
+    return { ...current, groupAccess: { ...current.groupAccess, [chatId]: { ...access, roster: [...members, { openId: entry.openId, label: suggestedMemberLabel(entry.label, entry.openId), role: 'member' }] } } }
   }
   return <Card title="群成员唤醒权限">
     <Stack gap="sm">
