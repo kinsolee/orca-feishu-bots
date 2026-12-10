@@ -155,6 +155,44 @@ describe('Attachment OpenAPI', () => {
     assert.equal(queries, 2)
   })
 
+  test('retries denied history after one minute and resumes collection when permission is restored', async () => {
+    let queries = 0
+    const logs: string[] = []
+    const client = collector([])
+    client.listAttachmentMessages = async () => {
+      if (++queries === 1) throw Object.assign(new Error('denied'), { feishuCode: 230027 })
+      return { items: [file('recovered')], incomplete: false }
+    }
+    const collect = (now: number) => collectAttachments({ msg: message(), client, owner: false, now, log: (line) => logs.push(line) })
+    assert.equal((await collect(1000)).historyUnavailable, true)
+    assert.equal((await collect(60_999)).historyUnavailable, true)
+    assert.equal(queries, 1)
+    const recovered = await collect(61_000)
+    assert.equal(recovered.historyUnavailable, undefined)
+    assert.equal(recovered.incomplete, false)
+    assert.deepEqual(recovered.refs.map((ref) => ref.key), ['recovered'])
+    assert.equal(queries, 2)
+    assert.equal(logs.length, 1)
+  })
+
+  test('does not disable history when a quoted message returns 403', async () => {
+    let queries = 0
+    const logs: string[] = []
+    const client = collector([file('history-file')])
+    client.getMessage = async () => { throw Object.assign(new Error('private secret-token'), { feishuStatus: 403 }) }
+    client.listAttachmentMessages = async () => { queries++; return { items: [file('history-file')], incomplete: false } }
+    const first = await collectAttachments({ msg: message({ parentId: 'private' }), client, owner: false, log: (line) => logs.push(line) })
+    assert.equal(first.incomplete, true)
+    assert.equal(first.historyUnavailable, undefined)
+    assert.deepEqual(first.refs.map((ref) => ref.key), ['history-file'])
+    const second = await collectAttachments({ msg: message(), client, owner: false })
+    assert.equal(second.incomplete, false)
+    assert.deepEqual(second.refs.map((ref) => ref.key), ['history-file'])
+    assert.equal(queries, 2)
+    assert.equal(logs.length, 1)
+    assert.ok(!logs[0].includes('secret-token'))
+  })
+
   test('rejects empty resources and exposes bounded error metadata', async () => {
     await assert.rejects(() => api(() => new Response(new Uint8Array())).downloadAttachment(resource))
     try {

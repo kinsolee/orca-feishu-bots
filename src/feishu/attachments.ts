@@ -4,7 +4,6 @@ export const MAX_ATTACHMENTS = 20
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
 export const ATTACHMENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 export const ATTACHMENT_DOWNLOAD_TIMEOUT_MS = 120_000
-export const ATTACHMENT_BRIDGE_TIMEOUT_MS = ATTACHMENT_DOWNLOAD_TIMEOUT_MS + 10_000
 export const MISSING_ATTACHMENT_HINT = '没找到要处理的文件，请长按文件点回复再 @ 我'
 
 export interface AttachmentRef {
@@ -97,23 +96,25 @@ export function asksAboutAttachments(text: string): boolean {
   return /文件|附件|材料|合同|文档|图片|照片|语音|视频|\b(?:pdf|document|attachment|file|image|audio|video)\b/i.test(text)
 }
 
-const historyUnavailableClients = new WeakSet<FeishuClient>()
+const historyUnavailableClients = new WeakMap<FeishuClient, number>()
 const permissionDenied = (error: unknown): boolean => {
   const details = error as { feishuCode?: number; feishuStatus?: number } | null
   return details?.feishuCode === 230027 || details?.feishuCode === 99991672 || details?.feishuStatus === 403
 }
 
 export async function collectAttachments(input: {
-  msg: FeishuIncomingMessage; client: FeishuClient; owner: boolean; after?: number; lookbackMinutes?: number; log?: (message: string) => void
+  msg: FeishuIncomingMessage; client: FeishuClient; owner: boolean; after?: number; lookbackMinutes?: number; now?: number; log?: (message: string) => void
 }): Promise<{ refs: AttachmentRef[]; incomplete: boolean; truncated: boolean; historyUnavailable?: boolean }> {
   const { msg, client } = input
+  const now = input.now ?? Date.now()
+  if ((historyUnavailableClients.get(client) ?? Infinity) <= now) historyUnavailableClients.delete(client)
   const refs: AttachmentRef[] = [], seen = new Set<string>()
   let incomplete = false, truncated = false
   const retrievalFailed = (error: unknown, source: 'parent' | 'history') => {
     incomplete = true
-    if (permissionDenied(error)) {
+    if (source === 'history' && permissionDenied(error)) {
       if (!historyUnavailableClients.has(client)) input.log?.('attachment history unavailable: permission denied; using current and readable parent messages only; ask user to reply to the file and @ the bot')
-      historyUnavailableClients.add(client)
+      historyUnavailableClients.set(client, now + 60_000)
     } else input.log?.(`attachment ${source} retrieval failed; metadata collection incomplete`)
   }
   const add = (items: AttachmentRef[]) => {

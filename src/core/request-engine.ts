@@ -963,7 +963,7 @@ export class RequestEngine {
       if (bot.fastWebhookUrl?.trim()) {
         lines.push('- **轻量快模型路由**（`fastWebhookUrl` · 已配置，自动承接纯转发摘要）')
       }
-      lines.push('', '发送 `/<Bot名> <任务>` 可切换到对应路由（群内需 `@机器人` 或开启免 `@`）。')
+      lines.push('', '发送 `/<Bot名> <任务>` 可切换到对应路由（群内需 `@机器人`，含 Owner）。')
       markdown = lines.join('\n')
     } else if (cmd === 'cancel') {
       title = '取消请求'

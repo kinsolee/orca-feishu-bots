@@ -7,7 +7,6 @@ import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { ATTACHMENT_BRIDGE_TIMEOUT_MS } from '../src/feishu/attachments'
 
 interface RuntimeDescriptor {
   callbackUrl: string
@@ -16,6 +15,7 @@ interface RuntimeDescriptor {
 
 const RUNTIME_PATH = process.env.ORCA_FEISHU_BOTS_RUNTIME || join(homedir(), '.orca-feishu-bots', 'runtime.json')
 const REQUEST_TIMEOUT_MS = 30_000
+const ATTACHMENT_BRIDGE_TIMEOUT_MS = 130_000
 let cachedRuntime: RuntimeDescriptor | null = null
 
 const send = (msg: Record<string, unknown>): void => {

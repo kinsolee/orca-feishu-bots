@@ -239,6 +239,39 @@ describe('Attachment request integration', () => {
   const ownerMessage = (overrides: Partial<FeishuIncomingMessage> = {}) => makeMsg({ chatId: 'oc_group', chatType: 'group', text: '@bot 处理文件', mentions: [{ key: '@bot', openId: 'ou_bot_cli_out' }], createTimeMs: 1_000_000, ...overrides })
   const fileMessage = (messageId: string, createTimeMs: number, senderId = 'ou_other'): FeishuMessageItem => ({ messageId, createTimeMs, senderId, msgType: 'file', content: JSON.stringify({ file_key: messageId, file_name: '合同.pdf', file_size: 4 }) })
 
+  test('ignores unmentioned group events but collects their attachments for a later mention', async () => {
+    for (const enableMemberAccess of [false, true]) {
+      for (const threadId of [undefined, 'omt_thread']) {
+        const { manager, store, bot, client, payloads } = await setupOutbound()
+        try {
+          await manager.updateBot({ botId: bot.id, enableAttachments: true, enableMemberAccess, allowGroupPrefixWithoutMention: true, groupAccess: { oc_group: { wake: 'all' } } })
+          const requestsBefore = manager.getSnapshot().recentRequests.length
+          const repliesBefore = client.replies.length
+          const sources = ['ou_owner_1', 'ou_other'].map((senderId, index) => fileMessage(`om_unmentioned_${index}`, 998_000 + index, senderId))
+          for (const source of sources) {
+            const ignored = await manager.handleIncomingMessage(bot.id, ownerMessage({
+              messageId: source.messageId, senderOpenId: source.senderId!, threadId,
+              messageType: 'file', rawContent: source.content, text: '', mentions: [], createTimeMs: source.createTimeMs
+            }))
+            assert.equal(ignored.handled, false)
+            assert.equal(ignored.reason, 'group_missing_mention_or_prefix')
+          }
+          assert.equal(payloads.length, 0)
+          assert.equal(client.replies.length, repliesBefore)
+          assert.equal(client.attachmentQueries.length, 0)
+          assert.equal(manager.getSnapshot().recentRequests.length, requestsBefore)
+          client.attachmentHistory = sources
+          const accepted = await manager.handleIncomingMessage(bot.id, ownerMessage({ threadId }))
+          assert.ok(accepted.requestId)
+          assert.equal(payloads.length, 1)
+          assert.deepEqual(store.getRequest(accepted.requestId!)?.attachments?.map((ref) => ref.key), sources.map((source) => source.messageId))
+          assert.ok(payloads[0].text.includes('[附件 2 个：'))
+          assert.equal(client.attachmentDownloads, 0)
+        } finally { await manager.dispose() }
+      }
+    }
+  })
+
   test('defaults off, registers metadata only when enabled and downloads explicitly into private request paths', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
     const { manager, store, bot, client, payloads } = await setupOutbound(root)
@@ -1209,7 +1242,6 @@ describe('BotManager: pairing, cross-bot union_id reuse, group modes, timeout la
     assert.equal(comp.ok, true)
     assert.ok(client.reactionsAdded.some((r) => r.emoji === 'DONE'))
 
-    // 2. Opt-in Owner-only `/<BotName>` without @bot works for Owner, ignored for non-Owner.
     const nonOwnerPrefix = await manager.handleIncomingMessage(
       bot.id,
       makeMsg({ chatId: 'oc_grp_1', chatType: 'group', senderOpenId: 'ou_stranger', text: '/CoderBot hi' })
@@ -1219,7 +1251,8 @@ describe('BotManager: pairing, cross-bot union_id reuse, group modes, timeout la
       bot.id,
       makeMsg({ chatId: 'oc_grp_1', chatType: 'group', senderOpenId: 'ou_owner_1', text: '/CoderBot run tests' })
     )
-    assert.equal(ownerPrefix.reason, 'dispatched')
+    assert.equal(ownerPrefix.handled, false)
+    assert.equal(ownerPrefix.reason, 'group_missing_mention_or_prefix')
 
     // 3. Switch to `owner-dm` mode: zero group trace, card sent to Owner DM with AppLink button!
     await manager.updateBot({ botId: bot.id, groupReplyMode: 'owner-dm' })
@@ -1996,7 +2029,8 @@ describe('Phase 3: lazy context loading, zero-token slash commands, and tiered f
     const grpRepliesBefore = client.replies.length
     const dmCardsBefore = client.sentCards.length
     const grpStatus = await manager.handleIncomingMessage(bot.id, makeMsg({
-      chatId: 'oc_grp_cmd', chatType: 'group', text: '/status'
+      chatId: 'oc_grp_cmd', chatType: 'group', text: '@_user_1 /status',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_cli_cmd', name: 'CmdBot' }]
     }))
     assert.equal(grpStatus.reason, 'local_status')
     assert.equal(client.replies.length, grpRepliesBefore) // Zero group reply!

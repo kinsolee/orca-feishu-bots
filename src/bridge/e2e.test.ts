@@ -2,9 +2,10 @@ import { spawn } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { assert, describe, test } from 'orca/testing'
 import { COMPACT_MCP_TOOLS, LEGACY_MCP_TOOLS, OUTBOUND_MCP_TOOLS, getMcpTools, LocalCallbackServer } from './callback-server'
+import { syncStableMcpBridge } from '../core/setup-guide'
 
 describe('Outbound compact MCP compatibility', () => {
   test('routes att through MCP and HTTP, validates ids and preserves download errors', async () => {
@@ -97,10 +98,12 @@ describe('Outbound compact MCP compatibility', () => {
 function runMcpLines(
   lines: Record<string, unknown>[],
   env: Record<string, string | undefined>,
-  preload?: string
+  preload?: string,
+  scriptPath = join(process.cwd(), 'scripts', 'mcp-bridge.ts')
 ): Promise<Array<Record<string, unknown>>> {
   return new Promise((resolve, reject) => {
-    const child = spawn('bun', [...(preload ? ['--preload', preload] : []), join(process.cwd(), 'scripts', 'mcp-bridge.ts')], {
+    const child = spawn('bun', [...(preload ? ['--preload', preload] : []), scriptPath], {
+      cwd: dirname(scriptPath),
       env: { ...process.env, ...env },
       stdio: ['pipe', 'pipe', 'pipe']
     })
@@ -128,7 +131,7 @@ function runMcpLines(
     })
     child.on('error', reject)
     child.on('exit', (code) => {
-      if (responses.length < lines.length) {
+      if (code !== 0 || responses.length < lines.length) {
         reject(new Error(`mcp-bridge exited (${code}) before answering all requests. stderr: ${stderrBuf}`))
         return
       }
@@ -142,6 +145,23 @@ function runMcpLines(
 }
 
 describe('LocalCallbackServer + scripts/mcp-bridge.ts end-to-end', () => {
+  test('starts the standalone stable bridge copy outside the repository with attachments disabled', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-standalone-bridge-'))
+    const server = new LocalCallbackServer({
+      port: 0, runtimeFilePath: join(dir, 'runtime.json'),
+      handlers: {
+        onProgress: async () => ({ ok: true }), onComplete: async () => ({ ok: true }),
+        onFail: async () => ({ ok: true }), onNotify: async () => ({ ok: true })
+      }
+    })
+    try {
+      const scriptPath = await syncStableMcpBridge(join(process.cwd(), 'scripts', 'mcp-bridge.ts'), join(dir, '.orca-feishu-bots', 'mcp-bridge.ts'))
+      await server.start()
+      const replies = await runMcpLines([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }], { ORCA_FEISHU_BOTS_RUNTIME: join(dir, 'runtime.json') }, undefined, scriptPath)
+      assert.deepEqual((replies[0].result as { tools: unknown }).tools, COMPACT_MCP_TOOLS)
+    } finally { await server.stop(); await rm(dir, { recursive: true, force: true }) }
+  })
+
   test('waits beyond the normal bridge deadline for att and preserves per-file results', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'feishu-slow-attachment-'))
     const preload = join(dir, 'timeout-scale.ts')

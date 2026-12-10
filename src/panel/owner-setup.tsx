@@ -40,7 +40,7 @@ export function AccessAndOwnerSection(props: {
     ...(bot.ownerStatus === 'awaiting_first_dm'
       ? [{ label: '校验方式', value: owner.copiedFromBotId ? '同租户 union_id 复用（首次私聊确认）' : '一键创建预绑定（首次私聊确认）' }]
       : []),
-    { label: '白名单群免 @ 触发', value: bot.allowGroupPrefixWithoutMention ? '已开启（仅 Owner）' : '关闭（需 @ 机器人）' }
+    { label: '白名单群唤醒', value: '需 @ 当前机器人（含 Owner）' }
   ]
 
   return (

@@ -154,11 +154,6 @@ export function BotEditForm(props: {
             rows={2}
             onChange={(v) => updateEditDraft((d) => ({ ...d, allowedChatIds: v }))}
           />
-          <Switch
-            label="白名单群内允许 Owner 免 @ 直接 /<BotName> 触发"
-            checked={draft.allowGroupPrefixWithoutMention}
-            onChange={(v) => updateEditDraft((d) => ({ ...d, allowGroupPrefixWithoutMention: v }))}
-          />
           <MemberAccessEditor draft={draft} rejections={bot.recentMemberRejections ?? []} onChange={updateEditDraft} />
           <Select
             label="Automation 会话模式"
