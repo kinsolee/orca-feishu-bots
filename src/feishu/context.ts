@@ -4,6 +4,7 @@ import { errText, isPlainObject, unrefTimer } from '../core/utils'
 import { neutralizeMemberText } from '../core/member-access'
 import type { MemberIdentity } from '../types'
 import { truncateRunes } from './cards'
+import { attachmentLabel, extractAttachments } from './attachments'
 import type { FeishuClient, FeishuIncomingMessage, FeishuMention, FeishuMessageItem } from './types'
 
 export const CONTEXT_LIMITS = { maxDepth: 3, maxMessages: 50, maxRunesPerMessage: 500, maxRunesQuoted: 2000, maxRunesTotal: 6000, timeoutMs: 8000 } as const
@@ -75,7 +76,7 @@ function extractCardText(parsed: unknown): string {
 }
 
 const SIMPLE_LABELS: Record<string, string> = {
-  image: '[图片]', audio: '[语音]', sticker: '[表情]', merge_forward: MERGE_FORWARD_LABEL,
+  sticker: '[表情]', merge_forward: MERGE_FORWARD_LABEL,
   share_chat: '[群名片]', share_user: '[个人名片]', system: '[系统消息]'
 }
 
@@ -87,11 +88,13 @@ export function describeMessageContent(messageType: string, rawContent: string):
     parsed = value
   } catch { return messageType === 'text' ? rawContent : `[${messageType}]` }
 
+  if (messageType === 'file' || messageType === 'image' || messageType === 'audio' || messageType === 'media') {
+    const ref = extractAttachments('', messageType, rawContent)[0]
+    return `[${attachmentLabel(ref ?? { type: messageType, name: str(parsed.file_name) || undefined, durationMs: typeof parsed.duration === 'number' ? parsed.duration : undefined, size: typeof parsed.file_size === 'number' ? parsed.file_size : undefined })}]`
+  }
   if (messageType in SIMPLE_LABELS) return SIMPLE_LABELS[messageType]
   if (messageType === 'text') return str(parsed.text)
   if (messageType === 'post') return extractPostText(parsed)
-  if (messageType === 'file') return str(parsed.file_name) ? `[文件: ${str(parsed.file_name)}]` : '[文件]'
-  if (messageType === 'media') return str(parsed.file_name) ? `[视频: ${str(parsed.file_name)}]` : '[视频]'
   if (messageType === 'location') return str(parsed.name) ? `[位置: ${str(parsed.name)}]` : '[位置]'
   if (messageType === 'interactive') { const t = extractCardText(parsed); return t ? `[卡片]\n${t}` : '[卡片]' }
   return `[${messageType}]`

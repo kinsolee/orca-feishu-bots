@@ -1,6 +1,7 @@
 // Versioned JSON config backup export & strict import validation.
 // NEVER reads, accepts, or serializes `appSecret` (secrets stay strictly in OS vault `secrets:own`).
 import { normalizeFileRoots } from './outbound-message'
+import { normalizeAttachmentLookback } from '../feishu/attachments'
 import { normalizeGroupAccess, normalizeMemberRejection } from './member-access'
 import {
   CONFIG_BACKUP_SCHEMA_VERSION,
@@ -86,6 +87,8 @@ export function buildConfigBackup(
         botRoutes: parseExtraBotRoutes(bot.botRoutes).map(({ name, webhookUrl }) => ({ name, webhookUrl })),
         allowedGroups: parseAllowedChatIds(bot.allowedChatIds),
         enableOutboundMessages: bot.enableOutboundMessages === true,
+        enableAttachments: bot.enableAttachments === true,
+        attachmentLookbackMinutes: normalizeAttachmentLookback(bot.attachmentLookbackMinutes),
         enableMemberAccess: bot.enableMemberAccess === true,
         groupAccess: structuredClone(bot.groupAccess ?? {}),
         memberRejectionText: normalizeMemberRejection(bot.memberRejectionText),
@@ -244,6 +247,8 @@ export function parseAndValidateConfigBackup(rawJson: string): ValidatedConfigBa
       ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes, allowedChatIds,
       enableOutboundMessages: optBool(rawBot.enableOutboundMessages, `${p}的 enableOutboundMessages`, false),
+      enableAttachments: optBool(rawBot.enableAttachments, `${p}的 enableAttachments`, false),
+      attachmentLookbackMinutes: normalizeAttachmentLookback(rawBot.attachmentLookbackMinutes),
       enableMemberAccess: optBool(rawBot.enableMemberAccess, `${p}的 enableMemberAccess`, false),
       groupAccess: normalizeGroupAccess(rawBot.groupAccess),
       memberRejectionText: normalizeMemberRejection(rawBot.memberRejectionText),

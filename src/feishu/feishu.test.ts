@@ -455,7 +455,7 @@ describe('cards, message parsing, and context isolation', () => {
   })
 
   test('expands quoted & nested merge_forward with cycle detection, sender anonymization, fence neutralization, and timeout degradation', async () => {
-    assert.equal(describeMessageContent('file', JSON.stringify({ file_name: 'a.pdf' })), '[文件: a.pdf]')
+    assert.equal(describeMessageContent('file', JSON.stringify({ file_name: 'a.pdf' })), '[a.pdf]')
     assert.equal(
       replaceMentionKeys('@_user_1 @_user_10 hi', [{ key: '@_user_1', name: 'Bot' }]),
       '@Bot @_user_10 hi'

@@ -3,6 +3,7 @@
 import { errText, redactSecrets, unrefTimer } from '../core/utils'
 import type { BotInfoStatus } from '../types'
 import { parseRawMessageItems } from './context'
+import { ATTACHMENT_DOWNLOAD_TIMEOUT_MS, MAX_ATTACHMENT_BYTES, type AttachmentRef } from './attachments'
 import { retryOutboundRequest } from './outbound-policy'
 import {
   BOT_INFO_TIMEOUT_MS,
@@ -188,6 +189,80 @@ export class FeishuOpenApiClient {
   async getMessage(messageId: string, signal?: AbortSignal): Promise<FeishuMessageItem[]> {
     const data = await this.apiRequest<{ items?: unknown }>('GET', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, undefined, signal)
     return parseRawMessageItems(data.items)
+  }
+
+  async listAttachmentMessages(params: { containerId: string; thread: boolean; after: number; before: number }, signal?: AbortSignal): Promise<{ items: FeishuMessageItem[]; incomplete: boolean }> {
+    const items: FeishuMessageItem[] = [], seenTokens = new Set<string>()
+    let pageToken: string | undefined
+    for (let page = 0; page < 20; page++) {
+      const query = new URLSearchParams({ container_id_type: params.thread ? 'thread' : 'chat', container_id: params.containerId,
+        page_size: '50', sort_type: 'ByCreateTimeAsc' })
+      if (!params.thread) {
+        query.set('start_time', String(Math.floor(params.after / 1000)))
+        query.set('end_time', String(Math.ceil(params.before / 1000)))
+      }
+      if (pageToken) query.set('page_token', pageToken)
+      const data = await this.apiRequest<{ items?: unknown; has_more?: boolean; page_token?: string }>('GET', `/open-apis/im/v1/messages?${query}`, undefined, signal)
+      if (!Array.isArray(data.items) || typeof data.has_more !== 'boolean') return { items, incomplete: true }
+      items.push(...parseRawMessageItems(data.items))
+      if (!data.has_more) return { items, incomplete: false }
+      if (!data.page_token || seenTokens.has(data.page_token)) return { items, incomplete: true }
+      seenTokens.add(data.page_token)
+      pageToken = data.page_token
+    }
+    return { items, incomplete: true }
+  }
+
+  async downloadAttachment(ref: AttachmentRef, signal?: AbortSignal): Promise<Uint8Array> {
+    if (ref.size !== undefined && ref.size > MAX_ATTACHMENT_BYTES) throw new Error('附件超过 100MB 上限')
+    const deadline = withDeadline(signal, ATTACHMENT_DOWNLOAD_TIMEOUT_MS)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const token = await this.getTenantAccessToken(deadline)
+      const response = await this.fetchImpl(`${this.domain}/open-apis/im/v1/messages/${encodeURIComponent(ref.messageId)}/resources/${encodeURIComponent(ref.key)}?type=${ref.resourceType}`, {
+        method: 'GET', headers: { Authorization: `Bearer ${token}` }, signal: deadline, redirect: 'error'
+      })
+      const limit = response.ok ? MAX_ATTACHMENT_BYTES : 64 * 1024
+      if (Number(response.headers.get('content-length')) > limit) {
+        await response.body?.cancel()
+        throw new Error('附件超过 100MB 上限')
+      }
+      if (!response.body) throw new Error('附件下载无内容')
+      const reader = response.body.getReader(), chunks: Uint8Array[] = []
+      let size = 0
+      try {
+        while (true) {
+          deadline.throwIfAborted()
+          const next = await reader.read()
+          if (next.done) break
+          size += next.value.byteLength
+          if (size > limit) throw new Error('附件响应超过大小上限')
+          chunks.push(next.value)
+        }
+      } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
+      const bytes = new Uint8Array(size)
+      let offset = 0
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
+      let errorCode: number | undefined
+      if (response.headers.get('content-type')?.includes('application/json') && !response.headers.has('content-disposition') && size <= 64 * 1024) {
+        try {
+          const body = JSON.parse(new TextDecoder().decode(bytes)) as { code?: number; msg?: string }
+          if (body && typeof body.code === 'number' && (typeof body.msg === 'string' || body.code === 99991663 || body.code === 99991661)) errorCode = body.code || undefined
+        } catch {}
+      }
+      if (attempt === 0 && (errorCode === 99991663 || errorCode === 99991661)) {
+        if (this.tokenCache?.token === token) this.tokenCache = null
+        continue
+      }
+      if (!response.ok || errorCode !== undefined) {
+        const error = new Error(`附件下载失败 (HTTP ${response.status}, code=${errorCode ?? 'unknown'})`) as Error & { feishuCode?: number; feishuStatus?: number }
+        error.feishuCode = errorCode
+        error.feishuStatus = response.status
+        throw error
+      }
+      if (!bytes.byteLength) throw new Error('附件下载无内容')
+      return bytes
+    }
+    throw new Error('附件下载 token 刷新后仍失败')
   }
 
   async getChatMemberName(chatId: string, openId: string, signal?: AbortSignal): Promise<string | undefined> {

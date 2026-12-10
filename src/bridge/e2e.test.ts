@@ -2,11 +2,49 @@ import { spawn } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { assert, describe, test } from 'orca/testing'
 import { COMPACT_MCP_TOOLS, LEGACY_MCP_TOOLS, OUTBOUND_MCP_TOOLS, getMcpTools, LocalCallbackServer } from './callback-server'
+import { syncStableMcpBridge } from '../core/setup-guide'
 
 describe('Outbound compact MCP compatibility', () => {
+  test('routes att through MCP and HTTP, validates ids and preserves download errors', async () => {
+    const requests: string[] = []
+    const attachments = [{ path: '/tmp/fixture.opus', name: 'fixture.opus', size: 42, type: 'audio' as const }]
+    const server = new LocalCallbackServer({
+      port: 0, runtimeFilePath: null, legacyTools: false,
+      handlers: {
+        onProgress: async () => ({ ok: true }), onComplete: async () => ({ ok: true }),
+        onFail: async () => ({ ok: true }), onNotify: async () => ({ ok: true }),
+        onAttachments: async ({ requestId }) => {
+          requests.push(requestId)
+          return requestId === 'req_allowed' ? { ok: true, attachments } : { ok: false, error: '附件请求授权已失效' }
+        }
+      }
+    })
+    try {
+      const started = await server.start()
+      const headers = { Authorization: `Bearer ${started.token}`, 'Content-Type': 'application/json' }
+      const call = async (args: Record<string, unknown>) => {
+        const response = await fetch(`${started.callbackUrl}/mcp`, {
+          method: 'POST', headers,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'feishu', arguments: args } })
+        })
+        return (await response.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }).result
+      }
+      assert.equal((await call({ op: 'att' })).isError, true)
+      assert.equal((await call({ op: 'att', id: 5 })).isError, true)
+      assert.equal(requests.length, 0)
+      assert.deepEqual(JSON.parse((await call({ op: 'att', id: 'req_allowed' })).content[0].text), { ok: true, attachments })
+      assert.equal((await call({ op: 'att', id: 'req_revoked' })).isError, true)
+      const response = await fetch(`${started.callbackUrl}/callback/attachments`, {
+        method: 'POST', headers, body: JSON.stringify({ request_id: 'req_allowed' })
+      })
+      assert.deepEqual(await response.json(), { ok: true, attachments })
+      assert.deepEqual(requests, ['req_allowed', 'req_revoked', 'req_allowed'])
+    } finally { await server.stop() }
+  })
+
   test('default-off lists the exact upstream tools, toggles dynamically and validates msg parameters', async () => {
     assert.ok(JSON.stringify(OUTBOUND_MCP_TOOLS).length <= 500)
     let enabled = false
@@ -59,10 +97,13 @@ describe('Outbound compact MCP compatibility', () => {
 
 function runMcpLines(
   lines: Record<string, unknown>[],
-  env: Record<string, string | undefined>
+  env: Record<string, string | undefined>,
+  preload?: string,
+  scriptPath = join(process.cwd(), 'scripts', 'mcp-bridge.ts')
 ): Promise<Array<Record<string, unknown>>> {
   return new Promise((resolve, reject) => {
-    const child = spawn('bun', [join(process.cwd(), 'scripts', 'mcp-bridge.ts')], {
+    const child = spawn('bun', [...(preload ? ['--preload', preload] : []), scriptPath], {
+      cwd: dirname(scriptPath),
       env: { ...process.env, ...env },
       stdio: ['pipe', 'pipe', 'pipe']
     })
@@ -90,7 +131,7 @@ function runMcpLines(
     })
     child.on('error', reject)
     child.on('exit', (code) => {
-      if (responses.length < lines.length) {
+      if (code !== 0 || responses.length < lines.length) {
         reject(new Error(`mcp-bridge exited (${code}) before answering all requests. stderr: ${stderrBuf}`))
         return
       }
@@ -104,6 +145,48 @@ function runMcpLines(
 }
 
 describe('LocalCallbackServer + scripts/mcp-bridge.ts end-to-end', () => {
+  test('starts the standalone stable bridge copy outside the repository with attachments disabled', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-standalone-bridge-'))
+    const server = new LocalCallbackServer({
+      port: 0, runtimeFilePath: join(dir, 'runtime.json'),
+      handlers: {
+        onProgress: async () => ({ ok: true }), onComplete: async () => ({ ok: true }),
+        onFail: async () => ({ ok: true }), onNotify: async () => ({ ok: true })
+      }
+    })
+    try {
+      const scriptPath = await syncStableMcpBridge(join(process.cwd(), 'scripts', 'mcp-bridge.ts'), join(dir, '.orca-feishu-bots', 'mcp-bridge.ts'))
+      await server.start()
+      const replies = await runMcpLines([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }], { ORCA_FEISHU_BOTS_RUNTIME: join(dir, 'runtime.json') }, undefined, scriptPath)
+      assert.deepEqual((replies[0].result as { tools: unknown }).tools, COMPACT_MCP_TOOLS)
+    } finally { await server.stop(); await rm(dir, { recursive: true, force: true }) }
+  })
+
+  test('waits beyond the normal bridge deadline for att and preserves per-file results', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-slow-attachment-'))
+    const preload = join(dir, 'timeout-scale.ts')
+    await writeFile(preload, 'const originalTimeout = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = (ms) => originalTimeout(ms / 100);')
+    const attachments = [{ path: '/tmp/synthetic.pdf', name: 'synthetic.pdf', size: 4, type: 'file' as const }]
+    const failed = [{ name: 'large.pdf', type: 'file' as const, code: 'too_large' as const, reason: '附件超过 100MB 上限' }]
+    const server = new LocalCallbackServer({
+      port: 0, runtimeFilePath: join(dir, 'runtime.json'),
+      handlers: {
+        onProgress: async () => ({ ok: true }), onComplete: async () => ({ ok: true }),
+        onFail: async () => ({ ok: true }), onNotify: async () => ({ ok: true }),
+        onAttachments: async () => { await new Promise((resolve) => setTimeout(resolve, 400)); return { ok: true, attachments, failed } }
+      }
+    })
+    try {
+      await server.start()
+      const replies = await runMcpLines([
+        { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'att', id: 'req_slow' } } }
+      ], { ORCA_FEISHU_BOTS_RUNTIME: join(dir, 'runtime.json') }, preload)
+      const result = replies[0].result as { isError?: boolean; content: Array<{ text: string }> }
+      assert.ok(!result.isError)
+      assert.deepEqual(JSON.parse(result.content[0].text), { ok: true, attachments, failed })
+    } finally { await server.stop(); await rm(dir, { recursive: true, force: true }) }
+  })
+
   test('enforces compact single-tool feishu schema (<= 360 chars), serves compact + legacy 4 tools, /callback/context, and ORCA_FEISHU_LEGACY_TOOLS=1 fallback', async () => {
     const compactChars = JSON.stringify(COMPACT_MCP_TOOLS).length
     const legacyChars = JSON.stringify(LEGACY_MCP_TOOLS).length

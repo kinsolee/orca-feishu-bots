@@ -1,5 +1,6 @@
 // Worker-side panel draft store: keeps live form drafts (including in-memory appSecret)
 // across declarative panel unmount/remount, and persists ONLY non-secret fields to `storage:own`.
+import { normalizeAttachmentLookback } from '../feishu/attachments'
 import {
   DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
@@ -62,6 +63,8 @@ export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftS
       botRoutes: str(raw.editDraft.botRoutes),
       clearBotRoutes: Boolean(raw.editDraft.clearBotRoutes), allowedChatIds: str(raw.editDraft.allowedChatIds),
       enableOutboundMessages: raw.editDraft.enableOutboundMessages === true,
+      enableAttachments: raw.editDraft.enableAttachments === true,
+      attachmentLookbackMinutes: normalizeAttachmentLookback(raw.editDraft.attachmentLookbackMinutes),
       enableMemberAccess: raw.editDraft.enableMemberAccess === true,
       groupAccess: groupDraft(raw.editDraft.groupAccess), memberRejectionText: str(raw.editDraft.memberRejectionText, 500),
       allowedFileRoots: Array.isArray(raw.editDraft.allowedFileRoots) ? raw.editDraft.allowedFileRoots.filter((root): root is string => typeof root === 'string') : [],

@@ -222,13 +222,13 @@ export function evaluateIncomingMessage(msg: FeishuIncomingMessage, ctx: GuardCo
 
   if (!ctx.allowedChatIds.includes(msg.chatId)) return { action: 'ignore', reason: 'group_not_allowed' }
   const mentioned = Boolean(ctx.botOpenId && msg.mentions?.some((m) => m.openId === ctx.botOpenId))
+  if (!mentioned) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
   const match = extractBotRouteCommand(msg.text, routes, { stripMentions: mentioned })
   const localCmd = !match.matched ? extractLocalCommand(msg.text, { stripMentions: mentioned }) : null
   if (!match.matched && !localCmd && !(mentioned && !match.prompt.startsWith('/'))) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
 
   const route = match.matched ? match.route : defaultRoute
   const isOwner = Boolean(ownerState.ownerOpenId) && msg.senderOpenId === ownerState.ownerOpenId
-  if (!mentioned && (!ctx.allowGroupPrefixWithoutMention || !isOwner)) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
   const identity = ctx.enableMemberAccess && ownerState.ownerOpenId
     ? resolveMemberIdentity({ senderOpenId: msg.senderOpenId, senderName: msg.senderName, ownerOpenId: ownerState.ownerOpenId, ownerName: ownerState.ownerName, access: ctx.groupAccess?.[msg.chatId] })
     : undefined

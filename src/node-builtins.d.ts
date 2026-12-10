@@ -94,6 +94,8 @@ declare module 'node:fs/promises' {
     isSymbolicLink(): boolean
   }
   export interface Stats {
+    readonly mode: number
+    isSymbolicLink(): boolean
     isDirectory(): boolean
     isFile(): boolean
     readonly size: number
@@ -102,8 +104,8 @@ declare module 'node:fs/promises' {
   export function mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<string | undefined>
   export function writeFile(
     path: string,
-    data: string,
-    options?: 'utf8' | { encoding?: 'utf8'; mode?: number }
+    data: string | Uint8Array,
+    options?: 'utf8' | { encoding?: 'utf8'; mode?: number; flag?: string }
   ): Promise<void>
   export function chmod(path: string, mode: number): Promise<void>
   export function rename(oldPath: string, newPath: string): Promise<void>
@@ -113,6 +115,8 @@ declare module 'node:fs/promises' {
   export function readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>
   export function readdir(path: string): Promise<string[]>
   export function stat(path: string): Promise<Stats>
+  export function lstat(path: string): Promise<Stats>
+  export function symlink(target: string, path: string): Promise<void>
   export function access(path: string): Promise<void>
   export function mkdtemp(prefix: string): Promise<string>
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>

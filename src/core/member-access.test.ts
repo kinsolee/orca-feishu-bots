@@ -37,7 +37,11 @@ describe('Member access', () => {
   test('whitelist, prefix exemption, unconfigured group and sender type remain closed', () => {
     const all = { ...context, allowGroupPrefixWithoutMention: true, groupAccess: { oc_group: { wake: 'all' as const, allRole: 'decider' as const } } }
     assert.equal(evaluateIncomingMessage(message('ou_other', false, '/Bot hello'), all).action, 'ignore')
-    assert.equal(evaluateIncomingMessage(message('ou_owner', false, '/Bot hello'), all).action, 'dispatch')
+    for (const enableMemberAccess of [false, true]) {
+      for (const text of ['/Bot hello', '/status', '处理附件']) {
+        assert.equal(evaluateIncomingMessage(message('ou_owner', false, text), { ...all, enableMemberAccess }).action, 'ignore')
+      }
+    }
     assert.equal(evaluateIncomingMessage({ ...message('ou_other'), chatId: 'oc_unlisted' }, all).action, 'ignore')
     assert.equal(evaluateIncomingMessage({ ...message('ou_other'), senderType: 'app' }, all).action, 'ignore')
     assert.equal(evaluateIncomingMessage(message('ou_member'), context).action, 'reply_only')
@@ -328,7 +332,7 @@ describe('Member access', () => {
     assert.equal(throttle.consume('bot', 'member', 3000, 'member_command_denied'), false)
   })
 
-  test('disabled guard, prompt and payload match real fork-main 004664d golden outputs', async () => {
+  test('disabled guard, prompt and payload match fork-main golden outputs except removed unmentioned Owner wake', async () => {
     const baseline = JSON.parse(await readFile(fileURLToPath(new URL('../../tests/fixtures/member-disabled-baseline.json', import.meta.url).href), 'utf8')) as {
       commit: string
       guards: Array<{ message: FeishuIncomingMessage; context: GuardContext; expected: unknown }>
@@ -336,7 +340,13 @@ describe('Member access', () => {
       payloads: Array<{ payload: BotDispatchPayload; expected: unknown }>
     }
     assert.equal(baseline.commit, '004664d57821f8688bb4a8627f283c2f0c825a78')
-    for (const entry of baseline.guards) assert.deepEqual(JSON.parse(JSON.stringify(evaluateIncomingMessage(entry.message, { ...entry.context, enableMemberAccess: false, groupAccess: { oc_group: { wake: 'all' } } }))), entry.expected)
+    for (const entry of baseline.guards) {
+      const unmentionedGroup = entry.message.chatType === 'group' && !entry.message.mentions?.some((mention) => mention.openId === entry.context.botOpenId)
+      const expected = unmentionedGroup && entry.context.allowedChatIds.includes(entry.message.chatId) && entry.message.senderType === 'user'
+        ? { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+        : entry.expected
+      assert.deepEqual(JSON.parse(JSON.stringify(evaluateIncomingMessage(entry.message, { ...entry.context, enableMemberAccess: false, groupAccess: { oc_group: { wake: 'all' } } }))), expected)
+    }
     for (const entry of baseline.prompts) assert.deepEqual(JSON.parse(JSON.stringify(preparePromptWithContext(entry.params))), entry.expected)
     for (const entry of baseline.payloads) assert.deepEqual(JSON.stringify(buildCacheFriendlyPayload(entry.payload)), JSON.stringify(entry.expected))
   })

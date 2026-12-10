@@ -82,6 +82,8 @@ export function buildBridgeSnapshot(params: {
       routes: summarizeBotRoutes(routes),
       allowedChatIds: parseAllowedChatIds(bot.allowedChatIds),
       enableOutboundMessages: bot.enableOutboundMessages === true,
+      enableAttachments: bot.enableAttachments === true,
+      attachmentLookbackMinutes: bot.attachmentLookbackMinutes ?? 10,
       enableMemberAccess: bot.enableMemberAccess === true,
       groupAccess: structuredClone(bot.groupAccess ?? {}),
       memberRejectionText: bot.memberRejectionText,
