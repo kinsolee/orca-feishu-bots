@@ -30,6 +30,7 @@ import {
 } from '../types'
 import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup } from './config-backup'
 import { generatePairingCode } from './guard'
+import { normalizeFileRoots, type OutboundMessageInput } from './outbound-message'
 import { discoverLocalOrcaBots } from './orca-bots'
 import { RequestEngine, type IncomingResult } from './request-engine'
 import { findSavedWebhookUrlForOrcaBot, isValidBotName, parseExtraBotRoutes, serializeExtraBotRoutes } from './routes'
@@ -246,6 +247,8 @@ export class BotManager {
       webhookUrl: input.webhookUrl?.trim() || this.resolveSavedWebhook(input.reuseWebhookFromBot ?? '', false),
       ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes: input.botRoutes?.trim() ?? '', allowedChatIds: input.allowedChatIds?.trim() ?? '',
+      enableOutboundMessages: input.enableOutboundMessages === true,
+      allowedFileRoots: normalizeFileRoots(input.allowedFileRoots ?? []),
       allowGroupPrefixWithoutMention: Boolean(input.allowGroupPrefixWithoutMention),
       groupReplyMode: input.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
       sessionMode: input.sessionMode === 'new' ? 'new' : DEFAULT_SESSION_MODE,
@@ -300,6 +303,8 @@ export class BotManager {
         ...(nextFastWebhookUrl ? { fastWebhookUrl: nextFastWebhookUrl } : {}),
         botRoutes: input.botRoutes !== undefined ? input.botRoutes.trim() : existing.botRoutes,
         allowedChatIds: input.allowedChatIds !== undefined ? input.allowedChatIds.trim() : existing.allowedChatIds,
+        enableOutboundMessages: input.enableOutboundMessages === undefined ? existing.enableOutboundMessages === true : input.enableOutboundMessages === true,
+        allowedFileRoots: normalizeFileRoots(input.allowedFileRoots ?? existing.allowedFileRoots ?? []),
         allowGroupPrefixWithoutMention: input.allowGroupPrefixWithoutMention ?? existing.allowGroupPrefixWithoutMention,
         groupReplyMode: input.groupReplyMode === 'owner-dm' || input.groupReplyMode === 'in-place' ? input.groupReplyMode : existing.groupReplyMode,
         sessionMode: nextSessionMode,
@@ -550,10 +555,11 @@ export class BotManager {
   handleIncomingMessage = async (botId: string, msg: FeishuIncomingMessage): Promise<IncomingResult> =>
     (await this.engine.acceptIncomingMessage(botId, msg)).completion
   handleBotProgress = (i: { requestId: string; text: string; stage?: string }) => this.engine.handleBotProgress(i)
-  handleBotComplete = (i: { requestId: string; answer: string; relayTo?: unknown; relayPrompt?: string }) =>
+  handleBotComplete = (i: { requestId: string; answer: string; type?: 'text'; relayTo?: unknown; relayPrompt?: string }) =>
     this.engine.handleBotComplete(i)
   handleBotFail = (i: { requestId: string; error: string }) => this.engine.handleBotFail(i)
   handleBotNotify = (i: { conversationKey: string; text: string }) => this.engine.handleBotNotify(i)
+  handleBotMessage = (i: OutboundMessageInput) => this.engine.handleBotMessage(i)
   handleBotContext = (i: { requestId: string }) => this.engine.handleBotContext(i)
   sweepTimeouts = (nowOverride?: number) => this.engine.sweepTimeouts(nowOverride)
   flushPendingDeliveries = (targetBotId?: string) => this.engine.flushPendingDeliveries(targetBotId)

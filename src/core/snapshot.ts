@@ -80,6 +80,8 @@ export function buildBridgeSnapshot(params: {
       fastWebhookUrlPreview: maskWebhookUrl(fastUrl),
       routes: summarizeBotRoutes(routes),
       allowedChatIds: parseAllowedChatIds(bot.allowedChatIds),
+      enableOutboundMessages: bot.enableOutboundMessages === true,
+      allowedFileRoots: [...(bot.allowedFileRoots ?? [])],
       allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention,
       groupReplyMode: bot.groupReplyMode,
       sessionMode: bot.sessionMode === 'new' ? 'new' : DEFAULT_SESSION_MODE,

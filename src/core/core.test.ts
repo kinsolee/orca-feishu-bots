@@ -82,6 +82,23 @@ class MemorySecrets implements SecretStore {
 }
 
 class MockFeishuClient implements FeishuClient {
+  outbound: Array<{ msgType: string; content: string; messageId?: string; target?: { receiveIdType: string; receiveId: string }; uuid: string }> = []
+  uploads: Array<{ name: string; bytes: Uint8Array; image: boolean }> = []
+  outboundError?: string
+  async sendMessage(params: { target: { receiveIdType: 'chat_id' | 'open_id'; receiveId: string }; msgType: string; content: string; uuid: string }) {
+    this.outbound.push(params)
+    if (this.outboundError) throw new Error(this.outboundError)
+    return { messageId: `out_${this.msgSeq++}`, repliedInThread: false }
+  }
+  async replyMessage(params: { messageId: string; msgType: string; content: string; replyInThread: boolean; uuid: string }) {
+    this.outbound.push(params)
+    if (this.outboundError) throw new Error(this.outboundError)
+    return { messageId: `out_${this.msgSeq++}`, repliedInThread: params.replyInThread }
+  }
+  async uploadMessageFile(params: { name: string; bytes: Uint8Array; image: boolean }) {
+    this.uploads.push(params)
+    return params.image ? 'img_uploaded' : 'file_uploaded'
+  }
   status: BotConnectionSnapshot
   onStatus?: FeishuStatusHandler
   replies: Array<{ kind: 'card' | 'text'; messageId: string; replyInThread: boolean; text?: string; card?: Record<string, unknown> }> = []
@@ -179,6 +196,174 @@ function makeMsg(overrides: Partial<FeishuIncomingMessage> = {}): FeishuIncoming
     ...overrides
   }
 }
+
+async function setupOutbound() {
+  let clock = 1_000_000
+  const storage = new MemoryStorage()
+  const store = new BridgeStore(storage)
+  const client = new MockFeishuClient('ou_bot_cli_out')
+  const manager = new BotManager({
+    store, secrets: new MemorySecrets(),
+    dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) },
+    getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, requestTimeoutSec: 30 }),
+    clientFactory: () => client, now: () => clock
+  })
+  const bot = await manager.createBot({ name: 'Outbound', appId: 'cli_out', appSecret: 'sec_out', targetBot: 'Bot', webhookUrl: 'https://hooks.local/out', allowedChatIds: 'oc_group' })
+  const { code } = await manager.createPairingCode(bot.id)
+  await manager.handleIncomingMessage(bot.id, makeMsg({ text: `/pair ${code}` }))
+  return { manager, store, storage, client, bot, advance: () => { clock += 31_000 } }
+}
+
+describe('Outbound messages', () => {
+  test('default-off, text/card messages, durable concurrent quota, and done text settlement', async () => {
+    const { manager, store, storage, client, bot } = await setupOutbound()
+    try {
+      const incoming = makeMsg()
+      const { requestId } = await manager.handleIncomingMessage(bot.id, incoming)
+      assert.ok(requestId)
+      assert.equal((await manager.handleBotMessage({ requestId, type: 'text', text: '地址' })).code, 'forbidden')
+      assert.equal(store.getRequest(requestId!)?.outcome, undefined)
+      await manager.updateBot({ botId: bot.id, enableOutboundMessages: true })
+      const first = await manager.handleBotMessage({ requestId, type: 'text', text: '地址：台北' })
+      assert.ok(first.message_id)
+      assert.equal(client.outbound[0].messageId, incoming.messageId)
+      assert.deepEqual(JSON.parse(client.outbound[0].content), { text: '地址：台北' })
+      const second = await manager.handleBotMessage({ requestId, type: 'md', text: '**卡片**' })
+      assert.equal(second.ok, true)
+      assert.equal(client.outbound[1].msgType, 'interactive')
+      const reloaded = new BridgeStore(storage)
+      await reloaded.load()
+      assert.equal(reloaded.getRequest(requestId!)?.outboundMessageCount, 2)
+      const attempts = await Promise.all(Array.from({ length: 19 }, () => manager.handleBotMessage({ requestId, type: 'text', text: '单号' })))
+      assert.equal(attempts.filter((result) => result.ok).length, 18)
+      assert.equal(attempts.filter((result) => result.code === 'invalid_params').length, 1)
+      assert.equal(client.outbound.length, 20)
+      assert.equal((await manager.handleBotComplete({ requestId: requestId!, answer: '已完成', type: 'text' })).ok, true)
+      assert.equal(client.outbound[20].msgType, 'text')
+      assert.equal(store.getRequest(requestId!)?.finalReplyType, 'text')
+      assert.equal((await manager.handleBotMessage({ requestId, type: 'md', text: '太晚' })).code, 'already_settled')
+    } finally { await manager.dispose() }
+  })
+
+  test('disabled bots settle done text as cards even when another bot enables the shared schema', async () => {
+    const { manager, store, client, bot, advance } = await setupOutbound()
+    try {
+      const enabled = await manager.createBot({ name: 'Enabled', appId: 'cli_other', appSecret: 'sec_other', targetBot: 'Other', webhookUrl: 'https://hooks.local/other' })
+      await manager.updateBot({ botId: enabled.id, enableOutboundMessages: true })
+      const ordinary = await manager.handleIncomingMessage(bot.id, makeMsg())
+      const before = client.patches.length + client.replies.length
+      assert.equal((await manager.handleBotComplete({ requestId: ordinary.requestId!, answer: '卡片完成', type: 'text' })).ok, true)
+      assert.equal(store.getRequest(ordinary.requestId!)?.status, 'posted')
+      assert.equal(store.getRequest(ordinary.requestId!)?.finalReplyType, undefined)
+      assert.equal(client.patches.length + client.replies.length, before + 1)
+      const timed = await manager.handleIncomingMessage(bot.id, makeMsg())
+      advance()
+      await manager.sweepTimeouts()
+      assert.equal((await manager.handleBotComplete({ requestId: timed.requestId!, answer: '迟到卡片', type: 'text' })).ok, true)
+      assert.equal(store.getRequest(timed.requestId!)?.deliveredLate, true)
+      assert.equal(store.getRequest(timed.requestId!)?.finalReplyType, undefined)
+      const pending = await manager.handleIncomingMessage(bot.id, makeMsg())
+      await store.updateRequest(pending.requestId!, (record) => ({ ...record, outcome: 'completed', finalAnswer: '恢复卡片', finalReplyType: 'text' }))
+      await manager.flushPendingDeliveries(bot.id)
+      assert.equal(store.getRequest(pending.requestId!)?.status, 'posted')
+      assert.equal(client.outbound.length, 0)
+    } finally { await manager.dispose() }
+  })
+
+  test('mp4 and opus uploads send media and audio messages', async () => {
+    const { manager, client, bot } = await setupOutbound()
+    const root = await mkdtemp(join(tmpdir(), 'feishu-media-'))
+    try {
+      await manager.updateBot({ botId: bot.id, enableOutboundMessages: true, allowedFileRoots: [root] })
+      const { requestId } = await manager.handleIncomingMessage(bot.id, makeMsg())
+      for (const [filename, msgType] of [['clip.MP4', 'media'], ['voice.opus', 'audio']]) {
+        await writeFile(join(root, filename), 'media fixture', 'utf8')
+        assert.equal((await manager.handleBotMessage({ requestId, type: 'file', file: join(root, filename) })).ok, true)
+        assert.equal(client.outbound[client.outbound.length - 1].msgType, msgType)
+        assert.deepEqual(JSON.parse(client.outbound[client.outbound.length - 1].content), { file_key: 'file_uploaded' })
+      }
+    } finally { await manager.dispose(); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('done text completes by direct message when its reply anchor was revoked', async () => {
+    const { manager, store, client, bot } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, enableOutboundMessages: true })
+      const { requestId } = await manager.handleIncomingMessage(bot.id, makeMsg())
+      client.replyMessage = async (params) => {
+        client.outbound.push(params)
+        throw Object.assign(new Error('anchor revoked'), { feishuCode: 230011, feishuStatus: 400 })
+      }
+      assert.equal((await manager.handleBotComplete({ requestId: requestId!, answer: '完成正文', type: 'text' })).ok, true)
+      assert.equal(store.getRequest(requestId!)?.status, 'posted')
+      assert.equal(client.outbound.length, 2)
+      assert.equal(client.outbound[1].target?.receiveId, 'oc_dm_1')
+      assert.deepEqual(JSON.parse(client.outbound[1].content), { text: '完成正文' })
+    } finally { await manager.dispose() }
+  })
+
+  test('file/image upload, empty roots, proactive authorization, and owner-dm routing', async () => {
+    const { manager, store, client, bot } = await setupOutbound()
+    const root = await mkdtemp(join(tmpdir(), 'feishu-out-'))
+    try {
+      await writeFile(join(root, 'document.pdf'), 'PDF fixture', 'utf8')
+      await writeFile(join(root, 'photo.png'), 'image fixture', 'utf8')
+      await manager.updateBot({ botId: bot.id, enableOutboundMessages: true })
+      const { requestId } = await manager.handleIncomingMessage(bot.id, makeMsg({ chatType: 'group', chatId: 'oc_group', mentions: [{ key: '@bot', openId: 'ou_bot_cli_out', name: 'Outbound' }] }))
+      assert.ok(requestId)
+      const conversationKey = store.getRequest(requestId!)!.conversationKey
+      assert.equal((await manager.handleBotMessage({ requestId, type: 'file', file: join(root, 'document.pdf') })).code, 'invalid_params')
+      assert.equal(client.uploads.length, 0)
+      await manager.updateBot({ botId: bot.id, allowedFileRoots: [root] })
+      assert.equal((await manager.handleBotMessage({ requestId, type: 'file', file: join(root, 'document.pdf') })).ok, true)
+      assert.deepEqual(JSON.parse(client.outbound[0].content), { file_key: 'file_uploaded' })
+      assert.equal((await manager.handleBotMessage({ conversationKey, type: 'file', file: join(root, 'photo.png') })).ok, true)
+      assert.equal(client.outbound[1].msgType, 'image')
+      assert.deepEqual(JSON.parse(client.outbound[1].content), { image_key: 'img_uploaded' })
+      assert.equal(client.uploads[1].image, true)
+      await manager.updateBot({ botId: bot.id, groupReplyMode: 'owner-dm' })
+      assert.equal((await manager.handleBotMessage({ conversationKey, type: 'text', text: '私人地址' })).ok, true)
+      assert.equal(client.outbound[2].target?.receiveId, 'oc_dm_1')
+      await manager.updateBot({ botId: bot.id, allowedChatIds: '' })
+      assert.equal((await manager.handleBotMessage({ conversationKey, type: 'text', text: '禁止' })).code, 'forbidden')
+      assert.equal((await manager.handleBotMessage({ requestId, type: 'text', text: '禁止' })).code, 'forbidden')
+      assert.equal(client.outbound.length, 3)
+    } finally { await manager.dispose(); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('failed and timed-out requests reject msg, timeout late done text is delivered only once', async () => {
+    const { manager, client, bot, advance } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, enableOutboundMessages: true })
+      const failed = await manager.handleIncomingMessage(bot.id, makeMsg())
+      await manager.handleBotFail({ requestId: failed.requestId!, error: '失败' })
+      assert.equal((await manager.handleBotMessage({ requestId: failed.requestId, type: 'text', text: '晚到' })).code, 'already_settled')
+      const timed = await manager.handleIncomingMessage(bot.id, makeMsg())
+      advance()
+      await manager.sweepTimeouts()
+      assert.equal((await manager.handleBotMessage({ requestId: timed.requestId, type: 'text', text: '晚到' })).code, 'already_settled')
+      assert.equal((await manager.handleBotComplete({ requestId: timed.requestId!, answer: '迟到文字', type: 'text' })).ok, true)
+      assert.equal(client.outbound.length, 1)
+      assert.equal(client.outbound[0].msgType, 'text')
+      assert.equal((await manager.handleBotComplete({ requestId: timed.requestId!, answer: '重复', type: 'text' })).code, 'already_settled')
+    } finally { await manager.dispose() }
+  })
+
+  test('uncertain sends consume quota and failed persistence prevents sending', async () => {
+    const { manager, store, storage, client, bot } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, enableOutboundMessages: true })
+      const { requestId } = await manager.handleIncomingMessage(bot.id, makeMsg())
+      client.outboundError = 'connection reset after send'
+      assert.equal((await manager.handleBotMessage({ requestId, type: 'text', text: '单号' })).code, 'delivery_failed')
+      assert.equal(store.getRequest(requestId!)?.outboundMessageCount, 1)
+      storage.onSet = () => { throw new Error('disk full') }
+      assert.equal((await manager.handleBotMessage({ requestId, type: 'text', text: '禁止发送' })).code, 'delivery_failed')
+      assert.equal(client.outbound.length, 1)
+      storage.onSet = undefined
+    } finally { await manager.dispose() }
+  })
+})
 
 describe('BoundedCollection & BridgeStore storage quota', () => {
   test('pages oversized collections across keys and reloads cleanly', async () => {

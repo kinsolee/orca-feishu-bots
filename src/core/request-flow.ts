@@ -7,6 +7,7 @@ import type { FeishuClient, FeishuIncomingMessage, FeishuReplyResult } from '../
 import type { BotProfile, BridgeRequestRecord, ConversationBinding, FeishuChatType, OwnerPairingState } from '../types'
 import { buildBotScope, evaluateNotifyTarget, parseAllowedChatIds, type NotifyTargetDecision } from './guard'
 import { formatRelayCardNote } from './group-relay'
+import { deliverFinalText } from './outbound-message'
 import type { BridgeStore } from './store'
 import { errText } from './utils'
 
@@ -65,7 +66,7 @@ export function authorizeRecordDelivery(
   return decision.allowed ? { ok: true, bot, ownerState } : { ok: false, reason: decision.reason, message: decision.message }
 }
 
-function resolveEffectiveOwnerDm(
+export function resolveEffectiveOwnerDm(
   target: { chatType: FeishuChatType; ownerDm?: BridgeRequestRecord['ownerDm'] },
   bot: BotProfile,
   ownerState: OwnerPairingState
@@ -233,7 +234,9 @@ export async function deliverTerminalCard(env: DeliveryEnv, staged: BridgeReques
     { stage: outcome, progressHistory: staged.progressHistory, finalAnswer: staged.finalAnswer, errorMessage: staged.errorMessage },
     effectiveOwnerDm
   )
-  const sent = await deliverCardPatchOrNew({
+  const sent = staged.finalReplyType === 'text' && outcome === 'completed' && auth.bot.enableOutboundMessages
+    ? await deliverFinalText(env, client, staged, effectiveOwnerDm, staged.finalAnswer ?? '', `${staged.requestId}-${outcome}`, card)
+    : await deliverCardPatchOrNew({
     env, client, record: staged, effectiveOwnerDm,
     canPatch: Boolean(staged.progressMessageId && (!effectiveOwnerDm || staged.ownerDm)),
     patchCard: card, fallbackCard: card, uuid: `${staged.requestId}-${outcome}`, usePostNewFallback: false
@@ -258,7 +261,7 @@ export async function deliverLateResult(
   lateDeliveries: Set<string>,
   existing: BridgeRequestRecord,
   outcome: 'completed' | 'failed',
-  detail: { finalAnswer?: string; errorMessage?: string }
+  detail: { finalAnswer?: string; finalReplyType?: 'text'; errorMessage?: string }
 ): Promise<CallbackOutcome> {
   const { requestId } = existing
   if (lateDeliveries.has(requestId)) {
@@ -278,7 +281,9 @@ export async function deliverLateResult(
 
   lateDeliveries.add(requestId)
   try {
-    const sent = await deliverCardPatchOrNew({
+    const sent = detail.finalReplyType === 'text' && outcome === 'completed' && auth.bot.enableOutboundMessages
+      ? await deliverFinalText(env, client, existing, effectiveOwnerDm, detail.finalAnswer ?? '', `${requestId}-late`, buildRecordCard(existing, auth.bot, base, effectiveOwnerDm))
+      : await deliverCardPatchOrNew({
       env, client, record: existing, effectiveOwnerDm,
       canPatch: Boolean(existing.status !== 'posted' && existing.progressMessageId && (!effectiveOwnerDm || existing.ownerDm)),
       patchCard: buildRecordCard(existing, auth.bot, base, effectiveOwnerDm),
@@ -294,6 +299,7 @@ export async function deliverLateResult(
     await env.store.updateRequest(requestId, (cur) => ({
       ...cur, status: 'posted', outcome, ownerDm: effectiveOwnerDm ?? cur.ownerDm,
       finalAnswer: detail.finalAnswer ?? cur.finalAnswer,
+      finalReplyType: detail.finalReplyType,
       errorMessage: outcome === 'completed' ? undefined : detail.errorMessage,
       deliveredLate: true, deliveryError: undefined, deliveryBlocked: undefined,
       replyMessageId: sent.reply.messageId || cur.replyMessageId, repliedInThread: sent.reply.repliedInThread,

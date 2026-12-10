@@ -128,6 +128,8 @@ describe('Config backup export & import validation', () => {
       allowGroupPrefixWithoutMention: true,
       groupReplyMode: 'owner-dm',
       sessionMode: 'new',
+      enableOutboundMessages: true,
+      allowedFileRoots: ['/Volumes/cases', '/tmp/approved'],
       autoConnect: true
     })
 
@@ -154,6 +156,8 @@ describe('Config backup export & import validation', () => {
     assert.equal(exportedBot.webhookUrl, 'https://hooks.orca.local/coder-token')
     assert.equal(exportedBot.fastWebhookUrl, 'https://hooks.orca.local/fast-token')
     assert.equal(exportedBot.sessionMode, 'new')
+    assert.equal(exportedBot.enableOutboundMessages, true)
+    assert.deepEqual(exportedBot.allowedFileRoots, ['/Volumes/cases', '/tmp/approved'])
     assert.deepEqual(exportedBot.botRoutes, [
       { name: 'ReviewBot', webhookUrl: 'https://hooks.orca.local/review-token' },
       { name: 'OpsBot', webhookUrl: 'https://hooks.orca.local/ops-token' }
@@ -371,6 +375,8 @@ describe('Config backup export & import validation', () => {
       bots: [
         {
           name: 'NewCoder',
+          enableOutboundMessages: true,
+          allowedFileRoots: ['/Volumes/cases'],
           appId: 'cli_coder',
           domain: 'feishu',
           targetBot: 'CoderBot',
@@ -409,6 +415,8 @@ describe('Config backup export & import validation', () => {
     assert.equal(await secrets.get(secretKeyForBot(existingBot.id)), 'PRESERVED_LOCAL_SECRET')
     const updatedSnap = result.snapshot.bots.find((b) => b.id === existingBot.id)!
     assert.equal(updatedSnap.name, 'NewCoder')
+    assert.equal(updatedSnap.enableOutboundMessages, true)
+    assert.deepEqual(updatedSnap.allowedFileRoots, ['/Volumes/cases'])
     assert.equal(updatedSnap.targetBot, 'CoderBot')
     assert.equal(updatedSnap.hasAppSecret, true)
     assert.equal(updatedSnap.groupReplyMode, 'owner-dm')
@@ -472,6 +480,8 @@ describe('PanelDraftStore memory vs storage secret boundary', () => {
         botRoutes: 'Sub=https://hooks.orca.local/sub',
         clearBotRoutes: false,
         allowedChatIds: 'oc_grp_1',
+        enableOutboundMessages: true,
+        allowedFileRoots: ['/Volumes/cases'],
         allowGroupPrefixWithoutMention: true,
         groupReplyMode: 'owner-dm',
         autoConnect: true
@@ -508,6 +518,8 @@ describe('PanelDraftStore memory vs storage secret boundary', () => {
     assert.equal(reloaded?.addDraft?.name, 'DraftBot')
     assert.equal(reloaded?.addDraft?.appSecret, '')
     assert.equal(reloaded?.editDraft?.allowedChatIds, 'oc_grp_1')
+    assert.equal(reloaded?.editDraft?.enableOutboundMessages, true)
+    assert.deepEqual(reloaded?.editDraft?.allowedFileRoots, ['/Volumes/cases'])
     assert.equal(reloaded?.editDraft?.appSecret, '')
 
     // Scoped clear removes only requested slice.
