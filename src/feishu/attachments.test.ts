@@ -112,6 +112,62 @@ const api = (handler: (url: URL, init?: RequestInit) => Response | Promise<Respo
 const resource = { messageId: 'msg/slash', key: 'key/slash', type: 'audio' as const, resourceType: 'file' as const }
 
 describe('Attachment OpenAPI', () => {
+  test('degrades denied history to current and quoted attachments and skips later history calls', async () => {
+    for (const denied of [{ code: 230027, status: 400 }, { code: 99991672, status: 400 }, { code: 999, status: 403 }]) {
+      let queries = 0, parentReads = 0
+      const logs: string[] = []
+      const client = api((url) => {
+        if (url.pathname.endsWith('/messages/parent')) { parentReads++; return Response.json({ code: 0, data: { items: [{ message_id: 'parent', msg_type: 'file', body: { content: JSON.stringify({ file_key: 'quoted', file_name: 'quoted.pdf' }) } }] } }) }
+        queries++
+        return Response.json({ code: denied.code, msg: 'secret-token' }, { status: denied.status })
+      })
+      const msg = message({ parentId: 'parent', messageType: 'post', rawContent: JSON.stringify({ content: [[{ tag: 'img', image_key: 'inline' }]] }) })
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await collectAttachments({ msg, client: client as unknown as FeishuClient, owner: true, log: (line) => logs.push(line) })
+        assert.deepEqual(result.refs.map((ref) => ref.key), ['inline', 'quoted'])
+        assert.equal(result.historyUnavailable, true)
+        assert.equal(result.incomplete, true)
+        const manifest = attachmentManifest('req_denied', result.refs, result.incomplete, result.truncated, 'history_unavailable')
+        assert.ok(manifest.includes('仅登记本条消息与可读取的引用消息'))
+        assert.ok(manifest.includes('长按文件点回复再 @'))
+      }
+      assert.equal(queries, 1)
+      assert.equal(parentReads, 2)
+      assert.equal(logs.length, 1)
+      assert.ok(!logs.join('').includes('secret-token'))
+    }
+  })
+
+  test('logs transient history failures without caching them as permission failures', async () => {
+    let queries = 0
+    const logs: string[] = []
+    const client = collector([])
+    client.listAttachmentMessages = async () => {
+      if (++queries === 1) throw new Error('offline secret-token')
+      return { items: [file('recovered')], incomplete: false }
+    }
+    const first = await collectAttachments({ msg: message(), client, owner: false, log: (line) => logs.push(line) })
+    assert.equal(first.incomplete, true)
+    assert.equal(first.historyUnavailable, undefined)
+    assert.equal(logs.length, 1)
+    assert.ok(!logs[0].includes('secret-token'))
+    assert.deepEqual((await collectAttachments({ msg: message(), client, owner: false })).refs.map((ref) => ref.key), ['recovered'])
+    assert.equal(queries, 2)
+  })
+
+  test('rejects empty resources and exposes bounded error metadata', async () => {
+    await assert.rejects(() => api(() => new Response(new Uint8Array())).downloadAttachment(resource))
+    try {
+      await api(() => Response.json({ code: 230027, msg: 'secret-token' }, { status: 403 })).downloadAttachment(resource)
+      assert.fail('expected permission rejection')
+    } catch (error) {
+      const details = error as Error & { feishuCode: number; feishuStatus: number }
+      assert.equal(details.feishuCode, 230027)
+      assert.equal(details.feishuStatus, 403)
+      assert.ok(!details.message.includes('secret-token'))
+    }
+  })
+
   test('paginates history and omits unsupported time range on thread containers', async () => {
     for (const thread of [false, true]) {
       const calls: URL[] = []

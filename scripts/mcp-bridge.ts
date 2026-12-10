@@ -7,6 +7,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { ATTACHMENT_BRIDGE_TIMEOUT_MS } from '../src/feishu/attachments'
 
 interface RuntimeDescriptor {
   callbackUrl: string
@@ -38,6 +39,8 @@ async function loadRuntime(force = false): Promise<RuntimeDescriptor> {
 }
 
 async function forwardToWorker(msg: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const params = msg.params as { name?: string; arguments?: { op?: string } } | undefined
+  const timeoutMs = msg.method === 'tools/call' && params?.name === 'feishu' && params.arguments?.op === 'att' ? ATTACHMENT_BRIDGE_TIMEOUT_MS : REQUEST_TIMEOUT_MS
   for (let attempt = 0; attempt < 2; attempt++) {
     const rt = await loadRuntime(attempt > 0)
     let res: Response
@@ -46,7 +49,7 @@ async function forwardToWorker(msg: Record<string, unknown>): Promise<Record<str
         method: 'POST',
         headers: { Authorization: `Bearer ${rt.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(msg),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+        signal: AbortSignal.timeout(timeoutMs)
       })
     } catch (err) {
       cachedRuntime = null

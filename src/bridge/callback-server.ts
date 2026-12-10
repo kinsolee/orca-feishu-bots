@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { errText, isPlainObject } from '../core/utils'
 import type { OutboundMessageInput } from '../core/outbound-message'
-import type { DownloadedAttachment } from '../feishu/attachments'
+import type { DownloadedAttachment, FailedAttachment } from '../feishu/attachments'
 
 export interface RelayCallbackResult {
   ok: boolean
@@ -33,6 +33,7 @@ export interface CallbackOutcome {
   request_id?: string
   context?: string
   attachments?: DownloadedAttachment[]
+  failed?: FailedAttachment[]
   message_id?: string
   relay?: RelayCallbackResult
 }

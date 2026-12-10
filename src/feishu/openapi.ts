@@ -3,7 +3,7 @@
 import { errText, redactSecrets, unrefTimer } from '../core/utils'
 import type { BotInfoStatus } from '../types'
 import { parseRawMessageItems } from './context'
-import { MAX_ATTACHMENT_BYTES, type AttachmentRef } from './attachments'
+import { ATTACHMENT_DOWNLOAD_TIMEOUT_MS, MAX_ATTACHMENT_BYTES, type AttachmentRef } from './attachments'
 import { retryOutboundRequest } from './outbound-policy'
 import {
   BOT_INFO_TIMEOUT_MS,
@@ -215,7 +215,7 @@ export class FeishuOpenApiClient {
 
   async downloadAttachment(ref: AttachmentRef, signal?: AbortSignal): Promise<Uint8Array> {
     if (ref.size !== undefined && ref.size > MAX_ATTACHMENT_BYTES) throw new Error('附件超过 100MB 上限')
-    const deadline = withDeadline(signal, 120_000)
+    const deadline = withDeadline(signal, ATTACHMENT_DOWNLOAD_TIMEOUT_MS)
     for (let attempt = 0; attempt < 2; attempt++) {
       const token = await this.getTenantAccessToken(deadline)
       const response = await this.fetchImpl(`${this.domain}/open-apis/im/v1/messages/${encodeURIComponent(ref.messageId)}/resources/${encodeURIComponent(ref.key)}?type=${ref.resourceType}`, {
@@ -253,7 +253,13 @@ export class FeishuOpenApiClient {
         if (this.tokenCache?.token === token) this.tokenCache = null
         continue
       }
-      if (!response.ok || errorCode !== undefined) throw new Error(`附件下载失败 (HTTP ${response.status}, code=${errorCode ?? 'unknown'})`)
+      if (!response.ok || errorCode !== undefined) {
+        const error = new Error(`附件下载失败 (HTTP ${response.status}, code=${errorCode ?? 'unknown'})`) as Error & { feishuCode?: number; feishuStatus?: number }
+        error.feishuCode = errorCode
+        error.feishuStatus = response.status
+        throw error
+      }
+      if (!bytes.byteLength) throw new Error('附件下载无内容')
       return bytes
     }
     throw new Error('附件下载 token 刷新后仍失败')

@@ -96,10 +96,11 @@ describe('Outbound compact MCP compatibility', () => {
 
 function runMcpLines(
   lines: Record<string, unknown>[],
-  env: Record<string, string | undefined>
+  env: Record<string, string | undefined>,
+  preload?: string
 ): Promise<Array<Record<string, unknown>>> {
   return new Promise((resolve, reject) => {
-    const child = spawn('bun', [join(process.cwd(), 'scripts', 'mcp-bridge.ts')], {
+    const child = spawn('bun', [...(preload ? ['--preload', preload] : []), join(process.cwd(), 'scripts', 'mcp-bridge.ts')], {
       env: { ...process.env, ...env },
       stdio: ['pipe', 'pipe', 'pipe']
     })
@@ -141,6 +142,31 @@ function runMcpLines(
 }
 
 describe('LocalCallbackServer + scripts/mcp-bridge.ts end-to-end', () => {
+  test('waits beyond the normal bridge deadline for att and preserves per-file results', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-slow-attachment-'))
+    const preload = join(dir, 'timeout-scale.ts')
+    await writeFile(preload, 'const originalTimeout = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = (ms) => originalTimeout(ms / 100);')
+    const attachments = [{ path: '/tmp/synthetic.pdf', name: 'synthetic.pdf', size: 4, type: 'file' as const }]
+    const failed = [{ name: 'large.pdf', type: 'file' as const, code: 'too_large' as const, reason: '附件超过 100MB 上限' }]
+    const server = new LocalCallbackServer({
+      port: 0, runtimeFilePath: join(dir, 'runtime.json'),
+      handlers: {
+        onProgress: async () => ({ ok: true }), onComplete: async () => ({ ok: true }),
+        onFail: async () => ({ ok: true }), onNotify: async () => ({ ok: true }),
+        onAttachments: async () => { await new Promise((resolve) => setTimeout(resolve, 400)); return { ok: true, attachments, failed } }
+      }
+    })
+    try {
+      await server.start()
+      const replies = await runMcpLines([
+        { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'feishu', arguments: { op: 'att', id: 'req_slow' } } }
+      ], { ORCA_FEISHU_BOTS_RUNTIME: join(dir, 'runtime.json') }, preload)
+      const result = replies[0].result as { isError?: boolean; content: Array<{ text: string }> }
+      assert.ok(!result.isError)
+      assert.deepEqual(JSON.parse(result.content[0].text), { ok: true, attachments, failed })
+    } finally { await server.stop(); await rm(dir, { recursive: true, force: true }) }
+  })
+
   test('enforces compact single-tool feishu schema (<= 360 chars), serves compact + legacy 4 tools, /callback/context, and ORCA_FEISHU_LEGACY_TOOLS=1 fallback', async () => {
     const compactChars = JSON.stringify(COMPACT_MCP_TOOLS).length
     const legacyChars = JSON.stringify(LEGACY_MCP_TOOLS).length

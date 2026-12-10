@@ -1,7 +1,7 @@
 // Request state machine: Phase 1 durable acceptance, Phase 2 context & webhook dispatch,
 // Bot progress/complete/fail/notify callbacks, timeout sweeping, and reconnect delivery flush.
 import { randomUUID } from 'node:crypto'
-import { ATTACHMENT_RETENTION_MS, attachmentManifest, asksAboutAttachments, collectAttachments, MISSING_ATTACHMENT_HINT } from '../feishu/attachments'
+import { ATTACHMENT_DOWNLOAD_TIMEOUT_MS, ATTACHMENT_RETENTION_MS, attachmentManifest, asksAboutAttachments, collectAttachments } from '../feishu/attachments'
 import { cleanupAttachments, downloadAttachments } from './attachment-files'
 import { MemberNoticeThrottle, MemberRateLimiter, memberPayload, neutralizeMemberText, rosterLabels, safeMemberLabel, senderHeader, resolveMemberIdentity } from './member-access'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
@@ -425,7 +425,7 @@ export class RequestEngine {
         return { handled: true, reason: 'attachment_forbidden', requestId }
       }
       const after = msg.threadId ? this.env.store.getAttachmentCursor(this.attachmentCursorScope(record, msg.threadId)) : 0
-      const collected = await collectAttachments({ msg, client, owner: record.senderOpenId === this.env.store.getOwnerState(bot.id).ownerOpenId, after, lookbackMinutes: bot.attachmentLookbackMinutes })
+      const collected = await collectAttachments({ msg, client, owner: record.senderOpenId === this.env.store.getOwnerState(bot.id).ownerOpenId, after, lookbackMinutes: bot.attachmentLookbackMinutes, log: this.env.log })
       if (!this.authorizeAttachments(record)) {
         await this.transitionTerminal(requestId, 'failed', () => ({ errorMessage: '附件请求授权已失效' }))
         return { handled: true, reason: 'attachment_forbidden', requestId }
@@ -434,11 +434,8 @@ export class RequestEngine {
         ...current, attachments: collected.refs, attachmentSourceThreadId: msg.threadId,
         attachmentSourceTimeMs: msg.createTimeMs, attachmentCollectionComplete: !collected.incomplete
       }))
-      if (!collected.refs.length && !collected.incomplete && asksAboutAttachments(decision.promptText)) {
-        await this.transitionTerminal(requestId, 'completed', () => ({ finalAnswer: MISSING_ATTACHMENT_HINT }))
-        return { handled: true, reason: 'attachment_missing', requestId }
-      }
-      const manifest = attachmentManifest(requestId, collected.refs, collected.incomplete, collected.truncated)
+      const hint = collected.historyUnavailable ? 'history_unavailable' : !collected.refs.length && !collected.incomplete && asksAboutAttachments(decision.promptText) ? 'missing' : undefined
+      const manifest = attachmentManifest(requestId, collected.refs, collected.incomplete, collected.truncated, hint)
       if (manifest) promptForBot += `\n${manifest}`
     }
 
@@ -897,6 +894,7 @@ export class RequestEngine {
   }
 
   async handleBotAttachments(input: { requestId: string }): Promise<CallbackOutcome> {
+    const signal = AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS)
     await this.env.store.load()
     return this.withAttachmentLock(input.requestId, async () => {
       const record = this.env.store.getRequest(input.requestId)
@@ -906,10 +904,12 @@ export class RequestEngine {
       const client = this.env.getClient(record.botId)
       if (!client) return { ok: false, code: 'unavailable', message: '附件下载连接不可用' }
       try {
-        const attachments = await downloadAttachments({ requestId: record.requestId, refs: record.attachments, client, root: this.env.attachmentDirectory,
+        const result = await downloadAttachments({ requestId: record.requestId, refs: record.attachments, client, root: this.env.attachmentDirectory, signal, log: this.env.log,
           authorize: () => this.authorizeAttachments(record) && record.createdAt > this.env.now() - ATTACHMENT_RETENTION_MS })
-        return { ok: true, request_id: record.requestId, attachments }
+        return { ok: result.attachments.length > 0, request_id: record.requestId, ...result,
+          ...(result.attachments.length ? {} : { code: 'unavailable' as const, message: '附件均未下载成功，请查看 failed 中的逐项原因' }) }
       } catch {
+        this.env.log(`attachment download failed for ${record.requestId}: request unavailable`)
         return { ok: false, code: 'unavailable', message: '附件下载失败，请检查文件大小、权限和连接后重试' }
       }
     })

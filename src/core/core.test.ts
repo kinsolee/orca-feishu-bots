@@ -222,16 +222,17 @@ async function setupOutbound(attachmentDirectory?: string) {
   const store = new BridgeStore(storage)
   const client = new MockFeishuClient('ou_bot_cli_out')
   const payloads: BotDispatchPayload[] = []
+  const logs: string[] = []
   const manager = new BotManager({
     store, secrets,
     dispatcher: { dispatch: async (payload) => { payloads.push(payload); return { accepted: true, statusCode: 200 } } },
     getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, requestTimeoutSec: 30 }),
-    clientFactory: () => client, now: () => clock, attachmentDirectory
+    clientFactory: () => client, now: () => clock, attachmentDirectory, log: (line) => logs.push(line)
   })
   const bot = await manager.createBot({ name: 'Outbound', appId: 'cli_out', appSecret: 'sec_out', targetBot: 'Bot', webhookUrl: 'https://hooks.local/out', allowedChatIds: 'oc_group' })
   const { code } = await manager.createPairingCode(bot.id)
   await manager.handleIncomingMessage(bot.id, makeMsg({ text: `/pair ${code}` }))
-  return { manager, store, storage, secrets, client, bot, payloads, advance: () => { clock += 31_000 } }
+  return { manager, store, storage, secrets, client, bot, payloads, logs, advance: () => { clock += 31_000 } }
 }
 
 describe('Attachment request integration', () => {
@@ -258,26 +259,85 @@ describe('Attachment request integration', () => {
       assert.equal(client.attachmentDownloads, 1)
       assert.ok(downloaded.attachments![0].path.startsWith(join(root, enabled.requestId!) + '/'))
       assert.deepEqual(Array.from(await readFile(downloaded.attachments![0].path)), [79, 103, 103, 83])
+      const repeated = await manager.handleBotAttachments({ requestId: enabled.requestId! })
+      assert.deepEqual(repeated.attachments, downloaded.attachments)
+      assert.equal(client.attachmentDownloads, 1)
       await manager.updateBot({ botId: bot.id, enableAttachments: false })
       assert.equal((await manager.handleBotAttachments({ requestId: enabled.requestId! })).code, 'forbidden')
       assert.equal(client.attachmentDownloads, 1)
     } finally { await manager.dispose(); await rm(root, { recursive: true, force: true }) }
   })
 
-  test('sends the missing-file hint without dispatch and keeps incomplete retrieval distinguishable', async () => {
+  test('keeps dispatching file-related requests and adds missing or incomplete hints to the prompt', async () => {
     const { manager, store, bot, client, payloads } = await setupOutbound()
     try {
       await manager.updateBot({ botId: bot.id, enableAttachments: true })
-      const missing = await manager.handleIncomingMessage(bot.id, ownerMessage())
-      assert.equal(missing.reason, 'attachment_missing')
-      assert.equal(store.getRequest(missing.requestId!)?.finalAnswer, MISSING_ATTACHMENT_HINT)
-      assert.equal(payloads.length, 0)
-      assert.ok(JSON.stringify(client.patches).includes(MISSING_ATTACHMENT_HINT))
+      for (const text of ['处理这个文件', '帮我改一下 config 文件', '帮我起草一份合同', '生成图片']) {
+        const missing = await manager.handleIncomingMessage(bot.id, ownerMessage({ text: `@bot ${text}` }))
+        assert.ok(missing.reason !== 'attachment_missing')
+        assert.equal(store.getRequest(missing.requestId!)?.finalAnswer, undefined)
+        assert.ok(payloads.at(-1)!.text.includes(MISSING_ATTACHMENT_HINT))
+        assert.ok(payloads.at(-1)!.text.includes('创建或修改文件的普通请求请照常处理'))
+      }
+      assert.equal(payloads.length, 4)
+      assert.ok(!JSON.stringify(client.patches).includes(MISSING_ATTACHMENT_HINT))
       client.attachmentHistoryIncomplete = true
       await manager.handleIncomingMessage(bot.id, ownerMessage())
-      assert.equal(payloads.length, 1)
-      assert.ok(payloads[0].text.includes('附件检索未完成'))
+      assert.equal(payloads.length, 5)
+      assert.ok(payloads.at(-1)!.text.includes('附件检索未完成'))
       assert.equal(client.attachmentDownloads, 0)
+    } finally { await manager.dispose() }
+  })
+
+  test('returns mixed attachment results and logs failures without losing downloaded paths', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, bot, client, logs } = await setupOutbound(root)
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.attachmentHistory = [fileMessage('om_good', 998_000), fileMessage('om_bad', 999_000)]
+      client.downloadAttachment = async (ref?: { key: string }) => {
+        client.attachmentDownloads++
+        if (ref?.key === 'om_bad') throw Object.assign(new Error('secret-token'), { feishuCode: 230027, feishuStatus: 403 })
+        return new Uint8Array([79, 103, 103, 83])
+      }
+      const accepted = await manager.handleIncomingMessage(bot.id, ownerMessage())
+      const [first, repeated] = await Promise.all([
+        manager.handleBotAttachments({ requestId: accepted.requestId! }),
+        manager.handleBotAttachments({ requestId: accepted.requestId! })
+      ])
+      assert.equal(first.ok, true)
+      assert.equal(first.attachments?.length, 1)
+      assert.equal(first.failed?.[0].code, 'forbidden')
+      assert.deepEqual(repeated.attachments, first.attachments)
+      assert.equal(client.attachmentDownloads, 3)
+      assert.ok(logs.some((line) => line.includes('item=2 code=forbidden HTTP=403 feishuCode=230027')))
+      assert.ok(!logs.join('').includes('secret-token'))
+      client.attachmentHistory = [fileMessage('om_bad', 999_000)]
+      const failed = await manager.handleIncomingMessage(bot.id, ownerMessage())
+      const result = await manager.handleBotAttachments({ requestId: failed.requestId! })
+      assert.equal(result.ok, false)
+      assert.deepEqual(result.attachments, [])
+      assert.equal(result.failed?.[0].code, 'forbidden')
+    } finally { await manager.dispose(); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('dispatches permission-denied history with a reply-to-file hint and one degradation log', async () => {
+    const { manager, store, bot, client, payloads, logs } = await setupOutbound()
+    let queries = 0
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.listAttachmentMessages = async () => { queries++; throw Object.assign(new Error('secret-token'), { feishuCode: 230027 }) }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const accepted = await manager.handleIncomingMessage(bot.id, ownerMessage())
+        assert.ok(accepted.requestId)
+        assert.deepEqual(store.getRequest(accepted.requestId!)?.attachments, [])
+        assert.ok(payloads.at(-1)!.text.includes('附件历史检索权限不足'))
+        assert.ok(payloads.at(-1)!.text.includes('长按文件点回复再 @'))
+      }
+      assert.equal(payloads.length, 2)
+      assert.equal(queries, 1)
+      assert.equal(logs.filter((line) => line.includes('attachment history unavailable')).length, 1)
+      assert.ok(!logs.join('').includes('secret-token'))
     } finally { await manager.dispose() }
   })
 
