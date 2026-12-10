@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { errText, isPlainObject } from '../core/utils'
 import type { OutboundMessageInput } from '../core/outbound-message'
+import type { DownloadedAttachment } from '../feishu/attachments'
 
 export interface RelayCallbackResult {
   ok: boolean
@@ -31,6 +32,7 @@ export interface CallbackOutcome {
   notify_id?: string
   request_id?: string
   context?: string
+  attachments?: DownloadedAttachment[]
   message_id?: string
   relay?: RelayCallbackResult
 }
@@ -41,6 +43,7 @@ export interface CallbackHandlers {
   onFail(input: { requestId: string; error: string }): Promise<CallbackOutcome>
   onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
   onContext?(input: { requestId: string }): Promise<CallbackOutcome>
+  onAttachments?(input: { requestId: string }): Promise<CallbackOutcome>
   onMessage?(input: OutboundMessageInput): Promise<CallbackOutcome>
 }
 
@@ -57,7 +60,7 @@ export interface CallbackServerOptions {
 
 export interface CallbackRuntimeDescriptor { callbackUrl: string; token: string; pid: number; updatedAt: number }
 
-type CallbackKind = 'progress' | 'complete' | 'fail' | 'notify' | 'context' | 'message'
+type CallbackKind = 'progress' | 'complete' | 'fail' | 'notify' | 'context' | 'message' | 'attachments'
 const MAX_BODY_BYTES = 1024 * 1024
 const STATUS_BY_CODE: Record<NonNullable<CallbackOutcome['code']>, number> = {
   not_found: 404, already_settled: 409, forbidden: 403, unavailable: 503, delivery_failed: 502, invalid_params: 400
@@ -67,7 +70,8 @@ const PATH_TO_KIND: Record<string, CallbackKind> = {
   '/callback/complete': 'complete',
   '/callback/fail': 'fail',
   '/callback/notify': 'notify',
-  '/callback/context': 'context'
+  '/callback/context': 'context',
+  '/callback/attachments': 'attachments'
 }
 const TOOL_TO_KIND: Record<string, CallbackKind> = {
   feishu_bots_report_progress: 'progress',
@@ -80,17 +84,18 @@ const OP_TO_KIND: Record<string, CallbackKind> = {
   done: 'complete',
   fail: 'fail',
   notify: 'notify',
-  ctx: 'context'
+  ctx: 'context',
+  att: 'attachments'
 }
 
 export const COMPACT_MCP_TOOLS = [
   {
     name: 'feishu',
-    description: 'done/fail/prog/ctx(id,t?,st?,to?,msg?)|notify(ck,t)',
+    description: 'done/fail/prog/ctx/att(id)|notify(ck,t)',
     inputSchema: {
       type: 'object' as const,
       properties: {
-        op: { type: 'string' as const, enum: ['done', 'fail', 'prog', 'notify', 'ctx'] as const },
+        op: { type: 'string' as const, enum: ['done', 'fail', 'prog', 'notify', 'ctx', 'att'] as const },
         id: { type: 'string' as const },
         ck: { type: 'string' as const },
         t: { type: 'string' as const },
@@ -105,12 +110,12 @@ export const COMPACT_MCP_TOOLS = [
 
 export const OUTBOUND_MCP_TOOLS = [{
   ...COMPACT_MCP_TOOLS[0],
-  description: 'done/fail/prog/ctx(id,t?,st?,to?,msg?)|notify(ck,t)|msg(id|ck,ty=text|md|file,t?,f?);done ty=text',
+  description: 'done/fail/prog/ctx/att(id)|notify(ck,t)|msg(id|ck,ty=text|md|file,t?,f?);done ty=text',
   inputSchema: {
     ...COMPACT_MCP_TOOLS[0].inputSchema,
     properties: {
       ...COMPACT_MCP_TOOLS[0].inputSchema.properties,
-      op: { type: 'string', enum: ['done', 'fail', 'prog', 'notify', 'ctx', 'msg'] },
+      op: { type: 'string', enum: ['done', 'fail', 'prog', 'notify', 'ctx', 'att', 'msg'] },
       ty: { type: 'string', enum: ['text', 'md', 'file'] },
       f: { type: 'string' }
     }
@@ -316,6 +321,9 @@ export class LocalCallbackServer {
       const text = reqAnyField(body, ['text', 't'], false); return typeof text === 'string' ? this.handlers.onNotify({ conversationKey: ck, text }) : text
     }
     const requestId = reqAnyField(body, ['request_id', 'id']); if (typeof requestId !== 'string') return requestId
+    if (kind === 'attachments') {
+      return this.handlers.onAttachments ? this.handlers.onAttachments({ requestId }) : { ok: false, code: 'unavailable', message: 'Attachments are unavailable.' }
+    }
     if (kind === 'context') {
       return this.handlers.onContext
         ? this.handlers.onContext({ requestId })
@@ -372,7 +380,7 @@ export class LocalCallbackServer {
         if (!kind) {
           const outcome: CallbackOutcome = {
             ok: false, code: 'invalid_params', error: 'invalid_op',
-            message: `Missing or invalid op (expected: done, fail, prog, notify, ctx${this.outboundMessagesEnabled() ? ', msg' : ''})`
+            message: `Missing or invalid op (expected: done, fail, prog, notify, ctx, att${this.outboundMessagesEnabled() ? ', msg' : ''})`
           }
           return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify(outcome) }] } }
         }

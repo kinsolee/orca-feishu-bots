@@ -7,6 +7,43 @@ import { assert, describe, test } from 'orca/testing'
 import { COMPACT_MCP_TOOLS, LEGACY_MCP_TOOLS, OUTBOUND_MCP_TOOLS, getMcpTools, LocalCallbackServer } from './callback-server'
 
 describe('Outbound compact MCP compatibility', () => {
+  test('routes att through MCP and HTTP, validates ids and preserves download errors', async () => {
+    const requests: string[] = []
+    const attachments = [{ path: '/tmp/fixture.opus', name: 'fixture.opus', size: 42, type: 'audio' as const }]
+    const server = new LocalCallbackServer({
+      port: 0, runtimeFilePath: null, legacyTools: false,
+      handlers: {
+        onProgress: async () => ({ ok: true }), onComplete: async () => ({ ok: true }),
+        onFail: async () => ({ ok: true }), onNotify: async () => ({ ok: true }),
+        onAttachments: async ({ requestId }) => {
+          requests.push(requestId)
+          return requestId === 'req_allowed' ? { ok: true, attachments } : { ok: false, error: '附件请求授权已失效' }
+        }
+      }
+    })
+    try {
+      const started = await server.start()
+      const headers = { Authorization: `Bearer ${started.token}`, 'Content-Type': 'application/json' }
+      const call = async (args: Record<string, unknown>) => {
+        const response = await fetch(`${started.callbackUrl}/mcp`, {
+          method: 'POST', headers,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'feishu', arguments: args } })
+        })
+        return (await response.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }).result
+      }
+      assert.equal((await call({ op: 'att' })).isError, true)
+      assert.equal((await call({ op: 'att', id: 5 })).isError, true)
+      assert.equal(requests.length, 0)
+      assert.deepEqual(JSON.parse((await call({ op: 'att', id: 'req_allowed' })).content[0].text), { ok: true, attachments })
+      assert.equal((await call({ op: 'att', id: 'req_revoked' })).isError, true)
+      const response = await fetch(`${started.callbackUrl}/callback/attachments`, {
+        method: 'POST', headers, body: JSON.stringify({ request_id: 'req_allowed' })
+      })
+      assert.deepEqual(await response.json(), { ok: true, attachments })
+      assert.deepEqual(requests, ['req_allowed', 'req_revoked', 'req_allowed'])
+    } finally { await server.stop() }
+  })
+
   test('default-off lists the exact upstream tools, toggles dynamically and validates msg parameters', async () => {
     assert.ok(JSON.stringify(OUTBOUND_MCP_TOOLS).length <= 500)
     let enabled = false

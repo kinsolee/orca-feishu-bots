@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -26,6 +26,7 @@ import {
 } from './setup-guide'
 import { BoundedCollection, BridgeStore, STORAGE_KEYS, STORAGE_VALUE_BYTES, type KeyValueStorage } from './store'
 import { buildCacheFriendlyPayload, OrcaWebhookDispatcher, type BotDispatchPayload } from './webhook'
+import { MISSING_ATTACHMENT_HINT } from '../feishu/attachments'
 
 /** Mirrors Orca's zod `z.json()` IPC check: rejects any `undefined` property/element or non-finite number. */
 function assertStrictJsonValue(value: unknown): void {
@@ -82,6 +83,15 @@ class MemorySecrets implements SecretStore {
 }
 
 class MockFeishuClient implements FeishuClient {
+  attachmentHistory: FeishuMessageItem[] = []
+  attachmentQueries: Array<{ containerId: string; thread: boolean; after: number; before: number }> = []
+  attachmentHistoryIncomplete = false
+  attachmentDownloads = 0
+  async listAttachmentMessages(params: { containerId: string; thread: boolean; after: number; before: number }) {
+    this.attachmentQueries.push(params)
+    return { items: this.attachmentHistory, incomplete: this.attachmentHistoryIncomplete }
+  }
+  async downloadAttachment() { this.attachmentDownloads++; return new Uint8Array([79, 103, 103, 83]) }
   memberName?: string
   memberNameError = false
   memberNameCalls = 0
@@ -205,7 +215,7 @@ function makeMsg(overrides: Partial<FeishuIncomingMessage> = {}): FeishuIncoming
   }
 }
 
-async function setupOutbound() {
+async function setupOutbound(attachmentDirectory?: string) {
   let clock = 1_000_000
   const storage = new MemoryStorage()
   const secrets = new MemorySecrets()
@@ -216,13 +226,102 @@ async function setupOutbound() {
     store, secrets,
     dispatcher: { dispatch: async (payload) => { payloads.push(payload); return { accepted: true, statusCode: 200 } } },
     getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, requestTimeoutSec: 30 }),
-    clientFactory: () => client, now: () => clock
+    clientFactory: () => client, now: () => clock, attachmentDirectory
   })
   const bot = await manager.createBot({ name: 'Outbound', appId: 'cli_out', appSecret: 'sec_out', targetBot: 'Bot', webhookUrl: 'https://hooks.local/out', allowedChatIds: 'oc_group' })
   const { code } = await manager.createPairingCode(bot.id)
   await manager.handleIncomingMessage(bot.id, makeMsg({ text: `/pair ${code}` }))
   return { manager, store, storage, secrets, client, bot, payloads, advance: () => { clock += 31_000 } }
 }
+
+describe('Attachment request integration', () => {
+  const ownerMessage = (overrides: Partial<FeishuIncomingMessage> = {}) => makeMsg({ chatId: 'oc_group', chatType: 'group', text: '@bot 处理文件', mentions: [{ key: '@bot', openId: 'ou_bot_cli_out' }], createTimeMs: 1_000_000, ...overrides })
+  const fileMessage = (messageId: string, createTimeMs: number, senderId = 'ou_other'): FeishuMessageItem => ({ messageId, createTimeMs, senderId, msgType: 'file', content: JSON.stringify({ file_key: messageId, file_name: '合同.pdf', file_size: 4 }) })
+
+  test('defaults off, registers metadata only when enabled and downloads explicitly into private request paths', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, store, bot, client, payloads } = await setupOutbound(root)
+    try {
+      client.attachmentHistory = [fileMessage('om_file', 999_000)]
+      const disabled = await manager.handleIncomingMessage(bot.id, ownerMessage())
+      assert.equal(client.attachmentQueries.length, 0)
+      assert.equal(client.attachmentDownloads, 0)
+      assert.equal((await manager.handleBotAttachments({ requestId: disabled.requestId! })).code, 'forbidden')
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      const enabled = await manager.handleIncomingMessage(bot.id, ownerMessage())
+      assert.equal(client.attachmentDownloads, 0)
+      assert.equal(store.getRequest(enabled.requestId!)?.attachments?.length, 1)
+      assert.ok(payloads.at(-1)!.text.includes(`feishu(op="att", id="${enabled.requestId}")`))
+      assert.ok(payloads.at(-1)!.text.includes('合同.pdf'))
+      const downloaded = await manager.handleBotAttachments({ requestId: enabled.requestId! })
+      assert.equal(downloaded.ok, true)
+      assert.equal(client.attachmentDownloads, 1)
+      assert.ok(downloaded.attachments![0].path.startsWith(join(root, enabled.requestId!) + '/'))
+      assert.deepEqual(Array.from(await readFile(downloaded.attachments![0].path)), [79, 103, 103, 83])
+      await manager.updateBot({ botId: bot.id, enableAttachments: false })
+      assert.equal((await manager.handleBotAttachments({ requestId: enabled.requestId! })).code, 'forbidden')
+      assert.equal(client.attachmentDownloads, 1)
+    } finally { await manager.dispose(); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('sends the missing-file hint without dispatch and keeps incomplete retrieval distinguishable', async () => {
+    const { manager, store, bot, client, payloads } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      const missing = await manager.handleIncomingMessage(bot.id, ownerMessage())
+      assert.equal(missing.reason, 'attachment_missing')
+      assert.equal(store.getRequest(missing.requestId!)?.finalAnswer, MISSING_ATTACHMENT_HINT)
+      assert.equal(payloads.length, 0)
+      assert.ok(JSON.stringify(client.patches).includes(MISSING_ATTACHMENT_HINT))
+      client.attachmentHistoryIncomplete = true
+      await manager.handleIncomingMessage(bot.id, ownerMessage())
+      assert.equal(payloads.length, 1)
+      assert.ok(payloads[0].text.includes('附件检索未完成'))
+      assert.equal(client.attachmentDownloads, 0)
+    } finally { await manager.dispose() }
+  })
+
+  test('persists thread cursors, serializes collection and isolates other threads', async () => {
+    const { manager, store, storage, bot, client } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.attachmentHistory = [fileMessage('om_first', 999_000), fileMessage('om_second', 1_001_000)]
+      const [first, second] = await Promise.all([
+        manager.handleIncomingMessage(bot.id, ownerMessage({ threadId: 'omt_thread' })),
+        manager.handleIncomingMessage(bot.id, ownerMessage({ threadId: 'omt_thread', createTimeMs: 1_002_000 }))
+      ])
+      assert.deepEqual(store.getRequest(first.requestId!)?.attachments?.map((ref) => ref.key), ['om_first'])
+      assert.deepEqual(store.getRequest(second.requestId!)?.attachments?.map((ref) => ref.key), ['om_second'])
+      assert.equal(client.attachmentQueries[1].after, 1_000_000)
+      await store.flush()
+      const restored = new BridgeStore(storage)
+      await restored.load()
+      assert.equal(restored.getRequest(second.requestId!)?.attachmentSourceThreadId, 'omt_thread')
+      assert.equal(restored.getRequest(second.requestId!)?.attachmentSourceTimeMs, 1_002_000)
+      const cursorScope = JSON.stringify([bot.id, store.getRequest(second.requestId!)!.tenantAppScope, 'oc_group', 'omt_thread'])
+      assert.equal(restored.getAttachmentCursor(cursorScope), 1_002_000)
+      await restored.clearHistoryAndStats()
+      const withoutHistory = new BridgeStore(storage)
+      await withoutHistory.load()
+      assert.equal(withoutHistory.getAttachmentCursor(cursorScope), 1_002_000)
+      await manager.handleIncomingMessage(bot.id, ownerMessage({ threadId: 'omt_other', createTimeMs: 1_004_000 }))
+      assert.equal(client.attachmentQueries.at(-1)!.after, 0)
+    } finally { await manager.dispose() }
+  })
+
+  test('applies existing member identity and denies subsequent downloads after membership revocation', async () => {
+    const { manager, store, bot, client } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true, enableMemberAccess: true, groupAccess: { oc_group: { wake: 'roster', roster: [{ openId: 'ou_member', label: '妈妈', role: 'decider' }] } } })
+      client.attachmentHistory = [fileMessage('om_other', 998_000), fileMessage('om_member', 999_000, 'ou_member')]
+      const accepted = await manager.handleIncomingMessage(bot.id, ownerMessage({ senderOpenId: 'ou_member', senderUnionId: undefined }))
+      assert.deepEqual(store.getRequest(accepted.requestId!)?.attachments?.map((ref) => ref.key), ['om_member'])
+      await manager.updateBot({ botId: bot.id, groupAccess: {} })
+      assert.equal((await manager.handleBotAttachments({ requestId: accepted.requestId! })).code, 'forbidden')
+      assert.equal(client.attachmentDownloads, 0)
+    } finally { await manager.dispose() }
+  })
+})
 
 describe('Member access integration', () => {
   const memberMessage = (overrides: Partial<FeishuIncomingMessage> = {}) => makeMsg({ chatId: 'oc_group', chatType: 'group', senderOpenId: 'ou_member', senderUnionId: undefined, text: '@bot hello', mentions: [{ key: '@bot', openId: 'ou_bot_cli_out' }], ...overrides })

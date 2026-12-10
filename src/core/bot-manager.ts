@@ -1,6 +1,7 @@
 // Multi-bot concurrent runtime manager: owns per-bot WebSocket clients, secrets, CRUD,
 // owner pairing management, and delegates incoming/callback execution to RequestEngine.
 import { randomUUID } from 'node:crypto'
+import { normalizeAttachmentLookback } from '../feishu/attachments'
 import { normalizeGroupAccess, normalizeMemberRejection, pruneGroupAccess } from './member-access'
 import type { CallbackOutcome } from '../bridge/callback-server'
 import type { FeishuClient, FeishuIncomingMessage } from '../feishu/types'
@@ -65,6 +66,7 @@ export interface BotManagerOptions {
   getRegistrationSnapshot?: () => RegistrationSnapshot; getSetupSnapshot?: () => SetupSnapshot
   onSnapshotChanged?: (snapshot: BridgeSnapshot) => void; onNotify?: (title: string, body: string) => void
   now?: () => number; log?: (msg: string) => void
+  attachmentDirectory?: string
 }
 interface BotRuntime { client: FeishuClient; status: BotConnectionSnapshot }
 
@@ -131,7 +133,7 @@ export class BotManager {
       updateClientStatus: (id, status) => { const rt = this.runtimes.get(id); if (rt) rt.status = status },
       serializeGuard: (fn) => this.serializeGuard(fn), emitSnapshot: () => this.emitSnapshot(),
       onRequestSettled: (requestId) => this.scheduleUsageAttribution(requestId),
-      onNotify: opts.onNotify, now: this.now, log: this.log
+      onNotify: opts.onNotify, now: this.now, log: this.log, attachmentDirectory: opts.attachmentDirectory
     })
   }
 
@@ -250,6 +252,8 @@ export class BotManager {
       ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes: input.botRoutes?.trim() ?? '', allowedChatIds,
       enableOutboundMessages: input.enableOutboundMessages === true,
+      enableAttachments: input.enableAttachments === true,
+      attachmentLookbackMinutes: normalizeAttachmentLookback(input.attachmentLookbackMinutes),
       enableMemberAccess: input.enableMemberAccess === true,
       groupAccess: pruneGroupAccess(normalizeGroupAccess(input.groupAccess), parseAllowedChatIds(allowedChatIds)),
       memberRejectionText: normalizeMemberRejection(input.memberRejectionText),
@@ -310,6 +314,8 @@ export class BotManager {
         botRoutes: input.botRoutes !== undefined ? input.botRoutes.trim() : existing.botRoutes,
         allowedChatIds: nextAllowedChatIds,
         enableOutboundMessages: input.enableOutboundMessages === undefined ? existing.enableOutboundMessages === true : input.enableOutboundMessages === true,
+        enableAttachments: input.enableAttachments ?? existing.enableAttachments ?? false,
+        attachmentLookbackMinutes: normalizeAttachmentLookback(input.attachmentLookbackMinutes ?? existing.attachmentLookbackMinutes),
         enableMemberAccess: nextAppId !== existing.appId || nextDomain !== existing.domain ? false : input.enableMemberAccess ?? existing.enableMemberAccess ?? false,
         groupAccess: nextAppId !== existing.appId || nextDomain !== existing.domain ? {} : pruneGroupAccess(normalizeGroupAccess(input.groupAccess ?? existing.groupAccess), parseAllowedChatIds(nextAllowedChatIds)),
         memberRejectionText: normalizeMemberRejection(input.memberRejectionText ?? existing.memberRejectionText),
@@ -574,6 +580,7 @@ export class BotManager {
   handleBotNotify = (i: { conversationKey: string; text: string }) => this.engine.handleBotNotify(i)
   handleBotMessage = (i: OutboundMessageInput) => this.engine.handleBotMessage(i)
   handleBotContext = (i: { requestId: string }) => this.engine.handleBotContext(i)
+  handleBotAttachments = (i: { requestId: string }) => this.engine.handleBotAttachments(i)
   sweepTimeouts = (nowOverride?: number) => this.engine.sweepTimeouts(nowOverride)
   flushPendingDeliveries = (targetBotId?: string) => this.engine.flushPendingDeliveries(targetBotId)
 

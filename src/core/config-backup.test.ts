@@ -129,6 +129,8 @@ describe('Config backup export & import validation', () => {
       groupReplyMode: 'owner-dm',
       sessionMode: 'new',
       enableOutboundMessages: true,
+      enableAttachments: true,
+      attachmentLookbackMinutes: 15,
       enableMemberAccess: true,
       groupAccess: { oc_grp_1: { wake: 'roster', roster: [{ openId: 'ou_mom', label: '妈妈', role: 'decider' }] }, oc_grp_2: { wake: 'all', allRole: 'member' } },
       memberRejectionText: '请联系管理员',
@@ -160,6 +162,8 @@ describe('Config backup export & import validation', () => {
     assert.equal(exportedBot.fastWebhookUrl, 'https://hooks.orca.local/fast-token')
     assert.equal(exportedBot.sessionMode, 'new')
     assert.equal(exportedBot.enableOutboundMessages, true)
+    assert.equal(exportedBot.enableAttachments, true)
+    assert.equal(exportedBot.attachmentLookbackMinutes, 15)
     assert.equal(exportedBot.enableMemberAccess, true)
     assert.equal(exportedBot.groupAccess?.oc_grp_1.roster?.[0].label, '妈妈')
     assert.equal(exportedBot.groupAccess?.oc_grp_2.wake, 'all')
@@ -167,12 +171,18 @@ describe('Config backup export & import validation', () => {
     const restored = await manager.importConfig(json)
     assert.equal(restored.snapshot.bots[0].groupAccess?.oc_grp_1.roster?.[0].role, 'decider')
     assert.equal(restored.snapshot.bots[0].enableMemberAccess, true)
+    assert.equal(restored.snapshot.bots[0].enableAttachments, true)
+    assert.equal(restored.snapshot.bots[0].attachmentLookbackMinutes, 15)
     const legacy = JSON.parse(json)
+    delete legacy.bots[0].enableAttachments
+    delete legacy.bots[0].attachmentLookbackMinutes
     delete legacy.bots[0].enableMemberAccess
     delete legacy.bots[0].groupAccess
     delete legacy.bots[0].memberRejectionText
     const migrated = await manager.importConfig(JSON.stringify(legacy))
     assert.equal(migrated.snapshot.bots[0].enableMemberAccess, false)
+    assert.equal(migrated.snapshot.bots[0].enableAttachments, false)
+    assert.equal(migrated.snapshot.bots[0].attachmentLookbackMinutes, 10)
     assert.deepEqual(Object.keys(migrated.snapshot.bots[0].groupAccess ?? {}), [])
     const invalid = JSON.parse(json)
     invalid.bots[0].groupAccess.oc_grp_1.roster[0].role = 'owner'

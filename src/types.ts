@@ -70,6 +70,8 @@ export interface BotCoreFields {
   groupAccess?: Record<string, GroupAccess>
   memberRejectionText?: string
   enableOutboundMessages?: boolean
+  enableAttachments?: boolean
+  attachmentLookbackMinutes?: number
   allowedFileRoots?: string[]
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode
@@ -324,6 +326,10 @@ export interface ConversationBinding {
 }
 
 export interface BridgeRequestRecord {
+  attachments?: import('./feishu/attachments').AttachmentRef[]
+  attachmentSourceThreadId?: string
+  attachmentSourceTimeMs?: number
+  attachmentCollectionComplete?: boolean
   requestId: string
   botId: string
   appId: string

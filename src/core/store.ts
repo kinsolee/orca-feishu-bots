@@ -214,6 +214,8 @@ export interface HistoryMaintenanceStats {
 }
 
 export class BridgeStore {
+  private readonly attachmentCursorsCol: BoundedCollection
+  private attachmentCursors = new Map<string, number>()
   private readonly memberRejectionsCol: BoundedCollection
   private memberRejections: MemberRejection[] = []
   private readonly legacyBindings: BoundedCollection
@@ -264,6 +266,7 @@ export class BridgeStore {
   private requestsRootIsV2 = false
 
   constructor(private readonly storage: KeyValueStorage) {
+    this.attachmentCursorsCol = new BoundedCollection(storage, 'feishu-bots:attachment-cursors:v1')
     this.memberRejectionsCol = new BoundedCollection(storage, 'feishu-bots:member-rejections:v1')
     this.legacyBindings = new BoundedCollection(storage, STORAGE_KEYS.bindings)
     this.legacyRequests = new BoundedCollection(storage, STORAGE_KEYS.requests)
@@ -292,6 +295,10 @@ export class BridgeStore {
   }
 
   private async loadState(): Promise<void> {
+    this.attachmentCursors.clear()
+    for (const entry of (await this.attachmentCursorsCol.load()).slice(-5000)) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] >= 0) this.attachmentCursors.set(entry[0], entry[1])
+    }
     this.memberRejections = (await this.memberRejectionsCol.load()).filter((entry) => isPlainObject(entry) && typeof entry.botId === 'string' && typeof entry.openId === 'string') as unknown as MemberRejection[]
     const [rawBots, rawOwners, rawDedupeRoot, rawBindingsRoot, rawRequestsRoot, rawSetup] = await Promise.all([
       this.storage.get(STORAGE_KEYS.bots),
@@ -643,6 +650,10 @@ export class BridgeStore {
       nextBots.delete(botId)
       await writeBoundedValue(this.storage, STORAGE_KEYS.bots, Array.from(nextBots.values()))
       this.botsMap = nextBots
+      const cursorPrefix = JSON.stringify([botId]).slice(0, -1) + ','
+      const remainingCursors = new Map([...this.attachmentCursors].filter(([key]) => !key.startsWith(cursorPrefix)))
+      await this.attachmentCursorsCol.save([...remainingCursors])
+      this.attachmentCursors = remainingCursors
       const remainingRejections = this.memberRejections.filter((entry) => entry.botId !== botId)
       await this.memberRejectionsCol.save(remainingRejections)
       this.memberRejections = remainingRejections
@@ -838,6 +849,23 @@ export class BridgeStore {
   }
 
   hasRequestForMessage = (botId: string, messageId: string): boolean => this.messageRequestKeys.has(dedupeKey(botId, messageId))
+
+  getAttachmentCursor(scope: string): number {
+    return this.attachmentCursors.get(scope) ?? 0
+  }
+
+  async advanceAttachmentCursor(scope: string, timestamp: number): Promise<void> {
+    return this.enqueue(async () => {
+      await this.load()
+      if (!Number.isFinite(timestamp) || timestamp < 0 || timestamp <= this.getAttachmentCursor(scope)) return
+      const next = new Map(this.attachmentCursors)
+      next.delete(scope)
+      next.set(scope, timestamp)
+      while (next.size > 5000) next.delete(next.keys().next().value!)
+      await this.attachmentCursorsCol.save([...next])
+      this.attachmentCursors = next
+    })
+  }
 
   listAllRequests(): BridgeRequestRecord[] {
     return Array.from(this.requestsMap.values()).sort((a, b) => a.createdAt - b.createdAt).map(cloneRequest)

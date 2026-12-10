@@ -1,4 +1,5 @@
 import type { BotConnectionSnapshot, FeishuChatType } from '../types'
+import type { AttachmentRef } from './attachments'
 
 /** Default per-call HTTP deadline for Feishu OpenAPI requests. */
 export const FEISHU_HTTP_TIMEOUT_MS = 15_000
@@ -90,6 +91,8 @@ export interface FeishuClient {
     uuid?: string
   }): Promise<{ messageId: string }>
   getMessage(messageId: string, signal?: AbortSignal): Promise<FeishuMessageItem[]>
+  listAttachmentMessages?(params: { containerId: string; thread: boolean; after: number; before: number }, signal?: AbortSignal): Promise<{ items: FeishuMessageItem[]; incomplete: boolean }>
+  downloadAttachment?(ref: AttachmentRef, signal?: AbortSignal): Promise<Uint8Array>
   getChatMemberName?(chatId: string, openId: string, signal?: AbortSignal): Promise<string | undefined>
   sendMessage?(params: { target: FeishuReceiveTarget; msgType: string; content: string; uuid: string }): Promise<FeishuReplyResult>
   replyMessage?(params: { messageId: string; msgType: string; content: string; replyInThread: boolean; uuid: string }): Promise<FeishuReplyResult>

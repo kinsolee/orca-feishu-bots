@@ -1,6 +1,8 @@
 // Request state machine: Phase 1 durable acceptance, Phase 2 context & webhook dispatch,
 // Bot progress/complete/fail/notify callbacks, timeout sweeping, and reconnect delivery flush.
 import { randomUUID } from 'node:crypto'
+import { ATTACHMENT_RETENTION_MS, attachmentManifest, asksAboutAttachments, collectAttachments, MISSING_ATTACHMENT_HINT } from '../feishu/attachments'
+import { cleanupAttachments, downloadAttachments } from './attachment-files'
 import { MemberNoticeThrottle, MemberRateLimiter, memberPayload, neutralizeMemberText, rosterLabels, safeMemberLabel, senderHeader, resolveMemberIdentity } from './member-access'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { deliverOutboundMessage, type OutboundMessageInput } from './outbound-message'
@@ -67,6 +69,7 @@ export interface RequestEngineEnv {
   onNotify?: (title: string, body: string) => void
   now: () => number
   log: (msg: string) => void
+  attachmentDirectory?: string
 }
 type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
 type LocalCommandDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'local_command' }>
@@ -78,6 +81,9 @@ export class RequestEngine {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly lazyContexts = new Map<string, string>()
   private readonly withRequestLock = createKeyedSerialQueue()
+  private readonly withAttachmentLock = createKeyedSerialQueue()
+  private readonly withAttachmentThreadLock = createKeyedSerialQueue()
+  private attachmentCleanupTimer?: ReturnType<typeof setInterval>
   private readonly preparingRequestIds = new Set<string>()
   private readonly lateDeliveries = new Set<string>()
   private readonly pendingReactions = new Map<string, Promise<string | null>>()
@@ -125,6 +131,12 @@ export class RequestEngine {
   }
 
   async reconcileTimers(): Promise<void> {
+    if (!this.attachmentCleanupTimer && !this.disposed) {
+      const cleanup = () => this.trackBackground(cleanupAttachments(this.env.attachmentDirectory, this.env.now()).catch(() => this.env.log('附件临时目录清理失败')))
+      cleanup()
+      this.attachmentCleanupTimer = setInterval(cleanup, 24 * 60 * 60 * 1000)
+      unrefTimer(this.attachmentCleanupTimer)
+    }
     const now = this.env.now()
     for (const req of this.env.store.listAllRequests()) {
       if (req.status !== 'dispatched' && req.status !== 'received') continue
@@ -135,6 +147,7 @@ export class RequestEngine {
 
   dispose(): void {
     this.disposed = true
+    if (this.attachmentCleanupTimer) clearInterval(this.attachmentCleanupTimer)
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
     this.lazyContexts.clear()
@@ -334,9 +347,30 @@ export class RequestEngine {
     }))
     this.scheduleTimeout(requestId, timeoutMs)
     this.preparingRequestIds.delete(requestId)
+    await this.advanceAttachmentCursor(this.env.store.getRequest(requestId))
+  }
+
+  private attachmentCursorScope(record: BridgeRequestRecord, threadId: string): string {
+    return JSON.stringify([record.botId, record.tenantAppScope, record.chatId, threadId])
+  }
+
+  private async advanceAttachmentCursor(record?: BridgeRequestRecord): Promise<void> {
+    if (record?.attachmentSourceThreadId && record.attachmentCollectionComplete && record.attachmentSourceTimeMs !== undefined) {
+      await this.env.store.advanceAttachmentCursor(this.attachmentCursorScope(record, record.attachmentSourceThreadId), record.attachmentSourceTimeMs)
+    }
   }
 
   private async prepareAndDispatch(input: {
+    msg: FeishuIncomingMessage; decision: DispatchDecision; record: BridgeRequestRecord
+    bot: BotProfile; client: FeishuClient | null; timeoutMs: number; currentNow: number
+  }): Promise<IncomingResult> {
+    if (input.bot.enableAttachments && input.msg.threadId) {
+      return this.withAttachmentThreadLock(JSON.stringify([input.bot.id, input.bot.appId, input.msg.chatId, input.msg.threadId]), () => this.prepareAndDispatchReady(input))
+    }
+    return this.prepareAndDispatchReady(input)
+  }
+
+  private async prepareAndDispatchReady(input: {
     msg: FeishuIncomingMessage; decision: DispatchDecision; record: BridgeRequestRecord
     bot: BotProfile; client: FeishuClient | null; timeoutMs: number; currentNow: number
   }): Promise<IncomingResult> {
@@ -385,6 +419,31 @@ export class RequestEngine {
       return { handled: true, reason: 'already_settled', requestId }
     }
 
+    if (bot.enableAttachments && client) {
+      if (!this.authorizeAttachments(record)) {
+        await this.transitionTerminal(requestId, 'failed', () => ({ errorMessage: '附件请求授权已失效' }))
+        return { handled: true, reason: 'attachment_forbidden', requestId }
+      }
+      const after = msg.threadId ? this.env.store.getAttachmentCursor(this.attachmentCursorScope(record, msg.threadId)) : 0
+      const collected = await collectAttachments({ msg, client, owner: record.senderOpenId === this.env.store.getOwnerState(bot.id).ownerOpenId, after, lookbackMinutes: bot.attachmentLookbackMinutes })
+      if (!this.authorizeAttachments(record)) {
+        await this.transitionTerminal(requestId, 'failed', () => ({ errorMessage: '附件请求授权已失效' }))
+        return { handled: true, reason: 'attachment_forbidden', requestId }
+      }
+      await this.env.store.updateRequest(requestId, (current) => ({
+        ...current, attachments: collected.refs, attachmentSourceThreadId: msg.threadId,
+        attachmentSourceTimeMs: msg.createTimeMs, attachmentCollectionComplete: !collected.incomplete
+      }))
+      if (!collected.refs.length && !collected.incomplete && asksAboutAttachments(decision.promptText)) {
+        await this.transitionTerminal(requestId, 'completed', () => ({ finalAnswer: MISSING_ATTACHMENT_HINT }))
+        return { handled: true, reason: 'attachment_missing', requestId }
+      }
+      const manifest = attachmentManifest(requestId, collected.refs, collected.incomplete, collected.truncated)
+      if (manifest) promptForBot += `\n${manifest}`
+    }
+
+    if (await this.withRequestLock(requestId, async () => this.isSettled(requestId))) return { handled: true, reason: 'already_settled', requestId }
+
     const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
     const useFastRoute = Boolean(fastUrl && !decision.routeExplicit && msg.messageType === 'merge_forward')
     const withRelay = attachGroupRelayPromptContext({
@@ -420,6 +479,7 @@ export class RequestEngine {
     const dispatchedAt = this.env.now()
     await this.withRequestLock(requestId, async () => {
       if (!this.isSettled(requestId)) await this.markDispatchedLocked(requestId, timeoutMs, dispatchedAt)
+      else await this.advanceAttachmentCursor(this.env.store.getRequest(requestId))
     })
     this.env.emitSnapshot()
     return { handled: true, reason: 'dispatched', requestId }
@@ -825,6 +885,34 @@ export class RequestEngine {
     const auth = authorizeRecordDelivery(this.deliveryEnv(), req)
     if (!auth.ok) return { ok: false, code: 'forbidden', error: 'forbidden', message: auth.message }
     return { ok: true, request_id: input.requestId, context }
+  }
+
+  private authorizeAttachments(record: BridgeRequestRecord): boolean {
+    const auth = authorizeRecordDelivery(this.deliveryEnv(), record)
+    if (!auth.ok || auth.bot.enableAttachments !== true || auth.bot.appId !== record.appId || this.disposed) return false
+    if (record.senderOpenId === auth.ownerState.ownerOpenId) return true
+    return record.chatType === 'group' && auth.bot.enableMemberAccess === true && Boolean(resolveMemberIdentity({
+      senderOpenId: record.senderOpenId, ownerOpenId: auth.ownerState.ownerOpenId, access: auth.bot.groupAccess?.[record.chatId]
+    }))
+  }
+
+  async handleBotAttachments(input: { requestId: string }): Promise<CallbackOutcome> {
+    await this.env.store.load()
+    return this.withAttachmentLock(input.requestId, async () => {
+      const record = this.env.store.getRequest(input.requestId)
+      if (!record || record.kind === 'notify') return { ok: false, code: 'not_found', message: '附件请求不存在' }
+      if (!this.authorizeAttachments(record)) return { ok: false, code: 'forbidden', message: '附件请求授权已失效或功能未启用' }
+      if (record.createdAt <= this.env.now() - ATTACHMENT_RETENTION_MS || !record.attachments?.length) return { ok: false, code: 'not_found', message: '附件请求已过期或没有附件' }
+      const client = this.env.getClient(record.botId)
+      if (!client) return { ok: false, code: 'unavailable', message: '附件下载连接不可用' }
+      try {
+        const attachments = await downloadAttachments({ requestId: record.requestId, refs: record.attachments, client, root: this.env.attachmentDirectory,
+          authorize: () => this.authorizeAttachments(record) && record.createdAt > this.env.now() - ATTACHMENT_RETENTION_MS })
+        return { ok: true, request_id: record.requestId, attachments }
+      } catch {
+        return { ok: false, code: 'unavailable', message: '附件下载失败，请检查文件大小、权限和连接后重试' }
+      }
+    })
   }
 
   private findActiveConversationRequests(botId: string, msg: FeishuIncomingMessage): BridgeRequestRecord[] {
