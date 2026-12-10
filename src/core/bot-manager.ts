@@ -1,6 +1,7 @@
 // Multi-bot concurrent runtime manager: owns per-bot WebSocket clients, secrets, CRUD,
 // owner pairing management, and delegates incoming/callback execution to RequestEngine.
 import { randomUUID } from 'node:crypto'
+import { normalizeGroupAccess, normalizeMemberRejection } from './member-access'
 import type { CallbackOutcome } from '../bridge/callback-server'
 import type { FeishuClient, FeishuIncomingMessage } from '../feishu/types'
 import { FeishuWsClient } from '../feishu/ws-client'
@@ -248,6 +249,9 @@ export class BotManager {
       ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes: input.botRoutes?.trim() ?? '', allowedChatIds: input.allowedChatIds?.trim() ?? '',
       enableOutboundMessages: input.enableOutboundMessages === true,
+      enableMemberAccess: input.enableMemberAccess === true,
+      groupAccess: normalizeGroupAccess(input.groupAccess),
+      memberRejectionText: normalizeMemberRejection(input.memberRejectionText),
       allowedFileRoots: normalizeFileRoots(input.allowedFileRoots ?? []),
       allowGroupPrefixWithoutMention: Boolean(input.allowGroupPrefixWithoutMention),
       groupReplyMode: input.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
@@ -304,6 +308,9 @@ export class BotManager {
         botRoutes: input.botRoutes !== undefined ? input.botRoutes.trim() : existing.botRoutes,
         allowedChatIds: input.allowedChatIds !== undefined ? input.allowedChatIds.trim() : existing.allowedChatIds,
         enableOutboundMessages: input.enableOutboundMessages === undefined ? existing.enableOutboundMessages === true : input.enableOutboundMessages === true,
+        enableMemberAccess: nextAppId !== existing.appId || nextDomain !== existing.domain ? false : input.enableMemberAccess ?? existing.enableMemberAccess ?? false,
+        groupAccess: nextAppId !== existing.appId || nextDomain !== existing.domain ? {} : normalizeGroupAccess(input.groupAccess ?? existing.groupAccess),
+        memberRejectionText: normalizeMemberRejection(input.memberRejectionText ?? existing.memberRejectionText),
         allowedFileRoots: normalizeFileRoots(input.allowedFileRoots ?? existing.allowedFileRoots ?? []),
         allowGroupPrefixWithoutMention: input.allowGroupPrefixWithoutMention ?? existing.allowGroupPrefixWithoutMention,
         groupReplyMode: input.groupReplyMode === 'owner-dm' || input.groupReplyMode === 'in-place' ? input.groupReplyMode : existing.groupReplyMode,
@@ -314,6 +321,7 @@ export class BotManager {
       if (nextSecret) { await this.secrets.set(secretKeyForBot(updated.id), nextSecret); this.secretPresence.set(updated.id, true) }
       await this.store.saveBot(updated)
       if (nextAppId !== existing.appId || nextDomain !== existing.domain) {
+        await this.store.clearMemberRejections(updated.id)
         await this.serializeGuard(() => this.store.saveOwnerState(updated.id, {}))
       }
 
@@ -462,6 +470,7 @@ export class BotManager {
       const existing = byAppId.get(fields.appId)
       const domainChanged = Boolean(existing && existing.domain !== fields.domain)
       const profile = this.makeProfile(fields, now, existing)
+      if (domainChanged && existing) await this.store.clearMemberRejections(existing.id)
       if (!existing) this.secretPresence.set(profile.id, false)
       await this.store.saveBot(profile)
       if (owner || domainChanged) await this.serializeGuard(() => this.store.saveOwnerState(profile.id, owner ?? {}))

@@ -50,6 +50,13 @@ export interface BotRouteSummary {
 }
 
 /** Shared editable fields across BotProfile, snapshots, backup entries, RPC inputs, and form drafts. */
+export type MemberRole = 'decider' | 'member'
+export type SenderRole = 'owner' | MemberRole
+export interface MemberIdentity { role: SenderRole; label: string }
+export interface GroupMember { openId: string; label: string; role: MemberRole }
+export interface GroupAccess { wake: 'owner' | 'roster' | 'all'; roster?: GroupMember[]; allRole?: MemberRole }
+export interface MemberRejection { botId: string; appId: string; chatId: string; openId: string; label: string; messageId: string; at: number; reason: string }
+
 export interface BotCoreFields {
   name: string
   appId: string
@@ -59,6 +66,9 @@ export interface BotCoreFields {
   fastWebhookUrl?: string
   botRoutes: string
   allowedChatIds: string
+  enableMemberAccess?: boolean
+  groupAccess?: Record<string, GroupAccess>
+  memberRejectionText?: string
   enableOutboundMessages?: boolean
   allowedFileRoots?: string[]
   allowGroupPrefixWithoutMention: boolean
@@ -328,6 +338,9 @@ export interface BridgeRequestRecord {
   conversationKey: string
   senderOpenId: string
   senderName: string
+  senderRole?: SenderRole
+  senderLabel?: string
+  denialReason?: string
   rawText: string
   promptText: string
   targetBot: string
@@ -401,6 +414,7 @@ export interface BotProfileSnapshot
   connection: BotConnectionSnapshot
   ownerStatus: OwnerPairingStatus
   ownerPairing: OwnerPairingState
+  recentMemberRejections?: MemberRejection[]
   stats: BotStats
   createdAt: number
   updatedAt: number
@@ -440,6 +454,9 @@ export interface RequestSummary
     | 'conversationKey'
     | 'targetBot'
     | 'senderName'
+    | 'senderRole'
+    | 'senderLabel'
+    | 'denialReason'
     | 'status'
     | 'outcome'
     | 'errorMessage'

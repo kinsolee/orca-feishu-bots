@@ -1,6 +1,7 @@
 // Versioned JSON config backup export & strict import validation.
 // NEVER reads, accepts, or serializes `appSecret` (secrets stay strictly in OS vault `secrets:own`).
 import { normalizeFileRoots } from './outbound-message'
+import { normalizeGroupAccess, normalizeMemberRejection } from './member-access'
 import {
   CONFIG_BACKUP_SCHEMA_VERSION,
   DEFAULT_SESSION_MODE,
@@ -85,6 +86,9 @@ export function buildConfigBackup(
         botRoutes: parseExtraBotRoutes(bot.botRoutes).map(({ name, webhookUrl }) => ({ name, webhookUrl })),
         allowedGroups: parseAllowedChatIds(bot.allowedChatIds),
         enableOutboundMessages: bot.enableOutboundMessages === true,
+        enableMemberAccess: bot.enableMemberAccess === true,
+        groupAccess: structuredClone(bot.groupAccess ?? {}),
+        memberRejectionText: normalizeMemberRejection(bot.memberRejectionText),
         allowedFileRoots: [...(bot.allowedFileRoots ?? [])],
         allowGroupPrefixWithoutMention: Boolean(bot.allowGroupPrefixWithoutMention),
         groupReplyMode: bot.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
@@ -240,6 +244,9 @@ export function parseAndValidateConfigBackup(rawJson: string): ValidatedConfigBa
       ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes, allowedChatIds,
       enableOutboundMessages: optBool(rawBot.enableOutboundMessages, `${p}的 enableOutboundMessages`, false),
+      enableMemberAccess: optBool(rawBot.enableMemberAccess, `${p}的 enableMemberAccess`, false),
+      groupAccess: normalizeGroupAccess(rawBot.groupAccess),
+      memberRejectionText: normalizeMemberRejection(rawBot.memberRejectionText),
       allowedFileRoots: normalizeFileRoots(rawBot.allowedFileRoots ?? []),
       allowGroupPrefixWithoutMention: optBool(rawBot.allowGroupPrefixWithoutMention, `${p}的 allowGroupPrefixWithoutMention`, false),
       groupReplyMode: (mode ?? 'in-place') as GroupReplyMode,

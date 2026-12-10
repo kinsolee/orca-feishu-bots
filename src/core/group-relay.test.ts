@@ -214,6 +214,31 @@ async function createRelayFixture(opts: {
 }
 
 describe('Group multi-bot controlled relay (internal handoff)', () => {
+  test('member requests cannot relay and enabled Owner relays carry target-app Owner identity', async () => {
+    const fx = await createRelayFixture({ settings: { enableGroupRelay: true } })
+    try {
+      await fx.manager.updateBot({ botId: fx.coder.id, enableMemberAccess: true, groupAccess: { oc_grp_relay: { wake: 'all' } } })
+      await fx.manager.updateBot({ botId: fx.reviewer.id, enableMemberAccess: true })
+      const member = await fx.manager.handleIncomingMessage(fx.coder.id, makeGroupMsg({ messageId: 'om_member_relay', senderOpenId: 'ou_member', senderName: '家人' }))
+      assert.equal(fx.dispatches[0].payload.sender_role, 'member')
+      assert.equal(fx.dispatches[0].payload.relay, undefined)
+      const memberDone = await fx.manager.handleBotComplete({ requestId: member.requestId!, answer: '成员答复', relayTo: 'Reviewer' })
+      assert.equal(memberDone.ok, true)
+      assert.equal(memberDone.relay?.code, 'relay_unauthorized')
+      assert.equal(fx.dispatches.length, 1)
+      const owner = await fx.manager.handleIncomingMessage(fx.coder.id, makeGroupMsg({ messageId: 'om_owner_identity_relay' }))
+      const ownerDone = await fx.manager.handleBotComplete({ requestId: owner.requestId!, answer: 'Owner 答复', relayTo: 'Reviewer' })
+      assert.equal(ownerDone.relay?.ok, true)
+      const target = fx.dispatches.at(-1)!.payload
+      assert.equal(target.sender_role, 'owner')
+      assert.equal(target.sender_label, 'Yak')
+      assert.ok(target.text.startsWith('[Sender: Yak (owner, verified by Feishu open_id); the Owner]'))
+      assert.equal(fx.store.getRequest(target.request_id)!.senderOpenId, 'ou_owner_b')
+    } finally {
+      await fx.manager.dispose()
+    }
+  })
+
   test('supports multi-round group relay (Coder -> Reviewer -> Architect -> Coder), tracks chain/depth/root, and stops at max rounds', async () => {
     const fx = await createRelayFixture({ settings: { enableGroupRelay: true, groupRelayMaxRounds: 3 } })
     try {

@@ -190,6 +190,20 @@ export class FeishuOpenApiClient {
     return parseRawMessageItems(data.items)
   }
 
+  async getChatMemberName(chatId: string, openId: string, signal?: AbortSignal): Promise<string | undefined> {
+    let pageToken: string | undefined
+    for (let page = 0; page < 3; page++) {
+      const query = new URLSearchParams({ member_id_type: 'open_id', page_size: '100' })
+      if (pageToken) query.set('page_token', pageToken)
+      const data = await this.apiRequest<{ items?: Array<{ member_id?: string; name?: string }>; has_more?: boolean; page_token?: string }>('GET', `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members?${query}`, undefined, signal)
+      const member = data.items?.find((entry) => entry.member_id === openId)
+      if (typeof member?.name === 'string' && member.name.trim()) return member.name.trim()
+      if (!data.has_more || !data.page_token || data.page_token === pageToken) return undefined
+      pageToken = data.page_token
+    }
+    return undefined
+  }
+
   async sendMessage(p: { target: FeishuReceiveTarget; msgType: string; content: string; uuid: string }): Promise<FeishuReplyResult> {
     const data = await retryOutboundRequest(() => this.apiRequest<{ message_id?: string }>('POST', `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(p.target.receiveIdType)}`, {
       receive_id: p.target.receiveId, msg_type: p.msgType, content: p.content, uuid: p.uuid

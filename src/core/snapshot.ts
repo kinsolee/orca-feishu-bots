@@ -31,6 +31,7 @@ export const displaySenderName = (name: string | undefined): string => {
 function computeStats(list: readonly BridgeRequestRecord[]): BotStats {
   let totalRequests = 0, notifications = 0, inFlight = 0, completed = 0, failedOrTimeout = 0
   for (const r of list) {
+    if (r.denialReason) continue
     if (r.kind === 'notify') { notifications++; continue }
     totalRequests++
     if (r.status === 'received' || r.status === 'dispatched') inFlight++
@@ -81,6 +82,10 @@ export function buildBridgeSnapshot(params: {
       routes: summarizeBotRoutes(routes),
       allowedChatIds: parseAllowedChatIds(bot.allowedChatIds),
       enableOutboundMessages: bot.enableOutboundMessages === true,
+      enableMemberAccess: bot.enableMemberAccess === true,
+      groupAccess: structuredClone(bot.groupAccess ?? {}),
+      memberRejectionText: bot.memberRejectionText,
+      recentMemberRejections: store.getMemberRejections(bot.id, bot.appId),
       allowedFileRoots: [...(bot.allowedFileRoots ?? [])],
       allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention,
       groupReplyMode: bot.groupReplyMode,

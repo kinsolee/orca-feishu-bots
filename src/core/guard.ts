@@ -1,6 +1,8 @@
 // Security guard: Owner pairing (6-digit code / prebound creator / cross-bot union_id reuse),
 // paired `/pair` interception, group allowlist & mention/prefix rules, and notify boundary re-checks.
 import { createHash, randomInt } from 'node:crypto'
+import { DEFAULT_MEMBER_REJECTION, resolveMemberIdentity } from './member-access'
+import type { GroupAccess, MemberIdentity } from '../types'
 import type { FeishuIncomingMessage } from '../feishu/types'
 import type { BotRouteEntry, ConversationBinding, FeishuChatType, OwnerPairingState, PendingPairingCode } from '../types'
 
@@ -101,14 +103,14 @@ export function evaluateNotifyTarget(
 }
 
 export type GuardDecision =
-  | { action: 'dispatch'; targetBot: string; webhookUrl: string; promptText: string; replyInThreadPreferred: boolean; routeExplicit?: boolean }
+  | { action: 'dispatch'; targetBot: string; webhookUrl: string; promptText: string; replyInThreadPreferred: boolean; routeExplicit?: boolean; identity?: MemberIdentity }
   | { action: 'local_command'; command: LocalCommandName; replyInThreadPreferred: boolean }
   | { action: 'pair_success'; nextOwnerState: OwnerPairingState; replyText: string; via: 'code' | 'prebound' }
   | {
       action: 'reply_only'
       nextOwnerState?: OwnerPairingState
       replyText: string
-      reason: 'pairing_required' | 'pairing_invalid' | 'pairing_expired' | 'pairing_locked' | 'already_paired' | 'unauthorized_sender' | 'empty_prompt'
+      reason: 'pairing_required' | 'pairing_invalid' | 'pairing_expired' | 'pairing_locked' | 'already_paired' | 'unauthorized_sender' | 'empty_prompt' | 'member_denied' | 'member_command_denied' | 'member_rate_limited'
     }
   | { action: 'ignore'; reason: 'non_user_sender' | 'group_not_allowed' | 'group_missing_mention_or_prefix' }
 
@@ -119,6 +121,9 @@ export interface GuardContext {
   routes: readonly BotRouteEntry[]
   botOpenId?: string
   allowGroupPrefixWithoutMention?: boolean
+  enableMemberAccess?: boolean
+  groupAccess?: Record<string, GroupAccess>
+  memberRejectionText?: string
   appId: string
   now: number
 }
@@ -211,7 +216,8 @@ export function evaluateIncomingMessage(msg: FeishuIncomingMessage, ctx: GuardCo
     if (!promptText) {
       return { action: 'reply_only', reason: 'empty_prompt', replyText: match.matched ? `请在 \`/${route.name}\` 后附带具体任务内容。` : '请输入具体需求内容后再发送给 Orca Bot。' }
     }
-    return { action: 'dispatch', targetBot: route.name, webhookUrl: route.webhookUrl, promptText, replyInThreadPreferred: Boolean(msg.threadId), routeExplicit: match.matched }
+    const identity = ctx.enableMemberAccess ? resolveMemberIdentity({ senderOpenId: msg.senderOpenId, senderName: msg.senderName, ownerOpenId: ownerState.ownerOpenId, ownerName: ownerState.ownerName }) : undefined
+    return { action: 'dispatch', targetBot: route.name, webhookUrl: route.webhookUrl, promptText, replyInThreadPreferred: Boolean(msg.threadId), routeExplicit: match.matched, ...(identity ? { identity } : {}) }
   }
 
   if (!ctx.allowedChatIds.includes(msg.chatId)) return { action: 'ignore', reason: 'group_not_allowed' }
@@ -223,7 +229,11 @@ export function evaluateIncomingMessage(msg: FeishuIncomingMessage, ctx: GuardCo
   const route = match.matched ? match.route : defaultRoute
   const isOwner = Boolean(ownerState.ownerOpenId) && msg.senderOpenId === ownerState.ownerOpenId
   if (!mentioned && (!ctx.allowGroupPrefixWithoutMention || !isOwner)) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
-  if (!isOwner) {
+  const identity = ctx.enableMemberAccess ? resolveMemberIdentity({ senderOpenId: msg.senderOpenId, senderName: msg.senderName, ownerOpenId: ownerState.ownerOpenId, ownerName: ownerState.ownerName, access: ctx.groupAccess?.[msg.chatId] }) : undefined
+  if (ctx.enableMemberAccess && (!identity || (extractLocalCommand(msg.text, { stripMentions: mentioned }) && !isOwner))) {
+    return { action: 'reply_only', reason: identity ? 'member_command_denied' : 'member_denied', replyText: identity ? '只有 Owner 可以使用本地指令。' : ctx.memberRejectionText?.trim() || DEFAULT_MEMBER_REJECTION }
+  }
+  if (!ctx.enableMemberAccess && !isOwner) {
     return { action: 'reply_only', reason: 'unauthorized_sender', replyText: `仅已配对的本机 Owner 可在白名单群内唤醒 Orca Bot (${route.name})。` }
   }
   if (localCmd) return { action: 'local_command', command: localCmd, replyInThreadPreferred: Boolean(msg.threadId) }
@@ -235,5 +245,5 @@ export function evaluateIncomingMessage(msg: FeishuIncomingMessage, ctx: GuardCo
         : '请在 `@机器人` 后附带具体任务内容，例如：`@机器人 帮我看下当前改动`。'
     }
   }
-  return { action: 'dispatch', targetBot: route.name, webhookUrl: route.webhookUrl, promptText: match.prompt, replyInThreadPreferred: Boolean(msg.threadId), routeExplicit: match.matched }
+  return { action: 'dispatch', targetBot: route.name, webhookUrl: route.webhookUrl, promptText: match.prompt, replyInThreadPreferred: Boolean(msg.threadId), routeExplicit: match.matched, ...(identity ? { identity } : {}) }
 }

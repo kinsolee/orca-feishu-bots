@@ -81,6 +81,7 @@ function isBucketZero(b: DailyUsageBucket): boolean {
  * (on the primary/dominant model bucket) even when a request spans multiple models.
  */
 export function buildRequestRollupEntries(record: BridgeRequestRecord): DailyUsageBucket[] {
+  if (record.denialReason) return []
   const date = localDateKey(record.createdAt)
   const isNotify = record.kind === 'notify'
   const requests = isNotify ? 0 : 1
@@ -268,6 +269,9 @@ export function toRequestSummary(r: BridgeRequestRecord, botNameById: ReadonlyMa
     conversationKey: r.conversationKey,
     targetBot: r.targetBot,
     senderName: displaySenderName(r.senderName),
+    ...(r.senderLabel ? { senderLabel: r.senderLabel } : {}),
+    ...(r.senderRole ? { senderRole: r.senderRole } : {}),
+    ...(r.denialReason ? { denialReason: r.denialReason } : {}),
     status: r.status,
     outcome: r.outcome,
     repliedToOwnerDm: r.ownerDm ? true : undefined,

@@ -14,6 +14,7 @@ export interface BotDispatchRelayContext {
 }
 
 export interface BotDispatchPayload {
+  sender_role?: import('../types').SenderRole; sender_label?: string
   target_bot: string; chat_type: FeishuChatType; sender_name: string; thread_id?: string
   message_id: string; received_at: string; relay?: BotDispatchRelayContext
   conversation_key: string; request_id: string; text: string
@@ -25,6 +26,7 @@ export function buildCacheFriendlyPayload(payload: BotDispatchPayload): BotDispa
     target_bot: payload.target_bot,
     chat_type: payload.chat_type,
     sender_name: payload.sender_name,
+    ...(payload.sender_role ? { sender_role: payload.sender_role, sender_label: payload.sender_label } : {}),
     ...(payload.thread_id ? { thread_id: payload.thread_id } : {}),
     message_id: payload.message_id,
     received_at: payload.received_at,

@@ -58,6 +58,7 @@ const NODE_ROLE_LABELS: Readonly<Record<UsageNodeRole, string>> = {
 }
 
 function requestBadge(req: RequestSummary): { label: string; tone: Tone } {
+  if (req.denialReason) return { label: '唤醒被拒', tone: 'warning' }
   if (req.kind === 'notify') return req.outcome === 'failed' ? { label: '推送失败', tone: 'danger' } : { label: '主动推送', tone: 'accent' }
   if (req.status === 'received' || req.status === 'dispatched') return { label: '处理中', tone: 'accent' }
   if (req.outcome === 'completed') return { label: req.deliveredLate ? '迟到完成' : '完成', tone: 'success' }
@@ -306,6 +307,7 @@ export function RequestFeed(props: { snapshot: BridgeSnapshot }) {
                       <Text size="xs" weight="semibold">{req.botName}</Text>
                       {showTargetBot ? <Text size="xs" muted>{`→ ${req.targetBot}`}</Text> : null}
                       <Text size="xs" muted>{sceneLabel(req)}</Text>
+                      {req.senderLabel ? <Text size="xs" muted>{`${req.senderLabel} · ${req.senderRole ?? '未授权'}`}</Text> : null}
                     </Row>
                     <Row gap="xs" align="center">
                       {hasUsageTokens ? (

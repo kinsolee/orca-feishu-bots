@@ -90,6 +90,7 @@ export interface FeishuClient {
     uuid?: string
   }): Promise<{ messageId: string }>
   getMessage(messageId: string, signal?: AbortSignal): Promise<FeishuMessageItem[]>
+  getChatMemberName?(chatId: string, openId: string, signal?: AbortSignal): Promise<string | undefined>
   sendMessage?(params: { target: FeishuReceiveTarget; msgType: string; content: string; uuid: string }): Promise<FeishuReplyResult>
   replyMessage?(params: { messageId: string; msgType: string; content: string; replyInThread: boolean; uuid: string }): Promise<FeishuReplyResult>
   uploadMessageFile?(params: { name: string; bytes: Uint8Array; image: boolean }): Promise<string>

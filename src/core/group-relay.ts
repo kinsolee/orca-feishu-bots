@@ -142,6 +142,10 @@ export function validateGroupRelayRequest(params: {
 }): RelayValidationResult {
   const { sourceRecord, sourceBot, sourceOwnerState, rawTo, settings, env } = params
 
+  if (sourceRecord.senderRole && sourceRecord.senderRole !== 'owner') {
+    return { ok: false, code: 'relay_unauthorized', message: '只有 Owner 的请求可以触发跨机器人接力。' }
+  }
+
   if (!isGroupRelayEnabled(settings)) {
     return { ok: false, code: 'relay_disabled', message: '群聊多机器人接力已在插件设置中关闭。' }
   }
@@ -314,6 +318,7 @@ export function attachGroupRelayPromptContext(params: {
   env: RelayBotLookupEnv
 }): { text: string; relay?: BotDispatchRelayContext } {
   const { record, sourceBot, sourceOwnerState, promptBody, settings, env } = params
+  if (record.senderRole && record.senderRole !== 'owner') return { text: promptBody }
   if (record.chatType !== 'group' || record.ownerDm || sourceBot.groupReplyMode === 'owner-dm') {
     return { text: promptBody }
   }
