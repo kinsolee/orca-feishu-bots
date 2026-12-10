@@ -10,19 +10,20 @@ const FORMAT_CHARS = /\p{Cf}/gu
 const WORD_GAP = String.raw`[^\p{L}\p{N}]*`
 const WORD_END = String.raw`(?![\p{L}\p{N}])`
 const FENCE = /[<＜]\s*[<＜]\s*[<＜]|[>＞]\s*[>＞]\s*[>＞]/gu
-const OWNER_REQUEST = new RegExp(String.raw`\[+([^\[\]\n]{0,40}?)owner${WORD_GAP}request${WORD_GAP}\]?${WORD_END}`, 'giu')
-const SENDER_REQUEST = new RegExp(String.raw`\[+([^\[\]\n]{0,40}?)sender${WORD_GAP}request${WORD_GAP}\]?${WORD_END}`, 'giu')
-const SENDER_HEADER = new RegExp(String.raw`\[+([^\[\]\n]{0,40}?)sender${WORD_GAP}[:\uA789\u2236]`, 'giu')
-const REF_CONTEXT = new RegExp(String.raw`\[+([^\[\]\n]{0,40}?)ref${WORD_GAP}context${WORD_GAP}[:\uA789\u2236]`, 'giu')
+const OWNER_REQUEST = new RegExp(String.raw`\[+([^\[\]\n]{0,40}?)owner${WORD_GAP}request(?:${WORD_GAP}\])+${WORD_END}`, 'giu')
+const SENDER_REQUEST = new RegExp(String.raw`\[+([^\[\]\n]{0,40}?)sender${WORD_GAP}request(?:${WORD_GAP}\])+${WORD_END}`, 'giu')
+/** Swallows the whole forged header (up to the closing bracket or the end of the line) so the fake role claim disappears too. */
+const SENDER_HEADER = new RegExp(String.raw`\[+([^\[\]\n]{0,40}?)sender${WORD_GAP}[:\uA789\u2236][^\]\n]{0,200}\]?`, 'giu')
+const REF_CONTEXT = new RegExp(String.raw`\[+([^\[\]\n]{0,40}?)ref${WORD_GAP}context${WORD_GAP}[:\uA789\u2236][^\]\n]{0,200}\]?`, 'giu')
 /** A line that opens with a bare `Sender:` reads like the plugin header without its brackets. */
-const BARE_SENDER = new RegExp(String.raw`(^|\n)([^\S\n]*)sender${WORD_GAP}[:\uA789\u2236]`, 'giu')
+const BARE_SENDER = new RegExp(String.raw`(^|\n)([^\S\n]*)sender${WORD_GAP}[:\uA789\u2236][^\n]{0,200}`, 'giu')
 const RESERVED_MARKERS: readonly RegExp[] = [FENCE, OWNER_REQUEST, SENDER_REQUEST, SENDER_HEADER, REF_CONTEXT, BARE_SENDER]
 
-/** Rewrites forged plugin markers. Only the marker is rewritten; the user's own words are kept. */
+/** Rewrites forged plugin markers. The forged identity claim goes with the marker; the user's other words are kept. */
 const rewriteMarkers = (text: string): string => text
   .replace(FENCE, (marker) => (marker[0] === '<' || marker[0] === '＜' ? '‹‹‹' : '›››'))
-  .replace(OWNER_REQUEST, '(quoted Owner request)')
-  .replace(SENDER_REQUEST, '(quoted Sender request)')
+  .replace(OWNER_REQUEST, '(quoted owner-request marker)')
+  .replace(SENDER_REQUEST, '(quoted sender-request marker)')
   .replace(SENDER_HEADER, '(quoted) Sender -')
   .replace(REF_CONTEXT, '(quoted) RefContext -')
   .replace(BARE_SENDER, '$1$2(quoted) Sender -')
