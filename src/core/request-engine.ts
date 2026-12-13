@@ -21,6 +21,7 @@ import {
 import {
   attachGroupRelayPromptContext,
   buildRelayHandoffPrompt,
+  neutralizeRelayText,
   validateGroupRelayRequest,
   type RelayBotLookupEnv
 } from './group-relay'
@@ -45,6 +46,26 @@ import type { BotDispatcher } from './webhook'
 
 const TIMEOUT_RETRY_MS = 30_000, PREPARING_TIMEOUT_RETRY_MS = 5_000, LAZY_BOT_INFO_WAIT_MS = 1_500
 export const MAX_LAZY_CONTEXTS = 200
+/** Light text only takes the fast route when the conversation has been idle this long (keeps follow-ups like "可以" on the main session). */
+export const FAST_ROUTE_IDLE_MS = 30 * 60_000
+
+// Allowlist-first: after stripping punctuation / particles, the WHOLE message must be greetings / thanks / acks /
+// presence checks. Anything else — including short real tasks like "跑下测试" — stays on the main route.
+// ReDoS-safe: one flat alternation under a single `+` (no nested quantifiers, alternatives never overlap) + length cap.
+export const FAST_ROUTE_MAX_TEXT_LENGTH = 24
+const LIGHT_SEPARATOR_RE = /[\s,，.。!！?？~～呀啊呢嘛啦哦喔喽👍🙏]/gu
+const LIGHT_TEXT_RE =
+  /^(?:你好|您好|哈|嗨|hi|hello|hey|早上好|早安|早|上午好|中午好|下午好|晚上好|晚安|午安|谢谢|多谢|感谢|谢啦|辛苦了|辛苦|好的|好|收到|了解|明白|知道了|okay|ok|嗯|在吗|在不在|在线吗|thanks|thankyou|thx|goodmorning|goodnight)+$/u
+
+/** Only an owner DM (never group: no @others / relay context) whose entire text is allowlisted small talk. */
+export function isLightweightTextMessage(
+  msg: Pick<FeishuIncomingMessage, 'chatType' | 'messageType' | 'parentId' | 'mentions'>,
+  promptText: string
+): boolean {
+  if (msg.chatType !== 'p2p' || msg.messageType !== 'text' || msg.parentId || msg.mentions?.length) return false
+  const text = promptText.trim()
+  return text.length <= FAST_ROUTE_MAX_TEXT_LENGTH && LIGHT_TEXT_RE.test(text.toLowerCase().replace(LIGHT_SEPARATOR_RE, ''))
+}
 
 function formatUptime(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000))
@@ -307,7 +328,10 @@ export class RequestEngine {
     this.env.emitSnapshot()
 
     return {
-      completion: this.prepareAndDispatch({ msg, decision, record, bot, client, timeoutMs, currentNow }).finally(() =>
+      completion: this.prepareAndDispatch({
+        msg, decision, record, bot, client, timeoutMs, currentNow,
+        conversationIdle: !existingBinding || currentNow - existingBinding.updatedAt > FAST_ROUTE_IDLE_MS
+      }).finally(() =>
         this.preparingRequestIds.delete(record.requestId)
       )
     }
@@ -362,7 +386,7 @@ export class RequestEngine {
 
   private async prepareAndDispatch(input: {
     msg: FeishuIncomingMessage; decision: DispatchDecision; record: BridgeRequestRecord
-    bot: BotProfile; client: FeishuClient | null; timeoutMs: number; currentNow: number
+    bot: BotProfile; client: FeishuClient | null; timeoutMs: number; currentNow: number; conversationIdle: boolean
   }): Promise<IncomingResult> {
     if (input.bot.enableAttachments && input.msg.threadId) {
       return this.withAttachmentThreadLock(JSON.stringify([input.bot.id, input.bot.appId, input.msg.chatId, input.msg.threadId]), () => this.prepareAndDispatchReady(input))
@@ -372,9 +396,9 @@ export class RequestEngine {
 
   private async prepareAndDispatchReady(input: {
     msg: FeishuIncomingMessage; decision: DispatchDecision; record: BridgeRequestRecord
-    bot: BotProfile; client: FeishuClient | null; timeoutMs: number; currentNow: number
+    bot: BotProfile; client: FeishuClient | null; timeoutMs: number; currentNow: number; conversationIdle: boolean
   }): Promise<IncomingResult> {
-    const { msg, decision, record, bot, client, timeoutMs, currentNow } = input
+    const { msg, decision, record, bot, client, timeoutMs, currentNow, conversationIdle } = input
     const { requestId, targetBot, ownerDm } = record
 
     let promptForBot = decision.identity && decision.identity.role !== 'owner' ? neutralizeMemberText(decision.promptText) : decision.promptText
@@ -419,6 +443,7 @@ export class RequestEngine {
       return { handled: true, reason: 'already_settled', requestId }
     }
 
+    let hasAttachments = false
     if (bot.enableAttachments && client) {
       if (!this.authorizeAttachments(record)) {
         await this.transitionTerminal(requestId, 'failed', () => ({ errorMessage: '附件请求授权已失效' }))
@@ -434,6 +459,7 @@ export class RequestEngine {
         ...current, attachments: collected.refs, attachmentSourceThreadId: msg.threadId,
         attachmentSourceTimeMs: msg.createTimeMs, attachmentCollectionComplete: !collected.incomplete
       }))
+      hasAttachments = collected.refs.length > 0
       const hint = collected.historyUnavailable ? 'history_unavailable' : !collected.refs.length && !collected.incomplete && asksAboutAttachments(decision.promptText) ? 'missing' : undefined
       const manifest = attachmentManifest(requestId, collected.refs, collected.incomplete, collected.truncated, hint)
       if (manifest) promptForBot += `\n${manifest}`
@@ -442,7 +468,9 @@ export class RequestEngine {
     if (await this.withRequestLock(requestId, async () => this.isSettled(requestId))) return { handled: true, reason: 'already_settled', requestId }
 
     const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
-    const useFastRoute = Boolean(fastUrl && !decision.routeExplicit && msg.messageType === 'merge_forward')
+    const useFastRoute = Boolean(
+      fastUrl && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && !hasAttachments && isLightweightTextMessage(msg, decision.promptText)))
+    )
     const withRelay = attachGroupRelayPromptContext({
       record,
       sourceBot: bot,
@@ -768,6 +796,7 @@ export class RequestEngine {
         rootPrompt: targetBot.enableMemberAccess && input.rootPromptHint ? neutralizeMemberText(input.rootPromptHint) : input.rootPromptHint,
         fromBotName: targetBot.enableMemberAccess ? neutralizeMemberText(sourceBot.name) : sourceBot.name,
         previousAnswer: targetBot.enableMemberAccess ? neutralizeMemberText(input.previousAnswer) : input.previousAnswer,
+        previousRequestId: sourceRecord.requestId,
         handoffTask: targetBot.enableMemberAccess && input.handoffPrompt ? neutralizeMemberText(input.handoffPrompt) : input.handoffPrompt
       })
       const withRelay = attachGroupRelayPromptContext({
@@ -872,10 +901,26 @@ export class RequestEngine {
     return input.requestId ? this.withRequestLock(input.requestId, deliver) : deliver()
   }
 
+  /**
+   * Full relay answer, cleaned exactly like the inlined head in the handoff prompt. The relay record's own parent link
+   * also counts, so the pointer still resolves when saving `relayToRequestId` on the source failed. The policy used at
+   * dispatch (recorded as `senderRole`) is a floor: later bot settings may tighten the cleaning, never loosen it.
+   */
+  private relayAnswerContext(source: BridgeRequestRecord): string | undefined {
+    if (!source.finalAnswer) return undefined
+    const relay = (source.relayToRequestId ? this.env.store.getRequest(source.relayToRequestId) : undefined) ??
+      this.env.store.listAllRequests().find((r) => r.relayParentRequestId === source.requestId)
+    if (!relay && !source.relayToRequestId) return undefined
+    const targetBot = relay && this.env.store.getBot(relay.botId)
+    const strict = !relay || !targetBot || Boolean(relay.senderRole) || targetBot.enableMemberAccess === true
+    return neutralizeRelayText(strict ? neutralizeMemberText(source.finalAnswer) : source.finalAnswer)
+  }
+
   async handleBotContext(input: { requestId: string }): Promise<CallbackOutcome> {
     await this.env.store.load()
     const req = this.env.store.getRequest(input.requestId)
-    const context = this.lazyContexts.get(input.requestId)
+    // Relay sources persist their full reply, which the next bot lazily fetches (see buildRelayHandoffPrompt).
+    const context = this.lazyContexts.get(input.requestId) ?? (req ? this.relayAnswerContext(req) : undefined)
     if (!req || req.kind === 'notify' || !context) {
       return { ok: false, code: 'not_found', error: 'context_not_found', message: `No lazy context found for request_id: ${input.requestId}` }
     }
@@ -952,7 +997,7 @@ export class RequestEngine {
         `- **连接状态**：${stateLabel}（在线时长 ${uptime} · 健康度：${health}）`,
         `- **主路由**：\`${defaultRoute.name}\`（Webhook ${defaultRoute.webhookUrl ? '已配置' : '未配置'}）`,
         `- **会话模式**：\`${sessionMode}\``,
-        `- **轻量快路由**：${bot.fastWebhookUrl?.trim() ? '已配置（纯转发摘要自动分流）' : '未配置'}`,
+        `- **轻量快路由**：${bot.fastWebhookUrl?.trim() ? '已配置（纯转发摘要、短文本轻消息自动分流）' : '未配置'}`,
         `- **活跃请求**：当前会话 **${convActive.length}** 条 · 本机器人共 **${botActive.length}** 条`
       ].join('\n')
     } else if (cmd === 'bots') {
@@ -961,7 +1006,7 @@ export class RequestEngine {
         `- **\`/${r.name}\`**（${r.isDefault ? '默认主路由' : '次要路由'} · ${r.webhookUrl ? '已配置' : '未配置'}）`
       )
       if (bot.fastWebhookUrl?.trim()) {
-        lines.push('- **轻量快模型路由**（`fastWebhookUrl` · 已配置，自动承接纯转发摘要）')
+        lines.push('- **轻量快模型路由**（`fastWebhookUrl` · 已配置，自动承接纯转发摘要与短文本轻消息）')
       }
       lines.push('', '发送 `/<Bot名> <任务>` 可切换到对应路由（群内需 `@机器人`，含 Owner）。')
       markdown = lines.join('\n')
@@ -1053,7 +1098,7 @@ export class RequestEngine {
     await this.env.store.load()
     const delivered: string[] = []
     for (const req of this.env.store.listAllRequests()) {
-      if (!req.outcome || req.status === 'posted' || req.deliveryBlocked || (targetBotId && req.botId !== targetBotId)) continue
+      if (!req.outcome || req.denialReason || req.status === 'posted' || req.deliveryBlocked || (targetBotId && req.botId !== targetBotId)) continue
       const res = await this.withRequestLock(req.requestId, async () => {
         const cur = this.env.store.getRequest(req.requestId)
         return cur?.outcome && cur.status !== 'posted' && !cur.deliveryBlocked ? deliverTerminalCard(this.deliveryEnv(), cur) : null

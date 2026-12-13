@@ -348,6 +348,7 @@ describe('Member access', () => {
       assert.deepEqual(JSON.parse(JSON.stringify(evaluateIncomingMessage(entry.message, { ...entry.context, enableMemberAccess: false, groupAccess: { oc_group: { wake: 'all' } } }))), expected)
     }
     for (const entry of baseline.prompts) assert.deepEqual(JSON.parse(JSON.stringify(preparePromptWithContext(entry.params))), entry.expected)
+    // Key order follows upstream v0.4.1 (conversation_key moved ahead of per-request fields); the fields themselves are unchanged.
     for (const entry of baseline.payloads) assert.deepEqual(JSON.stringify(buildCacheFriendlyPayload(entry.payload)), JSON.stringify(entry.expected))
   })
 })

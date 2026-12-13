@@ -14,9 +14,11 @@ import { resolveBotRoutes } from './routes'
 import type { BotDispatchRelayContext } from './webhook'
 
 const MAX_WEBHOOK_URL_LEN = 2048
-const MAX_ROOT_PROMPT_RUNES = 500
-const MAX_PREV_ANSWER_RUNES = 3000
-const MAX_HANDOFF_TASK_RUNES = 1500
+const MAX_ROOT_PROMPT_RUNES = 400
+/** Previous replies longer than this are inlined as a short head summary + lazy `op="ctx"` pointer. */
+export const PREV_ANSWER_INLINE_MAX_RUNES = 400
+export const PREV_ANSWER_SUMMARY_RUNES = 300
+const MAX_HANDOFF_TASK_RUNES = 400
 const DEFAULT_HANDOFF_TASK = '请基于上一位机器人的群聊回复继续接力处理。'
 const MULTI_TARGET_SEPARATOR_RE = /[,，;；、\r\n]/
 const LINE_BREAKS_RE = /\r\n|[\r\u0085\u000b\u000c\u2028\u2029]/g
@@ -282,7 +284,7 @@ export function validateGroupRelayRequest(params: {
   }
 }
 
-const neutralizeRelayText = (text: string): string =>
+export const neutralizeRelayText = (text: string): string =>
   text
     .replace(LINE_BREAKS_RE, '\n')
     .replace(/<<</g, '‹‹‹')
@@ -293,6 +295,8 @@ export function buildRelayHandoffPrompt(params: {
   rootPrompt?: string
   fromBotName: string
   previousAnswer: string
+  /** Request id of the previous bot's reply; long replies are fetched lazily via `feishu(op="ctx", id)`. */
+  previousRequestId: string
   handoffTask?: string
 }): string {
   const sections: string[] = []
@@ -300,9 +304,13 @@ export function buildRelayHandoffPrompt(params: {
   if (cleanRoot) {
     sections.push(`[Original Owner request]\n${cleanRoot}`)
   }
-  const cleanPrev = params.previousAnswer.trim()
-    ? truncateRunes(neutralizeRelayText(params.previousAnswer.trim()), MAX_PREV_ANSWER_RUNES)
-    : '（上一位机器人已完成回复）'
+  const prev = neutralizeRelayText(params.previousAnswer.trim())
+  const prevRunes = Array.from(prev).length
+  const cleanPrev = !prev
+    ? '（上一位机器人已完成回复）'
+    : prevRunes <= PREV_ANSWER_INLINE_MAX_RUNES
+      ? prev
+      : `${truncateRunes(prev, PREV_ANSWER_SUMMARY_RUNES)}\n[RefContext: previous reply ~${prevRunes} runes; call feishu(op="ctx", id="${params.previousRequestId}") for full text if needed]`
   sections.push(`[Previous reply from ${params.fromBotName}]\n${cleanPrev}`)
   const cleanTask = truncateRunes((params.handoffTask ?? '').trim() || DEFAULT_HANDOFF_TASK, MAX_HANDOFF_TASK_RUNES)
   sections.push(`[Handoff task from ${params.fromBotName}]\n${cleanTask}`)
@@ -368,7 +376,8 @@ export function attachGroupRelayPromptContext(params: {
       `finish with feishu(op="done", id="${record.requestId}", t="<your reply>") WITHOUT "to".]`
   }
 
-  return { text: `${header}\n\n${promptBody}`, relay }
+  // Dynamic relay metadata (round, request id) goes last so the prompt prefix stays cache-stable.
+  return { text: `${promptBody}\n\n${header}`, relay }
 }
 
 export function formatRelayCardNote(record: Pick<BridgeRequestRecord, 'relayDepth' | 'relayMaxRounds' | 'relayChain' | 'relayFromBotName' | 'targetBot'>): string | undefined {

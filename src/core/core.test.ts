@@ -15,6 +15,7 @@ import type {
 import { DEFAULT_GLOBAL_SETTINGS, type BotConnectionSnapshot } from '../types'
 import { BotManager, type SecretStore } from './bot-manager'
 import { PAIRING_MAX_ATTEMPTS, PAIRING_TTL_MS } from './guard'
+import { makeTokenCounts, PRICING_TABLE_VERSION } from './pricing'
 import {
   AUTOMATION_PROMPT,
   AUTOMATION_TRIGGER,
@@ -24,6 +25,7 @@ import {
   resolvePluginDir,
   syncStableMcpBridge
 } from './setup-guide'
+import { isLightweightTextMessage } from './request-engine'
 import { BoundedCollection, BridgeStore, STORAGE_KEYS, STORAGE_VALUE_BYTES, type KeyValueStorage } from './store'
 import { buildCacheFriendlyPayload, OrcaWebhookDispatcher, type BotDispatchPayload } from './webhook'
 import { MISSING_ATTACHMENT_HINT } from '../feishu/attachments'
@@ -222,17 +224,18 @@ async function setupOutbound(attachmentDirectory?: string) {
   const store = new BridgeStore(storage)
   const client = new MockFeishuClient('ou_bot_cli_out')
   const payloads: BotDispatchPayload[] = []
+  const urls: Array<string | undefined> = []
   const logs: string[] = []
   const manager = new BotManager({
     store, secrets,
-    dispatcher: { dispatch: async (payload) => { payloads.push(payload); return { accepted: true, statusCode: 200 } } },
+    dispatcher: { dispatch: async (payload, options) => { payloads.push(payload); urls.push(options?.webhookUrl); return { accepted: true, statusCode: 200 } } },
     getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, requestTimeoutSec: 30 }),
     clientFactory: () => client, now: () => clock, attachmentDirectory, log: (line) => logs.push(line)
   })
   const bot = await manager.createBot({ name: 'Outbound', appId: 'cli_out', appSecret: 'sec_out', targetBot: 'Bot', webhookUrl: 'https://hooks.local/out', allowedChatIds: 'oc_group' })
   const { code } = await manager.createPairingCode(bot.id)
   await manager.handleIncomingMessage(bot.id, makeMsg({ text: `/pair ${code}` }))
-  return { manager, store, storage, secrets, client, bot, payloads, logs, advance: () => { clock += 31_000 } }
+  return { manager, store, storage, secrets, client, bot, payloads, urls, logs, advance: () => { clock += 31_000 } }
 }
 
 describe('Attachment request integration', () => {
@@ -269,6 +272,19 @@ describe('Attachment request integration', () => {
           assert.equal(client.attachmentDownloads, 0)
         } finally { await manager.dispose() }
       }
+    }
+  })
+
+  test('light DM text that picked up attachments stays on the main route instead of the fast route', async () => {
+    for (const withFile of [false, true]) {
+      const { manager, bot, client, payloads, urls } = await setupOutbound()
+      try {
+        await manager.updateBot({ botId: bot.id, enableAttachments: true, fastWebhookUrl: 'https://fast.hooks.local/flash' })
+        if (withFile) client.attachmentHistory = [fileMessage('om_dm_file', 999_000, 'ou_owner_1')]
+        await manager.handleIncomingMessage(bot.id, makeMsg({ text: '你好', createTimeMs: 1_000_000 }))
+        assert.equal(payloads.at(-1)!.text.includes('[附件 1 个：'), withFile)
+        assert.equal(urls.at(-1) === 'https://fast.hooks.local/flash', !withFile)
+      } finally { await manager.dispose() }
     }
   })
 
@@ -782,6 +798,65 @@ describe('Outbound messages', () => {
     } finally { await manager.dispose() }
   })
 
+  test('a final text already in Feishu is never sent again when saving its posted state fails', async () => {
+    for (const late of [false, true]) {
+      const { manager, store, storage, client, bot, advance } = await setupOutbound()
+      try {
+        await manager.updateBot({ botId: bot.id, enableOutboundMessages: true })
+        const { requestId } = await manager.handleIncomingMessage(bot.id, makeMsg())
+        if (late) { advance(); await manager.sweepTimeouts() }
+        storage.onSet = (key) => { if (client.outbound.length > 0 && key.startsWith(STORAGE_KEYS.requests)) throw new Error('disk full') }
+        await assert.rejects(() => manager.handleBotComplete({ requestId: requestId!, answer: '答复', type: 'text' }), /disk full/)
+        storage.onSet = undefined
+        assert.equal(store.getRequest(requestId!)?.status, 'posted')
+        assert.equal((await manager.handleBotComplete({ requestId: requestId!, answer: '答复', type: 'text' })).code, 'already_settled')
+        await manager.reconnectAll()
+        await store.flush()
+        assert.equal(client.outbound.length, 1)
+        const reloaded = new BridgeStore(storage)
+        await reloaded.load()
+        assert.equal(reloaded.getRequest(requestId!)?.status, 'posted')
+        assert.equal(reloaded.getRequest(requestId!)?.outcome, 'completed')
+      } finally { await manager.dispose() }
+    }
+  })
+
+  test('a slow parallel write landing after a failed one never loses the request or its attachments', async () => {
+    const { manager, store, storage, bot } = await setupOutbound()
+    try {
+      const { requestId } = await manager.handleIncomingMessage(bot.id, makeMsg())
+      const ref = { messageId: 'om_f', key: 'file_key', resourceType: 'file' as const, type: 'file' as const }
+      await store.updateRequest(requestId!, (cur) => ({ ...cur, attachments: [ref] }))
+      await store.flush()
+      let failed = false
+      storage.onSet = async (key) => {
+        if (key.startsWith(`${STORAGE_KEYS.requests}:active`)) await new Promise((resolve) => setTimeout(resolve, 20))
+        else if (!failed && key.startsWith(STORAGE_KEYS.requests)) { failed = true; throw new Error('history write failed') }
+      }
+      await assert.rejects(() => store.updateRequest(requestId!, (cur) => ({ ...cur, status: 'posted', outcome: 'completed' })), /history write failed/)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      storage.onSet = undefined
+      await store.flush()
+      const reloaded = new BridgeStore(storage)
+      await reloaded.load()
+      assert.equal(reloaded.getRequest(requestId!)?.status, store.getRequest(requestId!)?.status)
+      assert.deepEqual(reloaded.getRequest(requestId!)?.attachments, [ref])
+    } finally { await manager.dispose() }
+  })
+
+  test('a denied member record is never delivered as a failed card on reconnect', async () => {
+    const { manager, store, client, bot } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, enableMemberAccess: true, groupAccess: { oc_group: { wake: 'roster', roster: [] } } })
+      await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_group', chatType: 'group', senderOpenId: 'ou_stranger', text: '@bot hi', mentions: [{ key: '@bot', openId: 'ou_bot_cli_out' }] }))
+      assert.ok(store.listAllRequests().some((r) => r.denialReason === 'member_denied'))
+      const before = client.replies.length
+      await manager.reconnectAll()
+      assert.equal(client.replies.length, before)
+      assert.equal(client.sentCards.length, 0)
+    } finally { await manager.dispose() }
+  })
+
   test('uncertain sends consume quota and failed persistence prevents sending', async () => {
     const { manager, store, storage, client, bot } = await setupOutbound()
     try {
@@ -1088,7 +1163,38 @@ describe('BoundedCollection & BridgeStore storage quota', () => {
     assert.equal(reloaded.hasMessageId('bot_f2', 'om_f2a'), true)
     assert.equal(reloaded.hasMessageId('bot_f2', 'om_f2b'), true)
     assert.ok(reloaded.getBinding('conv_retry'))
-    assert.equal(reloaded.getRequest('req_retry_1')?.status, 'received')
+    // saveRequest threw, so the caller gave up on this request: the retry publishes the root without a leftover record.
+    assert.equal(reloaded.getRequest('req_retry_1'), undefined)
+    assert.deepEqual((await storage.get(STORAGE_KEYS.requests) as { v: number }).v, 2)
+  })
+
+  test('a first request whose root write fails is rolled back on disk too, so redelivery after a restart still dispatches', async () => {
+    const { storage, secrets, manager, client, bot, payloads } = await setupOutbound()
+    let failed = false
+    storage.onSet = (key) => { if (!failed && key === STORAGE_KEYS.requests) { failed = true; throw new Error('root write failed') } }
+    const msg = makeMsg({ messageId: 'om_first' })
+    await assert.rejects(async () => { await manager.handleIncomingMessage(bot.id, msg) }, /root write failed/)
+    assert.equal(failed, true)
+    assert.equal(payloads.length, 0)
+    await new Promise((resolve) => setTimeout(resolve, 150)) // the automatic retry flush, without any other activity
+    const disk = new MemoryStorage()
+    for (const [key, value] of storage.data) disk.data.set(key, structuredClone(value))
+    await manager.dispose()
+
+    const store = new BridgeStore(disk)
+    const restarted = new BotManager({
+      store, secrets,
+      dispatcher: { dispatch: async (payload) => { payloads.push(payload); return { accepted: true, statusCode: 200 } } },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, requestTimeoutSec: 30 }),
+      clientFactory: () => client, now: () => 1_000_000 + 5 * 3_600_000
+    })
+    try {
+      await store.load()
+      assert.deepEqual(await restarted.sweepTimeouts(), [])
+      const again = await restarted.handleIncomingMessage(bot.id, msg)
+      assert.equal(again.reason, 'dispatched')
+      assert.equal(payloads.length, 1)
+    } finally { await restarted.dispose() }
   })
 })
 
@@ -1772,7 +1878,7 @@ describe('OrcaWebhookDispatcher & setup-guide', () => {
     assert.ok(AUTOMATION_PROMPT.includes('NO_REPLY'))
     assert.ok(AUTOMATION_PROMPT.includes('op="notify"'))
 
-    // Prompt Cache ordering: dynamic fields (conversation_key, request_id, text) strictly at the end.
+    // Prompt Cache ordering: stable fields first, per-request dynamic fields strictly at the end.
     assert.ok(AUTOMATION_TRIGGER.endsWith('body.conversation_key,body.request_id,body.text'))
     const orderedKeys = Object.keys(
       buildCacheFriendlyPayload({
@@ -1786,7 +1892,7 @@ describe('OrcaWebhookDispatcher & setup-guide', () => {
         received_at: '2026-12-09T00:00:00.000Z'
       })
     )
-    assert.deepEqual(orderedKeys.slice(-3), ['conversation_key', 'request_id', 'text'])
+    assert.deepEqual(orderedKeys, ['target_bot', 'chat_type', 'sender_name', 'conversation_key', 'message_id', 'received_at', 'request_id', 'text'])
 
     const mcp = buildMcpToolCommand('/abs/path/scripts/mcp-bridge.ts', 'CoderBot')
     assert.equal(
@@ -2100,6 +2206,31 @@ describe('Phase 3: lazy context loading, zero-token slash commands, and tiered f
     await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_tier', text: '/ReviewBot 看下 PR' }))
     assert.equal(calls[3].url, 'https://hooks.local/review-secret')
 
+    // Allowlisted small talk in an idle (fresh) DM -> fast route; follow-ups stay on main.
+    await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_tier_fresh', text: '早上好呀' }))
+    assert.equal(calls[4].url, 'https://fast.hooks.local/flash-secret')
+    await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_dm_tier_fresh', text: '可以，就这么办' }))
+    assert.equal(calls[5].url, 'https://hooks.local/flagship-secret')
+    // Allowlist-first: short real tasks in fresh (idle) DMs never take the fast route.
+    const shortTasks = ['看下 https://x.y/z', '帮我合并 PR #101', '跑下测试', '跑一下测试', '看下日历', '你好，帮我部署一下']
+    for (const [i, text] of shortTasks.entries()) {
+      await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: `oc_dm_tier_task_${i}`, text }))
+      assert.equal(calls[6 + i].url, 'https://hooks.local/flagship-secret', text)
+    }
+    // Group messages (incl. @someone-else or relay context) never take the fast route, even for pure greetings.
+    const groupBase = { chatType: 'group' as const, messageType: 'text', mentions: [] }
+    assert.equal(isLightweightTextMessage(groupBase, '你好'), false)
+    // ReDoS guard: long repetitive input is rejected in linear time.
+    const dmBase = { ...groupBase, chatType: 'p2p' as const }
+    const redosStart = performance.now()
+    assert.equal(isLightweightTextMessage(dmBase, `${'嗯'.repeat(40)}x`), false)
+    assert.equal(isLightweightTextMessage(dmBase, `${'嗯'.repeat(20)}x`), false)
+    assert.ok(performance.now() - redosStart < 50, 'isLightweightTextMessage must not backtrack catastrophically')
+    assert.equal(isLightweightTextMessage(dmBase, '嗯嗯，哈喽～谢谢！'), true)
+    assert.equal(isLightweightTextMessage(dmBase, 'Good morning!'), true)
+    assert.equal(isLightweightTextMessage({ ...groupBase, chatType: 'p2p', mentions: [{ key: '@_user_2', openId: 'ou_x', name: 'X' }] }, '谢谢'), false)
+    calls.splice(4)
+
     // Clearing fastWebhookUrl restores 100% main routing.
     await manager.updateBot({ botId: bot.id, fastWebhookUrl: '' })
     assert.equal(manager.getSnapshot().bots[0].fastWebhookConfigured, false)
@@ -2268,6 +2399,66 @@ describe('v0.2.3 regressions: strict JSON storage writes, saveRequest rollback, 
     await manager.dispose()
   })
 
+  test('BridgeStore.updateRequest rolls back memory when a synchronous flush fails so memory never diverges from disk', async () => {
+    const storage = new MemoryStorage()
+    const store = new BridgeStore(storage)
+    await store.saveRequest({
+      requestId: 'req_upd_rb', botId: 'bot_1', appId: 'cli_1', tenantAppScope: 's', messageId: 'om_upd_rb',
+      chatId: 'oc_1', chatType: 'p2p', conversationKey: 'conv_1', senderOpenId: 'ou_1', senderName: 'Owner', rawText: 'hi',
+      promptText: 'hi', targetBot: 'Bot', status: 'dispatched', progressHistory: [], createdAt: 1, updatedAt: 1, deadlineAt: 999
+    })
+    storage.onSet = () => { throw new Error('simulated storage write failure') }
+    await assert.rejects(
+      () => store.updateRequest('req_upd_rb', (r) => ({ ...r, status: 'completed', outcome: 'completed', finalAnswer: 'done', updatedAt: 2 })),
+      /simulated storage write failure/
+    )
+    const after = store.getRequest('req_upd_rb')!
+    assert.equal(after.status, 'dispatched')
+    assert.equal(after.outcome, undefined)
+    assert.equal(after.finalAnswer, undefined)
+
+    // Storage recovers: the retried transition persists and survives a reload.
+    storage.onSet = undefined
+    await store.updateRequest('req_upd_rb', (r) => ({ ...r, status: 'completed', outcome: 'completed', finalAnswer: 'done', updatedAt: 3 }))
+    const reloaded = new BridgeStore(storage)
+    await reloaded.load()
+    assert.equal(reloaded.getRequest('req_upd_rb')?.outcome, 'completed')
+  })
+
+  test('BridgeStore.updateRequest(posted) re-marks history shards and usage rollup dirty after a partial flushLocked failure', async () => {
+    const storage = new MemoryStorage()
+    const store = new BridgeStore(storage)
+    await store.saveRequest({
+      requestId: 'req_posted_rb', botId: 'bot_1', appId: 'cli_1', tenantAppScope: 's', messageId: 'om_posted_rb',
+      chatId: 'oc_1', chatType: 'p2p', conversationKey: 'conv_1', senderOpenId: 'ou_1', senderName: 'Owner', rawText: 'hi',
+      promptText: 'hi', targetBot: 'Bot', status: 'dispatched', progressHistory: [], createdAt: 1, updatedAt: 1, deadlineAt: 999
+    })
+    await store.flush()
+    // Active + history shard + rollup writes succeed in parallel; only the usage ledger write fails.
+    let failLedger = true
+    storage.onSet = (key) => {
+      if (failLedger && key.startsWith(STORAGE_KEYS.usageLedger)) throw new Error('simulated ledger write failure')
+    }
+    await assert.rejects(
+      () => store.updateRequest('req_posted_rb', (r) => ({
+        ...r, status: 'posted', outcome: 'completed', finalAnswer: 'done', postedAt: 2, completedAt: 2, updatedAt: 2
+      })),
+      /simulated ledger write failure/
+    )
+    assert.equal(store.getRequest('req_posted_rb')?.status, 'dispatched')
+    const rollupInMemory = store.listUsageRollup()
+    assert.equal(rollupInMemory.reduce((n, b) => n + b.completed, 0), 0)
+
+    // Storage recovers: the next flush must overwrite the already-written posted shard / rollup with rolled-back memory.
+    failLedger = false
+    await store.flush()
+    const reloaded = new BridgeStore(storage)
+    await reloaded.load()
+    assert.equal(reloaded.getRequest('req_posted_rb')?.status, 'dispatched')
+    assert.equal(reloaded.getRequest('req_posted_rb')?.outcome, undefined)
+    assert.deepEqual(reloaded.listUsageRollup(), rollupInMemory)
+  })
+
   test('syncStableMcpBridge atomically mirrors scripts/mcp-bridge.ts and updates on change without polluting ~/.orca-feishu-bots', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'feishu-mcp-sync-'))
     try {
@@ -2345,5 +2536,109 @@ describe('v0.2.3 regressions: strict JSON storage writes, saveRequest rollback, 
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  test('usage refresh re-prices stored records left unpriced by an older table and updates the daily rollup', async () => {
+    const store = new BridgeStore(new MemoryStorage())
+    const tokens = makeTokenCounts({ input: 1_000_000, output: 100_000 })
+    await store.saveRequest({
+      requestId: 'req_reprice_1',
+      botId: 'bot_r',
+      appId: 'cli_r',
+      conversationKey: 'conv_r',
+      chatId: 'oc_r',
+      chatType: 'p2p',
+      messageId: 'om_r',
+      senderOpenId: 'ou_r',
+      senderName: 'Owner',
+      rawText: '',
+      promptText: 'hi',
+      targetBot: 'Dev',
+      status: 'posted',
+      outcome: 'completed',
+      progressHistory: [],
+      createdAt: Date.now() - 60_000,
+      updatedAt: Date.now(),
+      deadlineAt: Date.now() + 600_000,
+      usage: {
+        primary: tokens,
+        downstream: makeTokenCounts({}),
+        total: tokens,
+        byModel: [{ model: 'gemini-4-neon', tokens, costUsd: null, pricingStatus: 'unpriced' }],
+        costUsd: null,
+        hasUnpricedModels: true,
+        unpricedTokens: tokens.total,
+        pricingVersion: '2026-04-official-usd',
+        attributedAt: Date.now(),
+        status: 'final'
+      }
+    })
+    assert.equal(store.listUsageRollup()[0].unpricedTokens, tokens.total)
+
+    const manager = new BotManager({
+      store,
+      secrets: new MemorySecrets(),
+      dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS }),
+      clientFactory: (bot) => new MockFeishuClient(`ou_bot_${bot.appId}`)
+    })
+    const res = await manager.refreshUsage()
+    assert.equal(res.updated, 1)
+    const usage = store.getRequest('req_reprice_1')!.usage!
+    assert.equal(usage.costUsd, 4.5) // 1M in x $3 + 100K out x $15
+    assert.equal(usage.pricingVersion, PRICING_TABLE_VERSION)
+    assert.equal(usage.hasUnpricedModels, undefined)
+    const [bucket] = store.listUsageRollup()
+    assert.equal(bucket.costUsd, 4.5)
+    assert.equal(bucket.unpricedTokens, 0)
+    assert.equal((await manager.refreshUsage()).updated, 0)
+    await manager.dispose()
+  })
+
+  test('retains full promptText and finalAnswer for posted requests and exposes them in getConversation', async () => {
+    const store = new BridgeStore(new MemoryStorage())
+    const longPrompt = '主人的完整问题：' + '详细背景说明。'.repeat(40)
+    const longAnswer = '机器人的完整答复：' + '分步排查结论与建议。'.repeat(50)
+    await store.saveRequest({
+      requestId: 'req_full_1',
+      botId: 'bot_f',
+      appId: 'cli_f',
+      conversationKey: 'conv_full_1',
+      chatId: 'oc_f',
+      chatType: 'p2p',
+      messageId: 'om_f',
+      senderOpenId: 'ou_f',
+      senderName: 'Owner',
+      rawText: longPrompt,
+      promptText: longPrompt,
+      finalAnswer: longAnswer,
+      targetBot: 'Dev',
+      status: 'posted',
+      outcome: 'completed',
+      progressHistory: [],
+      createdAt: Date.now() - 5_000,
+      updatedAt: Date.now(),
+      deadlineAt: Date.now() + 600_000
+    })
+
+    const saved = store.getRequest('req_full_1')!
+    assert.equal(saved.promptText, longPrompt)
+    assert.equal(saved.finalAnswer, longAnswer)
+
+    const manager = new BotManager({
+      store,
+      secrets: new MemorySecrets(),
+      dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS }),
+      clientFactory: (bot) => new MockFeishuClient(`ou_bot_${bot.appId}`)
+    })
+    const queryRes = await manager.queryRequests({})
+    assert.ok(queryRes.items[0].promptSummary.length <= 80)
+    assert.equal(queryRes.items[0].promptFull, undefined)
+
+    const conv = await manager.getConversation('req_full_1')
+    assert.equal(conv.items[0].promptFull, longPrompt)
+    assert.equal(conv.items[0].answerFull, longAnswer)
+    await manager.dispose()
   })
 })

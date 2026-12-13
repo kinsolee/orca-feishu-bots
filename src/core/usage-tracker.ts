@@ -7,6 +7,8 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import type {
   BridgeRequestRecord,
+  LocalContextMessage,
+  LocalSessionContext,
   ModelUsageEntry,
   RequestUsageAttribution,
   TokenCounts,
@@ -88,9 +90,19 @@ interface TurnAttributionWindow {
   strictUpperBound: boolean
 }
 
+interface BotDirInfo {
+  name: string
+  dirName: string
+  agent?: string
+}
+
 interface RawAttributedNode {
   role: UsageNodeRole
   name: string
+  id: string
+  parentId?: string
+  edgeLabel?: string
+  title?: string
   provider?: string
   sessionId?: string
   byModel: Map<string, TokenCounts>
@@ -118,6 +130,70 @@ const SESSION_HANDLE_PREFIX = 'orca_session_id:'
 const STRUCTURED_PREFIX = 'structured:'
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 const REQ_ID_RE = /\breq_[0-9a-f-]{8,}\b/i
+const PRIMARY_NODE_ID = 'primary'
+const EDGE_LABELS: Readonly<Record<Exclude<UsageNodeRole, 'primary'>, string>> = {
+  subagent: '子 Agent',
+  worker: '派发 Worker',
+  handoff: '转交',
+  question: '询问'
+}
+
+/** Parents top-level nodes (no `parentId`) under `parentId`; nested descendants keep their own parent. */
+function adoptChildren(nodes: readonly RawAttributedNode[], parentId: string): RawAttributedNode[] {
+  return nodes.map((n) => (n.parentId ? n : { ...n, parentId }))
+}
+
+/** Orders nodes depth-first so every parent precedes its children, and assigns `depth` (roots = 0). */
+export function orderCallTree<T extends { id?: string; parentId?: string }>(nodes: readonly T[]): Array<T & { depth: number }> {
+  const ids = new Set(nodes.map((n) => n.id).filter(Boolean))
+  const children = new Map<string, T[]>()
+  const roots: T[] = []
+  for (const n of nodes) {
+    if (n.parentId && ids.has(n.parentId) && n.parentId !== n.id) {
+      const list = children.get(n.parentId) ?? []
+      list.push(n)
+      children.set(n.parentId, list)
+    } else {
+      roots.push(n)
+    }
+  }
+  const out: Array<T & { depth: number }> = []
+  const seen = new Set<T>()
+  const visit = (n: T, depth: number): void => {
+    if (seen.has(n)) return
+    seen.add(n)
+    out.push({ ...n, depth })
+    for (const c of (n.id && children.get(n.id)) || []) visit(c, depth + 1)
+  }
+  for (const r of roots) visit(r, 0)
+  // Nodes caught in a parent cycle never hang off a root; surface them at the top level instead of dropping them.
+  for (const n of nodes) if (!seen.has(n)) visit(n, 0)
+  return out
+}
+
+/** Bot home dir from a Claude project path (`~/.claude/projects/-Users-me--orca-bots-<dir>/…`). */
+export function botDirFromLogPath(logPath: string): string | null {
+  // ponytail: only Claude encodes the cwd in its log path; Codex/Antigravity targets keep the session label.
+  return logPath.match(/-orca-bots-([^/\\]+)[/\\]/)?.[1] ?? null
+}
+
+/** Readable Bot or worktree name from an Orca `workspaceId` (e.g. `<id>::/path/to/workspaces/repo/branch` or `/.orca/bots/<dir>`). */
+export function readableNodeNameFromWorkspace(
+  workspaceId: string | null | undefined,
+  botDirMap?: ReadonlyMap<string, { name: string }>
+): string | undefined {
+  if (!workspaceId) return undefined
+  const sep = workspaceId.indexOf('::')
+  const wsPath = sep >= 0 ? workspaceId.slice(sep + 2).trim() : workspaceId.trim()
+  if (!wsPath || (!wsPath.startsWith('/') && !/^[A-Za-z]:[/\\]/.test(wsPath))) return undefined
+  const botMatch = wsPath.match(/(?:^|[/\\])\.orca[/\\]bots[/\\]([^/\\]+)/)
+  if (botMatch?.[1]) return botDirMap?.get(botMatch[1].toLowerCase())?.name ?? botMatch[1]
+  const parts = wsPath.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean)
+  if (parts.length === 0) return undefined
+  const wsIdx = parts.lastIndexOf('workspaces')
+  if (wsIdx >= 0 && parts.length - wsIdx >= 3) return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
+  return parts[parts.length - 1]
+}
 
 function computeTurnAttributionWindow(params: {
   turnStartMs: number
@@ -186,6 +262,33 @@ function extractSessionIdFromHandle(raw: unknown): string | null {
   if (!trimmed) return null
   if (trimmed.startsWith(SESSION_HANDLE_PREFIX)) return trimmed.slice(SESSION_HANDLE_PREFIX.length).trim() || null
   if (trimmed.startsWith(STRUCTURED_PREFIX)) return trimmed.slice(STRUCTURED_PREFIX.length).trim() || null
+  return null
+}
+
+/** Resolves `orca_session_id:`, `structured:`, `run:`, or `dispatch:` handles to a target Orca session ID. */
+function resolveTargetSessionId(odb: ReadOnlyDb, raw: unknown): string | null {
+  const direct = extractSessionIdFromHandle(raw)
+  if (direct) return direct
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('run:')) {
+    const runId = trimmed.slice(4).trim()
+    if (!runId) return null
+    const row = safeQueryGet(odb, `SELECT coordinator_orca_session_id, coordinator_handle FROM runs WHERE id = ? LIMIT 1`, runId)
+    if (typeof row?.coordinator_orca_session_id === 'string' && row.coordinator_orca_session_id.trim()) {
+      return row.coordinator_orca_session_id.trim()
+    }
+    return extractSessionIdFromHandle(row?.coordinator_handle)
+  }
+  if (trimmed.startsWith('dispatch:')) {
+    const dispatchId = trimmed.slice(9).trim()
+    if (!dispatchId) return null
+    const row = safeQueryGet(odb, `SELECT assignee_orca_session_id, process_incarnation FROM dispatch_contexts WHERE id = ? LIMIT 1`, dispatchId)
+    if (typeof row?.assignee_orca_session_id === 'string' && row.assignee_orca_session_id.trim()) {
+      return row.assignee_orca_session_id.trim()
+    }
+    return extractSessionIdFromHandle(row?.process_incarnation)
+  }
   return null
 }
 
@@ -483,9 +586,18 @@ export async function parseClaudeSessionLog(
           })
           if (subStart > 0 && !isTimestampInWindow(subStart, win)) continue
         }
+        const agentName = fname.replace(/\.jsonl$/, '')
+        const meta = await readFile(join(subDir, `${agentName}.meta.json`), 'utf8')
+          .then((t) => JSON.parse(t) as unknown)
+          .catch(() => null)
+        const str = (k: string): string | undefined =>
+          isPlainObject(meta) && typeof meta[k] === 'string' && meta[k].trim() ? (meta[k] as string).trim() : undefined
         subagentNodes.push({
           role: 'subagent',
-          name: fname.replace(/\.jsonl$/, ''),
+          id: `sub:${agentName}`,
+          name: str('agentType') ?? agentName,
+          edgeLabel: EDGE_LABELS.subagent,
+          ...(str('description') ? { title: str('description') } : {}),
           provider: 'claude',
           byModel: parsed.byModel
         })
@@ -732,13 +844,16 @@ export async function parseAntigravitySessionLog(
       if (parsed.byModel.size > 0) {
         subagentNodes.push({
           role: 'subagent',
+          id: `agy:${subConvId}`,
           name: `subagent:${subConvId.slice(0, 8)}`,
+          edgeLabel: EDGE_LABELS.subagent,
           provider: 'antigravity',
           sessionId: subConvId,
           byModel: parsed.byModel
         })
       }
-      for (const nested of parsed.subagentNodes) subagentNodes.push(nested)
+      // Without its own node the child's descendants stay parentless and are adopted by the caller.
+      subagentNodes.push(...(parsed.byModel.size > 0 ? adoptChildren(parsed.subagentNodes, `agy:${subConvId}`) : parsed.subagentNodes))
     }
   }
 
@@ -1066,6 +1181,123 @@ async function collectBoundedFallbackFiles(params: {
   return results
 }
 
+const CONTEXT_BEFORE = 4
+const CONTEXT_MAX = 12
+const CONTEXT_TEXT_LIMIT = 4000
+const CONTEXT_JOURNAL_ROWS = 2000
+const CONTEXT_MAX_LOG_BYTES = 64 * 1024 * 1024
+const NO_REPLY_RE = /^NO_REPLY$/i
+
+/** Unwraps the Feishu bridge webhook prompt wrapper to the user's original `body.text` when present. */
+export function unwrapFeishuBridgePrompt(text: string): string {
+  if (!text.includes('body.text:') || (!text.includes('飞书桥接插件') && !text.includes('body.request_id:'))) return text
+  const blockMatch = text.match(/<<<[\s\S]*?>>>/)
+  const scope = blockMatch ? blockMatch[0] : text
+  const fieldMatch = scope.match(/^body\.text:\s*("(?:\\.|[^"\\])*")/m)
+  if (!fieldMatch?.[1]) return text
+  try {
+    const parsed = JSON.parse(fieldMatch[1]) as unknown
+    if (typeof parsed === 'string' && parsed.trim()) return parsed.trim()
+  } catch { /* keep original */ }
+  return text
+}
+
+/** Extracts the Feishu reply text from a `journal_items` `tool-call` body (direct Claude MCP or Antigravity `execute` wrapper). */
+export function extractFeishuToolReply(body: Record<string, unknown>): string | null {
+  const rawName = typeof body.name === 'string' ? body.name.trim() : ''
+  const rawInput = isPlainObject(body.input) ? body.input : null
+  if (!rawInput) return null
+
+  let toolName = rawName
+  let args: Record<string, unknown> = rawInput
+  if (isPlainObject(rawInput.Arguments)) {
+    const serverName = typeof rawInput.ServerName === 'string' ? rawInput.ServerName : ''
+    const wrappedTool = typeof rawInput.ToolName === 'string' ? rawInput.ToolName.trim() : ''
+    if (!serverName.toLowerCase().includes('feishu-bots') && !/feishu/i.test(wrappedTool)) return null
+    toolName = wrappedTool
+    args = rawInput.Arguments
+  }
+
+  const pickText = (...keys: string[]): string | null => {
+    for (const k of keys) {
+      const v = args[k]
+      if (typeof v === 'string' && v.trim()) return v.trim()
+    }
+    return null
+  }
+
+  if (/(?:^|__)feishu$/i.test(toolName)) {
+    const op = typeof args.op === 'string' ? args.op.trim().toLowerCase() : ''
+    if (op === 'done' || op === 'reply' || op === 'notify') return pickText('t', 'answer', 'text')
+    return null
+  }
+  if (/feishu_bots_(?:complete|reply|notify)$/i.test(toolName)) {
+    return pickText('answer', 'text', 't')
+  }
+  return null
+}
+
+function finalizeContextMessages(messages: readonly LocalContextMessage[], anchor: string): LocalContextMessage[] {
+  return sliceAroundAnchor(messages, anchor).map((m) => {
+    if (m.role !== 'user') return m
+    const clean = unwrapFeishuBridgePrompt(m.text)
+    if (clean === m.text) return m
+    return { ...m, text: clean.length > CONTEXT_TEXT_LIMIT ? `${clean.slice(0, CONTEXT_TEXT_LIMIT)}…` : clean }
+  })
+}
+
+const textOfBlocks = (blocks: unknown): string =>
+  Array.isArray(blocks)
+    ? blocks
+        .map((b) => (typeof b === 'string' ? b : isPlainObject(b) && typeof b.text === 'string' ? b.text : ''))
+        .filter(Boolean)
+        .join('\n')
+    : typeof blocks === 'string'
+      ? blocks
+      : ''
+
+/** One user/assistant message from a Claude, Antigravity or Codex JSONL line; null for tool/system lines. */
+function logLineMessage(obj: Record<string, unknown>): LocalContextMessage | null {
+  const at = parseTimestampMs(obj.timestamp ?? obj.created_at) ?? undefined
+  const make = (role: LocalContextMessage['role'], text: string): LocalContextMessage | null =>
+    text.trim() ? { role, text: text.trim(), ...(at ? { at } : {}) } : null
+  if (obj.type === 'user') {
+    const { isRealUserPrompt, text } = extractTextFromClaudeUserMessage(obj)
+    return isRealUserPrompt ? make('user', text) : null
+  }
+  if (obj.type === 'assistant') {
+    const msg = isPlainObject(obj.message) ? obj.message : null
+    return msg ? make('assistant', textOfBlocks(msg.content)) : null
+  }
+  if (obj.type === 'USER_INPUT' || obj.type === 'USER_MESSAGE') return make('user', textOfBlocks(obj.content))
+  if (obj.type === 'PLANNER_RESPONSE') return make('assistant', textOfBlocks(obj.content ?? obj.response))
+  const payload = isPlainObject(obj.payload) ? obj.payload : null
+  if (obj.type === 'response_item' && payload?.type === 'message' && (payload.role === 'user' || payload.role === 'assistant')) {
+    return make(payload.role, textOfBlocks(payload.content))
+  }
+  return null
+}
+
+/** The anchored user turn (plus a few earlier messages) up to the next user prompt; the latest messages without an anchor. */
+export function sliceAroundAnchor(messages: readonly LocalContextMessage[], anchor: string): LocalContextMessage[] {
+  let idx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user' && messages[i].text.includes(anchor)) {
+      idx = i
+      break
+    }
+  }
+  const picked =
+    idx < 0
+      ? messages.slice(-CONTEXT_MAX)
+      : (() => {
+          const next = messages.findIndex((m, i) => i > idx && m.role === 'user')
+          const end = Math.min(next < 0 ? messages.length : next, idx + CONTEXT_MAX)
+          return messages.slice(Math.max(0, idx - CONTEXT_BEFORE), end)
+        })()
+  return picked.map((m) => (m.text.length > CONTEXT_TEXT_LIMIT ? { ...m, text: `${m.text.slice(0, CONTEXT_TEXT_LIMIT)}…` } : m))
+}
+
 export class UsageTracker {
   private readonly orcaAppDataDir: string
   private readonly orcaBotsDir: string
@@ -1085,7 +1317,7 @@ export class UsageTracker {
 
   private sessionMetaCache = new Map<string, { meta: AgentSessionMeta | null; loadedAt: number }>()
   private recentSessionsCache: { loadedAt: number; minUpdatedAt: number; sessions: AgentSessionMeta[] } | null = null
-  private botDirByNameCache: { loadedAt: number; map: Map<string, { dirName: string; agent?: string }> } | null = null
+  private botDirByNameCache: { loadedAt: number; map: Map<string, BotDirInfo> } | null = null
   private nativePathCache = new Map<string, string | null>()
 
   constructor(opts: UsageTrackerOptions = {}) {
@@ -1117,17 +1349,77 @@ export class UsageTracker {
     return this.runLimited(() => this.attributeRequestInternal(target))
   }
 
-  private async loadBotDirectoryMap(): Promise<Map<string, { dirName: string; agent?: string }>> {
+  /**
+   * Read-only view of a local Orca Bot session around `anchor` (a requestId): `journal_items` first,
+   * then the provider's native log. Never writes.
+   */
+  async readSessionContext(sessionId: string, anchor: string): Promise<LocalSessionContext> {
+    const db = await openReadOnlySqlite(join(this.orcaAppDataDir, 'agent-session-domain.db'))
+    if (db) {
+      try {
+        // ponytail: newest 2000 visible messages + tool-calls; an anchor older than that falls back to the latest turns.
+        const rows = safeQueryAll(
+          db,
+          `SELECT kind, message_role AS role, payload_json AS payload FROM journal_items
+           WHERE session_id = ? AND hidden = 0 AND root = 1
+             AND ((kind = 'message' AND message_role IN ('user', 'assistant')) OR kind = 'tool-call')
+           ORDER BY sequence DESC LIMIT ?`,
+          sessionId,
+          CONTEXT_JOURNAL_ROWS
+        ).reverse()
+        const messages: LocalContextMessage[] = []
+        for (const row of rows) {
+          let payload: unknown
+          try { payload = JSON.parse(String(row.payload)) } catch { continue }
+          if (!isPlainObject(payload) || !isPlainObject(payload.body)) continue
+          const at = typeof payload.observedAt === 'number' ? payload.observedAt : undefined
+          if (row.kind === 'tool-call') {
+            const reply = extractFeishuToolReply(payload.body)
+            if (reply) messages.push({ role: 'assistant', text: reply, ...(at ? { at } : {}) })
+            continue
+          }
+          const text = textOfBlocks(payload.body.blocks).trim()
+          if (!text) continue
+          const role = row.role === 'user' ? 'user' : 'assistant'
+          if (role === 'assistant' && NO_REPLY_RE.test(text)) continue
+          messages.push({ role, text, ...(at ? { at } : {}) })
+        }
+        if (messages.length > 0) return { source: 'journal', sessionId, messages: finalizeContextMessages(messages, anchor) }
+      } finally {
+        try { db.close() } catch { /* ignore */ }
+      }
+    }
+
+    const meta = await this.getAgentSessionById(sessionId)
+    const logPath = meta ? await this.findNativeLogForSession(meta) : null
+    if (logPath) {
+      try {
+        if ((await stat(logPath)).size <= CONTEXT_MAX_LOG_BYTES) {
+          const messages: LocalContextMessage[] = []
+          for (const line of (await readFile(logPath, 'utf8')).split('\n')) {
+            const obj = safeParseJsonLine(line)
+            const msg = obj ? logLineMessage(obj) : null
+            if (msg && !(msg.role === 'assistant' && NO_REPLY_RE.test(msg.text))) messages.push(msg)
+          }
+          if (messages.length > 0) return { source: 'native', sessionId, messages: finalizeContextMessages(messages, anchor) }
+        }
+      } catch { /* unreadable log */ }
+    }
+    return { source: 'none', sessionId, messages: [], reason: '未找到该会话的本地记录' }
+  }
+
+  private async loadBotDirectoryMap(): Promise<Map<string, BotDirInfo>> {
     const now = this.now()
     if (this.botDirByNameCache && now - this.botDirByNameCache.loadedAt < this.sessionCacheTtlMs) {
       return this.botDirByNameCache.map
     }
-    const map = new Map<string, { dirName: string; agent?: string }>()
+    const map = new Map<string, BotDirInfo>()
     try {
       const bots = await discoverLocalOrcaBots({ baseDir: this.orcaBotsDir })
       for (const b of bots) {
-        map.set(b.name.toLowerCase(), { dirName: b.dirName, agent: b.agent })
-        map.set(b.dirName.toLowerCase(), { dirName: b.dirName, agent: b.agent })
+        const info = { name: b.name, dirName: b.dirName, agent: b.agent }
+        map.set(b.name.toLowerCase(), info)
+        map.set(b.dirName.toLowerCase(), info)
       }
     } catch { /* ignore */ }
     this.botDirByNameCache = { loadedAt: now, map }
@@ -1533,7 +1825,23 @@ export class UsageTracker {
 
       interface QueueItem extends TurnAttributionWindow {
         sessionId: string
+        nodeId: string
         depth: number
+      }
+      const botDirMap = await this.loadBotDirectoryMap()
+      const botNameFor = (logPath: string | null, meta?: AgentSessionMeta | null): string | undefined => {
+        const dir = logPath ? botDirFromLogPath(logPath) : null
+        if (dir) return botDirMap.get(dir.toLowerCase())?.name ?? dir
+        return readableNodeNameFromWorkspace(meta?.workspaceId, botDirMap)
+      }
+      // Older orchestration schemas lack `messages.subject`; select NULL there instead of failing the whole query.
+      const subjectCol = safeQueryGet(odb, `SELECT 1 AS ok FROM pragma_table_info('messages') WHERE name = 'subject'`)
+        ? 'subject'
+        : 'NULL AS subject'
+      const taskTitle = (taskId: string | undefined): string | undefined => {
+        if (!taskId) return undefined
+        const row = safeQueryGet(odb, `SELECT COALESCE(NULLIF(TRIM(task_title), ''), display_name) AS title FROM tasks WHERE id = ?`, taskId)
+        return typeof row?.title === 'string' && row.title.trim() ? row.title.trim() : undefined
       }
 
       const rootWin = computeTurnAttributionWindow({
@@ -1546,6 +1854,7 @@ export class UsageTracker {
       const queue: QueueItem[] = [
         {
           sessionId: params.rootSessionId,
+          nodeId: PRIMARY_NODE_ID,
           ...rootWin,
           depth: 0
         }
@@ -1629,6 +1938,14 @@ export class UsageTracker {
         for (const cand of dispatchCandidates.values()) {
           if (visitedDispatches.has(cand.dispatchId)) continue
           visitedDispatches.add(cand.dispatchId)
+          const title = taskTitle(cand.taskId)
+          const workerNode = {
+            role: 'worker' as const,
+            id: `worker:${cand.dispatchId}`,
+            parentId: cur.nodeId,
+            edgeLabel: EDGE_LABELS.worker,
+            ...(title ? { title } : {})
+          }
 
           let workerSid = cand.workerSessionId
           let hostScope = cand.hostScope
@@ -1674,7 +1991,7 @@ export class UsageTracker {
             remoteNodes++
             unattributedCount++
             nodes.push({
-              role: 'worker',
+              ...workerNode,
               name: `remote-worker:${cand.dispatchId.slice(0, 10)}`,
               sessionId: workerSid,
               byModel: new Map(),
@@ -1688,7 +2005,7 @@ export class UsageTracker {
             if (!workerSid) {
               unattributedCount++
               nodes.push({
-                role: 'worker',
+                ...workerNode,
                 name: `worker:${cand.dispatchId.slice(0, 10)}`,
                 byModel: new Map(),
                 unattributed: true
@@ -1702,8 +2019,8 @@ export class UsageTracker {
           if (!workerMeta || !logPath) {
             unattributedCount++
             nodes.push({
-              role: 'worker',
-              name: `worker:${workerSid.slice(0, 8)}`,
+              ...workerNode,
+              name: botNameFor(null, workerMeta) ?? `worker:${workerSid.slice(0, 8)}`,
               provider: workerMeta?.provider,
               sessionId: workerSid,
               byModel: new Map(),
@@ -1712,6 +2029,7 @@ export class UsageTracker {
             // Still recurse in case worker dispatched further local workers
             queue.push({
               sessionId: workerSid,
+              nodeId: workerNode.id,
               windowStartMs: Math.max(0, (cand.createdAtMs || cur.windowStartMs) - FIRST_TURN_LEFT_TOLERANCE_MS),
               windowEndMs: this.now() + LAST_TURN_RIGHT_TOLERANCE_MS,
               strictUpperBound: false,
@@ -1726,16 +2044,17 @@ export class UsageTracker {
             visitedAgyConvs: params.visitedAgyConvs
           })
           nodes.push({
-            role: 'worker',
-            name: `worker:${workerSid.slice(0, 8)}`,
+            ...workerNode,
+            name: botNameFor(logPath, workerMeta) ?? `worker:${workerSid.slice(0, 8)}`,
             provider: workerMeta.provider,
             sessionId: workerSid,
             byModel: parsed.byModel
           })
-          for (const sub of parsed.subagentNodes) nodes.push(sub)
+          nodes.push(...adoptChildren(parsed.subagentNodes, workerNode.id))
 
           queue.push({
             sessionId: workerSid,
+            nodeId: workerNode.id,
             windowStartMs: Math.max(0, (parsed.turnStartMs || cand.createdAtMs || cur.windowStartMs) - FIRST_TURN_LEFT_TOLERANCE_MS),
             windowEndMs: Math.max(parsed.turnEndMs || 0, this.now()) + LAST_TURN_RIGHT_TOLERANCE_MS,
             strictUpperBound: false,
@@ -1761,6 +2080,9 @@ export class UsageTracker {
           unattributedCount++
           nodes.push({
             role: 'worker',
+            id: `worker:${dispatchId}`,
+            parentId: cur.nodeId,
+            edgeLabel: EDGE_LABELS.worker,
             name: `remote:${dispatchId.slice(0, 10)}`,
             byModel: new Map(),
             isRemote: true,
@@ -1771,7 +2093,7 @@ export class UsageTracker {
         // --- 2. Handoff / Question to Other Bots ---
         const msgRows = safeQueryAll(
           odb,
-          `SELECT id, type, to_handle, created_at
+          `SELECT id, type, to_handle, ${subjectCol}, created_at
            FROM messages
            WHERE from_handle = ? AND type IN ('handoff', 'question')`,
           handle
@@ -1783,16 +2105,24 @@ export class UsageTracker {
           if (createdMs && !isTimestampInWindow(createdMs, cur)) continue
           visitedMessages.add(msgId)
 
-          const targetSid = extractSessionIdFromHandle(msg.to_handle)
-          const role: UsageNodeRole = msg.type === 'question' ? 'question' : 'handoff'
+          const targetSid = resolveTargetSessionId(odb, msg.to_handle)
+          const role: Exclude<UsageNodeRole, 'primary' | 'subagent' | 'worker'> = msg.type === 'question' ? 'question' : 'handoff'
           if (!targetSid) continue
+          const subject = typeof msg.subject === 'string' ? msg.subject.trim().slice(0, 120) : ''
+          const msgNode = {
+            role,
+            id: `${role}:${msgId}`,
+            parentId: cur.nodeId,
+            edgeLabel: EDGE_LABELS[role],
+            ...(subject ? { title: subject } : {})
+          }
 
           const targetMeta = await resolveSessionMeta(targetSid)
           if (targetMeta && targetMeta.executionHostId !== 'local') {
             remoteNodes++
             unattributedCount++
             nodes.push({
-              role,
+              ...msgNode,
               name: `remote-${role}:${targetSid.slice(0, 8)}`,
               sessionId: targetSid,
               byModel: new Map(),
@@ -1809,8 +2139,8 @@ export class UsageTracker {
           if (!targetMeta || !logPath) {
             unattributedCount++
             nodes.push({
-              role,
-              name: `${role}:${targetSid.slice(0, 8)}`,
+              ...msgNode,
+              name: botNameFor(null, targetMeta) ?? `${role}:${targetSid.slice(0, 8)}`,
               provider: targetMeta?.provider,
               sessionId: targetSid,
               byModel: new Map(),
@@ -1818,6 +2148,7 @@ export class UsageTracker {
             })
             queue.push({
               sessionId: targetSid,
+              nodeId: msgNode.id,
               windowStartMs: Math.max(0, (createdMs || cur.windowStartMs) - FIRST_TURN_LEFT_TOLERANCE_MS),
               windowEndMs: this.now() + LAST_TURN_RIGHT_TOLERANCE_MS,
               strictUpperBound: false,
@@ -1846,8 +2177,8 @@ export class UsageTracker {
               // Do not overcount a multi-turn reused session when msgId wasn't found.
               unattributedCount++
               nodes.push({
-                role,
-                name: `${role}:${targetSid.slice(0, 8)}`,
+                ...msgNode,
+                name: botNameFor(logPath, targetMeta) ?? `${role}:${targetSid.slice(0, 8)}`,
                 provider: targetMeta.provider,
                 sessionId: targetSid,
                 byModel: new Map(),
@@ -1858,13 +2189,13 @@ export class UsageTracker {
           }
 
           nodes.push({
-            role,
-            name: `${role}:${targetSid.slice(0, 8)}`,
+            ...msgNode,
+            name: botNameFor(logPath, targetMeta) ?? `${role}:${targetSid.slice(0, 8)}`,
             provider: targetMeta.provider,
             sessionId: targetSid,
             byModel: parsed.byModel
           })
-          for (const sub of parsed.subagentNodes) nodes.push(sub)
+          nodes.push(...adoptChildren(parsed.subagentNodes, msgNode.id))
 
           const downstreamWin = computeTurnAttributionWindow({
             turnStartMs: parsed.turnStartMs || createdMs || cur.windowStartMs,
@@ -1874,6 +2205,7 @@ export class UsageTracker {
           })
           queue.push({
             sessionId: targetSid,
+            nodeId: msgNode.id,
             ...downstreamWin,
             depth: cur.depth + 1
           })
@@ -1922,12 +2254,13 @@ export class UsageTracker {
     const rawNodes: RawAttributedNode[] = [
       {
         role: 'primary',
+        id: PRIMARY_NODE_ID,
         name: target.targetBot,
         provider: primaryMatch.provider,
         sessionId: primaryMatch.session?.sessionId,
         byModel: primaryMatch.parsed.byModel
       },
-      ...primaryMatch.parsed.subagentNodes
+      ...adoptChildren(primaryMatch.parsed.subagentNodes, PRIMARY_NODE_ID)
     ]
 
     let unattributedCount = 0
@@ -1935,10 +2268,20 @@ export class UsageTracker {
     let hasActiveDownstream = false
 
     if (primaryMatch.session?.sessionId) {
+      // If a provider (e.g. Antigravity) rotated native conversations mid-request, keep the window anchored to request creation
+      // without reaching back into an earlier turn of a reused session.
+      const earliestAllowed =
+        primaryMatch.parsed.hasPrevTurn && typeof primaryMatch.parsed.prevTurnEndMs === 'number'
+          ? Math.max(target.createdAt, primaryMatch.parsed.prevTurnEndMs)
+          : target.createdAt
+      const rootTurnStartMs =
+        primaryMatch.parsed.turnStartMs > 0 && earliestAllowed > 0
+          ? Math.min(primaryMatch.parsed.turnStartMs, earliestAllowed)
+          : primaryMatch.parsed.turnStartMs || target.createdAt
       const orch = await this.traceOrchestrationDownstream({
         rootSessionId: primaryMatch.session.sessionId,
-        rootTurnStartMs: primaryMatch.parsed.turnStartMs || target.createdAt,
-        rootTurnEndMs: primaryMatch.parsed.turnEndMs || target.completedAt || target.postedAt || attributedAt,
+        rootTurnStartMs,
+        rootTurnEndMs: Math.max(primaryMatch.parsed.turnEndMs || 0, target.completedAt || 0, target.postedAt || 0) || attributedAt,
         rootHasPrevTurn: Boolean(primaryMatch.parsed.hasPrevTurn),
         rootNextTurnStartMs: primaryMatch.parsed.nextTurnStartMs ?? null,
         visitedAgyConvs
@@ -1986,7 +2329,7 @@ export class UsageTracker {
       })
       .sort((a, b) => b.tokens.total - a.tokens.total || a.model.localeCompare(b.model))
 
-    const summarizedNodes: UsageNodeSummary[] = rawNodes.slice(0, this.maxNodes).map((node) => {
+    const summarizedNodes: UsageNodeSummary[] = orderCallTree(rawNodes).slice(0, this.maxNodes).map((node) => {
       const tokens = sumModelMap(node.byModel)
       let nodeCost = 0
       let nodeHasPriced = false
@@ -2012,6 +2355,11 @@ export class UsageTracker {
       return {
         role: node.role,
         name: node.name,
+        id: node.id,
+        ...(node.parentId ? { parentId: node.parentId } : {}),
+        depth: node.depth,
+        ...(node.edgeLabel ? { edgeLabel: node.edgeLabel } : {}),
+        ...(node.title ? { title: node.title } : {}),
         ...(node.provider ? { provider: node.provider } : {}),
         ...(dominantModel ? { model: dominantModel } : {}),
         ...(node.sessionId ? { sessionId: node.sessionId } : {}),

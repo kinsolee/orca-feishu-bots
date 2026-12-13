@@ -4,9 +4,12 @@ import type {
   BridgeSnapshot,
   ConfigExportResult,
   ConfigImportResult,
+  ConversationDetail,
   DraftClearScope,
   HistoryMaintenanceResult,
   HistoryPruneRetention,
+  LocalSessionContext,
+  OpenBotWorkspaceResult,
   PanelDraftState,
   RegistrationSnapshot,
   RequestQueryInput,
@@ -77,6 +80,9 @@ declare module 'orca' {
     'usage.refresh': { input: { windowHours?: number }; output: UsageRefreshResult }
     'settings.setUsageAttribution': { input: { enabled: boolean }; output: BridgeSnapshot }
     'settings.setGroupRelay': { input: { enabled?: boolean; maxRounds?: number }; output: BridgeSnapshot }
+    'conversation.get': { input: { requestId: string }; output: ConversationDetail }
+    'conversation.localContext': { input: { requestId: string }; output: LocalSessionContext }
+    'bot.openWorkspace': { input: { targetBot: string }; output: OpenBotWorkspaceResult }
     'history.stats': { output: StorageStats }
     'history.compact': { output: HistoryMaintenanceResult }
     'history.prune': { input: { retention: HistoryPruneRetention }; output: HistoryMaintenanceResult }

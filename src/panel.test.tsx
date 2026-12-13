@@ -2,9 +2,11 @@ import { afterEach, assert, describe, mockHost, mount, test, type MockRequests, 
 import { makeTokenCounts, PRICING_TABLE_VERSION } from './core/pricing'
 import * as panelModule from './panel'
 import { OrcaBotPicker } from './panel/orca-bot-picker'
+import { sceneLabel, treePrefixes } from './panel/request-feed'
 import type { AddBotRouteInput, CreateBotInput, RemoveBotRouteInput, StartRegistrationInput, UpdateBotInput } from './protocol'
 import type {
   BridgeSnapshot,
+  ConversationDetail,
   DraftClearScope,
   PanelDraftState,
   RequestQueryInput,
@@ -1289,6 +1291,160 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     assert.deepEqual(relayUpdates[1], { enabled: false })
     assert.equal(panel.valueOf({ label: '群聊多机器人接力' }), false)
     assert.equal(panel.find({ label: '接力最大轮次' }), null)
+
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('labels notify cards by channel and draws call-chain tree prefixes by depth', () => {
+    const notify = { kind: 'notify', chatType: 'p2p' } as RequestSummary
+    assert.equal(sceneLabel(notify), '私聊')
+    assert.equal(sceneLabel({ ...notify, chatType: 'group', repliedToOwnerDm: true }), '群聊→私聊')
+    assert.equal(sceneLabel({ ...notify, chatType: 'group' }), '群聊')
+    const B = '\u00a0'
+    assert.deepEqual(treePrefixes([0, 1, 2, 2, 1, 2]), [
+      '',
+      `├─${B}`,
+      `│${B}${B}├─${B}`,
+      `│${B}${B}└─${B}`,
+      `└─${B}`,
+      `${B}${B}${B}└─${B}`
+    ])
+  })
+
+  test('drills from a feed card into conversation context, relay hops, local session and Bot workspace', async () => {
+    const tokens = makeTokenCounts({ input: 1000, output: 200 })
+    const base = {
+      botId: 'bot_1',
+      botName: 'Coder',
+      kind: 'request' as const,
+      chatId: 'oc_grp_1',
+      chatType: 'group' as const,
+      conversationKey: 'conv_ctx_1',
+      targetBot: 'CoderBot',
+      senderName: 'Yak',
+      status: 'posted' as const,
+      outcome: 'completed' as const
+    }
+    const usage = (cost: number): RequestSummary['usage'] => ({
+      primary: tokens,
+      downstream: makeTokenCounts({}),
+      total: tokens,
+      byModel: [{ model: 'claude-sonnet-4-5', tokens, costUsd: cost, pricingStatus: 'priced' }],
+      nodes: [
+        { role: 'primary', id: 'primary', depth: 0, name: 'CoderBot', tokens, costUsd: cost, pricingStatus: 'priced' },
+        { role: 'worker', id: 'worker:ctx_1', parentId: 'primary', depth: 1, edgeLabel: '派发 Worker', name: '审查专家', title: '调研代码库', tokens, costUsd: 0, pricingStatus: 'priced' },
+        { role: 'subagent', id: 'sub:a1', parentId: 'worker:ctx_1', depth: 2, edgeLabel: '子 Agent', name: 'Explore', tokens, costUsd: 0, pricingStatus: 'priced' },
+        { role: 'question', id: 'question:m1', parentId: 'primary', depth: 1, edgeLabel: '询问', name: 'OpsBot', tokens, costUsd: 0, pricingStatus: 'priced' }
+      ],
+      costUsd: cost,
+      pricingVersion: PRICING_TABLE_VERSION,
+      attributedAt: NOW,
+      status: 'final'
+    })
+    const earlier: RequestSummary = { ...base, requestId: 'req_ctx_0', messageId: 'om_0', promptSummary: '先看下登录页', answerPreview: '登录页已检查', createdAt: NOW - 90_000, updatedAt: NOW - 80_000 }
+    const current: RequestSummary = {
+      ...base,
+      requestId: 'req_ctx_1',
+      messageId: 'om_1',
+      promptSummary: '修复登录超时',
+      promptFull: '修复登录超时：把默认的 5 秒连接超时提升到 30 秒并补充重试日志',
+      answerPreview: '已修复',
+      answerFull: '已把超时从 5s 调到 30s，并在超时路径补了结构化日志。',
+      relayToBotName: 'Reviewer',
+      relayToRequestId: 'req_ctx_2',
+      usage: usage(0.5),
+      createdAt: NOW - 30_000,
+      updatedAt: NOW - 20_000
+    }
+    const hop: RequestSummary = {
+      ...base,
+      requestId: 'req_ctx_2',
+      messageId: 'om_2',
+      conversationKey: 'conv_ctx_2',
+      targetBot: 'ReviewBot',
+      promptSummary: '请审查',
+      rootRequestId: 'req_ctx_1',
+      relayDepth: 1,
+      relayChain: ['Coder', 'Reviewer'],
+      usage: usage(0.25),
+      createdAt: NOW - 10_000,
+      updatedAt: NOW - 5_000
+    }
+    const notify: RequestSummary = { ...base, requestId: 'req_ctx_n', messageId: 'om_n', kind: 'notify', chatType: 'p2p', promptSummary: '构建完成', createdAt: NOW - 1_000, updatedAt: NOW - 1_000 }
+    const items = [notify, hop, current, earlier]
+    const snap = makeSnapshot({
+      bots: [SAMPLE_BOT],
+      localOrcaBots: [{ id: 'ob_1', name: 'CoderBot', dirName: 'bot-3' }],
+      recentRequests: items,
+      stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1, retainedRequests: items.length }
+    })
+    const opened: string[] = []
+    const detail: ConversationDetail = { conversationKey: 'conv_ctx_1', items: [earlier, current], relayHops: [current, hop] }
+    const host = mockHost({
+      requests: {
+        ...createMockDraftHandlers().requests,
+        'bridge.getSnapshot': () => snap,
+        'requests.query': () => ({
+          items,
+          total: items.length,
+          hasMore: false,
+          summary: { count: items.length, totalTokens: 2400, primaryTokens: 2400, downstreamTokens: 0, costUsd: 0.75, hasUnpricedModels: false, unattributedCount: 0 }
+        }),
+        'conversation.get': ({ requestId }) => {
+          assert.equal(requestId, 'req_ctx_1')
+          return detail
+        },
+        'conversation.localContext': () => ({
+          source: 'journal',
+          sessionId: 'sid_1',
+          messages: [
+            { role: 'user', text: 'request_id: req_ctx_1 修复登录超时' },
+            { role: 'assistant', text: '已把超时从 5s 调到 30s' }
+          ]
+        }),
+        'bot.openWorkspace': ({ targetBot }) => {
+          opened.push(targetBot)
+          return { opened: false, reason: 'Orca 中未找到「CoderBot」的工作区' }
+        }
+      }
+    })
+
+    panel = await mount(panelModule, { host })
+    await panel.select({ label: '主视图' }, 'activity')
+
+    // Notify card shows its channel, not a second 主动推送.
+    assert.ok(panel.find({ text: '构建完成' }))
+    // Root card sums the relay chain loaded in the feed.
+    assert.ok(panel.find({ text: /已转交 → Reviewer · 2 跳合计 2.4K · \$0.75/ }))
+
+    // Call chain with downstream nodes is expanded by default (no manual toggle needed).
+    assert.ok(panel.find({ text: /^├─\s+派发 Worker · 审查专家 · 调研代码库/ }))
+    assert.ok(panel.find({ text: /^│\s+└─\s+子 Agent · Explore/ }))
+    assert.ok(panel.find({ text: /^└─\s+询问 · OpsBot/ }))
+
+    // Drill into the conversation of the current request via the clear 会话 button.
+    await panel.press(panel.findAll({ role: 'button', text: '会话' })[2])
+    assert.ok(panel.find({ text: '飞书往来' }))
+    assert.ok(panel.find({ text: '先看下登录页' }))
+    assert.ok(panel.find({ text: /把默认的 5 秒连接超时提升到 30 秒/ }))
+    assert.ok(panel.find({ text: /并在超时路径补了结构化日志/ }))
+    assert.ok(panel.find({ text: /群聊接力链 · 2 跳合计/ }))
+    assert.ok(panel.find({ text: /2\. ReviewBot/ }))
+
+    // Local session context auto-loads on entry without a second click.
+    assert.ok(panel.find({ text: '本地会话 · Orca 会话库' }))
+    assert.ok(panel.find({ text: '已把超时从 5s 调到 30s' }))
+    assert.ok(panel.find({ role: 'button', text: '刷新会话' }))
+
+    await panel.press({ role: 'button', text: '打开 Bot 工作区' })
+    assert.deepEqual(opened, ['CoderBot'])
+    assert.ok(panel.find({ text: 'Orca 中未找到「CoderBot」的工作区' }))
+
+    await panel.press({ role: 'button', text: '← 动态' })
+    assert.ok(panel.find({ text: '修复登录超时' }))
+    assert.equal(panel.find({ text: '飞书往来' }), null)
 
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])

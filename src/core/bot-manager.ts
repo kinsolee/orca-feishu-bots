@@ -17,10 +17,12 @@ import {
   type BridgeSnapshot,
   type ConfigExportResult,
   type ConfigImportResult,
+  type ConversationDetail,
   type GlobalSettings,
   type HistoryMaintenanceResult,
   type HistoryPruneRetention,
   type LocalOrcaBot,
+  type LocalSessionContext,
   type RegistrationSnapshot,
   type RequestQueryInput,
   type RequestQueryResult,
@@ -34,11 +36,12 @@ import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup 
 import { generatePairingCode, parseAllowedChatIds } from './guard'
 import { normalizeFileRoots, type OutboundMessageInput } from './outbound-message'
 import { discoverLocalOrcaBots } from './orca-bots'
+import { repriceUsage } from './pricing'
 import { RequestEngine, type IncomingResult } from './request-engine'
 import { findSavedWebhookUrlForOrcaBot, isValidBotName, parseExtraBotRoutes, serializeExtraBotRoutes } from './routes'
 import { buildBridgeSnapshot, offlineStatus } from './snapshot'
 import type { BridgeStore } from './store'
-import { buildUsageReport, queryRequests } from './usage-rollup'
+import { buildUsageReport, queryRequests, toRequestSummary } from './usage-rollup'
 import type { UsageTracker } from './usage-tracker'
 import { createKeyedSerialQueue, createSerialQueue, errText, unrefTimer } from './utils'
 import type { BotDispatcher } from './webhook'
@@ -49,6 +52,7 @@ const IDLE_REGISTRATION: RegistrationSnapshot = { state: 'idle' }
 const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved' }
 const INVALID_TARGET_BOT_MSG = '绑定 Orca Bot 名称格式无效（不能为空、不能以 # 开头、不能包含 = 或换行符）'
 const STARTUP_USAGE_REFRESH_DELAY_MS = 1_500
+const CONVERSATION_MAX_ITEMS = 50
 const STALE_FAILED_RETRY_SKIP_MS = 15 * 60_000
 const STALE_PENDING_RETRY_SKIP_MS = 30 * 60_000
 const PENDING_RECHECK_GRACE_MS = 2 * 60_000
@@ -642,6 +646,34 @@ export class BotManager {
     return queryRequests(this.store.listAllRequests(), this.store.listBots(), input, this.now())
   }
 
+  async getConversation(requestId: string): Promise<ConversationDetail> {
+    await this.store.load()
+    const rec = this.store.getRequest(requestId)
+    if (!rec) throw new Error(`请求记录不存在: ${requestId}`)
+    const botNameById = new Map(this.store.listBots().map((b) => [b.id, b.name]))
+    const all = this.store.listAllRequests()
+    const rootId = rec.rootRequestId ?? rec.requestId
+    const relayHops = all.filter((r) => (r.rootRequestId ?? r.requestId) === rootId)
+    return {
+      conversationKey: rec.conversationKey,
+      items: all
+        .filter((r) => r.conversationKey === rec.conversationKey)
+        .slice(-CONVERSATION_MAX_ITEMS)
+        .map((r) => toRequestSummary(r, botNameById, { includeFullText: true })),
+      relayHops: relayHops.length > 1 ? relayHops.map((r) => toRequestSummary(r, botNameById)) : []
+    }
+  }
+
+  async getLocalContext(requestId: string): Promise<LocalSessionContext> {
+    if (!this.usageTracker || !this.isUsageAttributionEnabled()) {
+      return { source: 'none', messages: [], reason: '本地用量归因已关闭，未读取本地会话' }
+    }
+    await this.store.load()
+    const sessionId = this.store.getRequest(requestId)?.usage?.nodes?.find((n) => n.role === 'primary')?.sessionId
+    if (!sessionId) return { source: 'none', messages: [], reason: '尚未定位到对应的 Orca 会话，可先点「补算」' }
+    return this.usageTracker.readSessionContext(sessionId, requestId)
+  }
+
   async getUsageReport(input?: UsageReportInput): Promise<UsageReportResult> {
     await this.store.load()
     return buildUsageReport(
@@ -665,6 +697,14 @@ export class BotManager {
     const cutoff = now - windowHours * 3_600_000
     let scanned = 0
     let updated = 0
+
+    // Pure re-pricing against the current table (no disk scan): picks up models priced since attribution.
+    for (const r of this.store.listAllRequests()) {
+      if (!r.usage || !repriceUsage(r.usage)) continue
+      await this.store.updateRequest(r.requestId, (cur) => (cur.usage ? { ...cur, usage: repriceUsage(cur.usage) ?? cur.usage } : cur))
+      scanned++
+      updated++
+    }
 
     if (this.usageTracker && enabled) {
       this.usageTracker.clearCache()
@@ -691,7 +731,7 @@ export class BotManager {
         if ((r.usage.nodes?.length ?? 0) > 1 || r.usage.downstream.total > 0 || (r.usage.unattributedCount ?? 0) > 0) return true
         return false
       })
-      scanned = candidates.length
+      scanned += candidates.length
       const results = await Promise.allSettled(
         candidates.map((c) => {
           const settledAt = c.postedAt ?? c.completedAt ?? c.updatedAt ?? c.createdAt

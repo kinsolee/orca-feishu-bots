@@ -4,6 +4,7 @@ import { migratePanelTab } from './types'
 import { AddBotForm } from './panel/add-bot'
 import { BotDetail, BotEditForm } from './panel/bot-detail'
 import { BotList } from './panel/bot-list'
+import { ConversationView } from './panel/conversation-view'
 import { ActivityView } from './panel/request-feed'
 import {
   activeTabAtom,
@@ -59,6 +60,15 @@ export default function FeishuBotsPanel() {
       <Stack gap="sm">
         {noticeBanner}
         <ToolsView snapshot={snap} />
+      </Stack>
+    )
+  }
+
+  if (route === 'conversation') {
+    return (
+      <Stack gap="sm">
+        {noticeBanner}
+        <ConversationView snapshot={snap} />
       </Stack>
     )
   }

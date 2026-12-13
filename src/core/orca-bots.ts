@@ -83,3 +83,9 @@ export async function discoverLocalOrcaBots(options?: { baseDir?: string }): Pro
       a.dirName.localeCompare(b.dirName)
   )
 }
+
+/** The folder workspace whose path is the Bot home `~/.orca/bots/<dirName>` (separator-agnostic). */
+export function findBotHomeWorkspace<T extends { kind: string; path: string }>(workspaces: readonly T[], dirName: string): T | undefined {
+  const suffix = `/.orca/bots/${dirName}`.toLowerCase()
+  return workspaces.find((w) => w.kind === 'folder' && w.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase().endsWith(suffix))
+}
