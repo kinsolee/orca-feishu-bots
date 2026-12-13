@@ -1006,11 +1006,11 @@ export class BridgeStore {
    * rolled-back data on disk: re-mark everything that was pending as dirty so memory wins on the next flush.
    */
   private rollbackFailedFlush(snap: ReturnType<BridgeStore['snapshotRequestState']>, pending: ReturnType<BridgeStore['captureDirtyMarks']>): void {
-    const payloadPersisted = !this.dirtyActive && this.dirtyHistoryShards.size === 0
-    const pendingRoot = payloadPersisted && this.dirtyRequestsRoot && !this.requestsRootIsV2
+    // The root may be missing because only its own write failed; the next flush writes the rolled-back payload first, then the root.
+    const pendingRoot = this.dirtyRequestsRoot && !this.requestsRootIsV2
     this.restoreRequestState(snap)
     if (pendingRoot) this.dirtyRequestsRoot = true
-    else if (pending.active) this.dirtyActive = true
+    if (pending.active) this.dirtyActive = true
     for (const shard of pending.history) this.dirtyHistoryShards.add(shard)
     if (pending.rollup) this.dirtyUsageRollup = true
     this.scheduleFlush()

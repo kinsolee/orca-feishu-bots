@@ -1163,7 +1163,38 @@ describe('BoundedCollection & BridgeStore storage quota', () => {
     assert.equal(reloaded.hasMessageId('bot_f2', 'om_f2a'), true)
     assert.equal(reloaded.hasMessageId('bot_f2', 'om_f2b'), true)
     assert.ok(reloaded.getBinding('conv_retry'))
-    assert.equal(reloaded.getRequest('req_retry_1')?.status, 'received')
+    // saveRequest threw, so the caller gave up on this request: the retry publishes the root without a leftover record.
+    assert.equal(reloaded.getRequest('req_retry_1'), undefined)
+    assert.deepEqual((await storage.get(STORAGE_KEYS.requests) as { v: number }).v, 2)
+  })
+
+  test('a first request whose root write fails is rolled back on disk too, so redelivery after a restart still dispatches', async () => {
+    const { storage, secrets, manager, client, bot, payloads } = await setupOutbound()
+    let failed = false
+    storage.onSet = (key) => { if (!failed && key === STORAGE_KEYS.requests) { failed = true; throw new Error('root write failed') } }
+    const msg = makeMsg({ messageId: 'om_first' })
+    await assert.rejects(async () => { await manager.handleIncomingMessage(bot.id, msg) }, /root write failed/)
+    assert.equal(failed, true)
+    assert.equal(payloads.length, 0)
+    await new Promise((resolve) => setTimeout(resolve, 150)) // the automatic retry flush, without any other activity
+    const disk = new MemoryStorage()
+    for (const [key, value] of storage.data) disk.data.set(key, structuredClone(value))
+    await manager.dispose()
+
+    const store = new BridgeStore(disk)
+    const restarted = new BotManager({
+      store, secrets,
+      dispatcher: { dispatch: async (payload) => { payloads.push(payload); return { accepted: true, statusCode: 200 } } },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, requestTimeoutSec: 30 }),
+      clientFactory: () => client, now: () => 1_000_000 + 5 * 3_600_000
+    })
+    try {
+      await store.load()
+      assert.deepEqual(await restarted.sweepTimeouts(), [])
+      const again = await restarted.handleIncomingMessage(bot.id, msg)
+      assert.equal(again.reason, 'dispatched')
+      assert.equal(payloads.length, 1)
+    } finally { await restarted.dispose() }
   })
 })
 
