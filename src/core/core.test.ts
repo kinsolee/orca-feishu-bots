@@ -798,6 +798,65 @@ describe('Outbound messages', () => {
     } finally { await manager.dispose() }
   })
 
+  test('a final text already in Feishu is never sent again when saving its posted state fails', async () => {
+    for (const late of [false, true]) {
+      const { manager, store, storage, client, bot, advance } = await setupOutbound()
+      try {
+        await manager.updateBot({ botId: bot.id, enableOutboundMessages: true })
+        const { requestId } = await manager.handleIncomingMessage(bot.id, makeMsg())
+        if (late) { advance(); await manager.sweepTimeouts() }
+        storage.onSet = (key) => { if (client.outbound.length > 0 && key.startsWith(STORAGE_KEYS.requests)) throw new Error('disk full') }
+        await assert.rejects(() => manager.handleBotComplete({ requestId: requestId!, answer: '答复', type: 'text' }), /disk full/)
+        storage.onSet = undefined
+        assert.equal(store.getRequest(requestId!)?.status, 'posted')
+        assert.equal((await manager.handleBotComplete({ requestId: requestId!, answer: '答复', type: 'text' })).code, 'already_settled')
+        await manager.reconnectAll()
+        await store.flush()
+        assert.equal(client.outbound.length, 1)
+        const reloaded = new BridgeStore(storage)
+        await reloaded.load()
+        assert.equal(reloaded.getRequest(requestId!)?.status, 'posted')
+        assert.equal(reloaded.getRequest(requestId!)?.outcome, 'completed')
+      } finally { await manager.dispose() }
+    }
+  })
+
+  test('a slow parallel write landing after a failed one never loses the request or its attachments', async () => {
+    const { manager, store, storage, bot } = await setupOutbound()
+    try {
+      const { requestId } = await manager.handleIncomingMessage(bot.id, makeMsg())
+      const ref = { messageId: 'om_f', key: 'file_key', resourceType: 'file' as const, type: 'file' as const }
+      await store.updateRequest(requestId!, (cur) => ({ ...cur, attachments: [ref] }))
+      await store.flush()
+      let failed = false
+      storage.onSet = async (key) => {
+        if (key.startsWith(`${STORAGE_KEYS.requests}:active`)) await new Promise((resolve) => setTimeout(resolve, 20))
+        else if (!failed && key.startsWith(STORAGE_KEYS.requests)) { failed = true; throw new Error('history write failed') }
+      }
+      await assert.rejects(() => store.updateRequest(requestId!, (cur) => ({ ...cur, status: 'posted', outcome: 'completed' })), /history write failed/)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      storage.onSet = undefined
+      await store.flush()
+      const reloaded = new BridgeStore(storage)
+      await reloaded.load()
+      assert.equal(reloaded.getRequest(requestId!)?.status, store.getRequest(requestId!)?.status)
+      assert.deepEqual(reloaded.getRequest(requestId!)?.attachments, [ref])
+    } finally { await manager.dispose() }
+  })
+
+  test('a denied member record is never delivered as a failed card on reconnect', async () => {
+    const { manager, store, client, bot } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, enableMemberAccess: true, groupAccess: { oc_group: { wake: 'roster', roster: [] } } })
+      await manager.handleIncomingMessage(bot.id, makeMsg({ chatId: 'oc_group', chatType: 'group', senderOpenId: 'ou_stranger', text: '@bot hi', mentions: [{ key: '@bot', openId: 'ou_bot_cli_out' }] }))
+      assert.ok(store.listAllRequests().some((r) => r.denialReason === 'member_denied'))
+      const before = client.replies.length
+      await manager.reconnectAll()
+      assert.equal(client.replies.length, before)
+      assert.equal(client.sentCards.length, 0)
+    } finally { await manager.dispose() }
+  })
+
   test('uncertain sends consume quota and failed persistence prevents sending', async () => {
     const { manager, store, storage, client, bot } = await setupOutbound()
     try {

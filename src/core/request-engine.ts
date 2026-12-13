@@ -901,12 +901,18 @@ export class RequestEngine {
     return input.requestId ? this.withRequestLock(input.requestId, deliver) : deliver()
   }
 
-  /** Full relay answer, cleaned exactly like the inlined head in the handoff prompt (an unknown target bot gets the stricter cleaning). */
+  /**
+   * Full relay answer, cleaned exactly like the inlined head in the handoff prompt. The relay record's own parent link
+   * also counts, so the pointer still resolves when saving `relayToRequestId` on the source failed. The policy used at
+   * dispatch (recorded as `senderRole`) is a floor: later bot settings may tighten the cleaning, never loosen it.
+   */
   private relayAnswerContext(source: BridgeRequestRecord): string | undefined {
     if (!source.finalAnswer) return undefined
-    const target = this.env.store.getRequest(source.relayToRequestId!)
-    const targetBot = target && this.env.store.getBot(target.botId)
-    const strict = !targetBot || targetBot.enableMemberAccess === true
+    const relay = (source.relayToRequestId ? this.env.store.getRequest(source.relayToRequestId) : undefined) ??
+      this.env.store.listAllRequests().find((r) => r.relayParentRequestId === source.requestId)
+    if (!relay && !source.relayToRequestId) return undefined
+    const targetBot = relay && this.env.store.getBot(relay.botId)
+    const strict = !relay || !targetBot || Boolean(relay.senderRole) || targetBot.enableMemberAccess === true
     return neutralizeRelayText(strict ? neutralizeMemberText(source.finalAnswer) : source.finalAnswer)
   }
 
@@ -914,7 +920,7 @@ export class RequestEngine {
     await this.env.store.load()
     const req = this.env.store.getRequest(input.requestId)
     // Relay sources persist their full reply, which the next bot lazily fetches (see buildRelayHandoffPrompt).
-    const context = this.lazyContexts.get(input.requestId) ?? (req?.relayToRequestId ? this.relayAnswerContext(req) : undefined)
+    const context = this.lazyContexts.get(input.requestId) ?? (req ? this.relayAnswerContext(req) : undefined)
     if (!req || req.kind === 'notify' || !context) {
       return { ok: false, code: 'not_found', error: 'context_not_found', message: `No lazy context found for request_id: ${input.requestId}` }
     }
@@ -1092,7 +1098,7 @@ export class RequestEngine {
     await this.env.store.load()
     const delivered: string[] = []
     for (const req of this.env.store.listAllRequests()) {
-      if (!req.outcome || req.status === 'posted' || req.deliveryBlocked || (targetBotId && req.botId !== targetBotId)) continue
+      if (!req.outcome || req.denialReason || req.status === 'posted' || req.deliveryBlocked || (targetBotId && req.botId !== targetBotId)) continue
       const res = await this.withRequestLock(req.requestId, async () => {
         const cur = this.env.store.getRequest(req.requestId)
         return cur?.outcome && cur.status !== 'posted' && !cur.deliveryBlocked ? deliverTerminalCard(this.deliveryEnv(), cur) : null

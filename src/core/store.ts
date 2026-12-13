@@ -195,6 +195,12 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
   }
 }
 
+/** Waits for EVERY parallel write before reporting a failure, so no late write can land (or clear a dirty mark) after a rollback. */
+async function settleWrites(ops: readonly Promise<unknown>[]): Promise<void> {
+  const failed = (await Promise.allSettled(ops)).find((r): r is PromiseRejectedResult => r.status === 'rejected')
+  if (failed) throw failed.reason
+}
+
 interface DedupeBucket {
   entries: Map<string, number> // messageId -> seenAt (insertion order = oldest first)
   bytes: number
@@ -483,7 +489,7 @@ export class BridgeStore {
           })
         )
       }
-      await Promise.all(ops)
+      await settleWrites(ops)
     }
     if (this.dirtyDedupeRoot && this.dirtyDedupeBots.size === 0) {
       const nextBots = Array.from(this.dedupeByBot.keys())
@@ -556,13 +562,13 @@ export class BridgeStore {
         entries
       }))
       ops.push(
-        Promise.all([this.usageRollupCol.save(rollupItems), this.usageLedgerCol.save(ledgerItems)]).then(() => {
+        settleWrites([this.usageRollupCol.save(rollupItems), this.usageLedgerCol.save(ledgerItems)]).then(() => {
           this.dirtyUsageRollup = false
         })
       )
     }
 
-    if (ops.length) await Promise.all(ops)
+    if (ops.length) await settleWrites(ops)
 
     const rootOps: Promise<void>[] = []
     if (this.dirtyDedupeRoot && this.dirtyDedupeBots.size === 0) {
@@ -587,7 +593,7 @@ export class BridgeStore {
         this.requestsRootIsV2 = true
       }))
     }
-    if (rootOps.length) await Promise.all(rootOps)
+    if (rootOps.length) await settleWrites(rootOps)
   }
 
   // --- Bot Profiles ---
@@ -991,7 +997,6 @@ export class BridgeStore {
     this.dirtyUsageRollup = snap.dirtyUsageRollup
   }
 
-  /** Restores pre-write memory after a failed flush; re-marks whatever already hit disk as dirty so memory wins next flush. */
   private captureDirtyMarks() {
     return { active: this.dirtyActive, history: new Set(this.dirtyHistoryShards), rollup: this.dirtyUsageRollup }
   }
@@ -1001,14 +1006,14 @@ export class BridgeStore {
    * rolled-back data on disk: re-mark everything that was pending as dirty so memory wins on the next flush.
    */
   private rollbackFailedFlush(snap: ReturnType<BridgeStore['snapshotRequestState']>, pending: ReturnType<BridgeStore['captureDirtyMarks']>): void {
-    const activeFlushed = pending.active && !this.dirtyActive
     const payloadPersisted = !this.dirtyActive && this.dirtyHistoryShards.size === 0
     const pendingRoot = payloadPersisted && this.dirtyRequestsRoot && !this.requestsRootIsV2
     this.restoreRequestState(snap)
     if (pendingRoot) this.dirtyRequestsRoot = true
-    else if (activeFlushed) this.dirtyActive = true
+    else if (pending.active) this.dirtyActive = true
     for (const shard of pending.history) this.dirtyHistoryShards.add(shard)
     if (pending.rollup) this.dirtyUsageRollup = true
+    this.scheduleFlush()
   }
 
   async saveRequest(record: BridgeRequestRecord): Promise<BridgeRequestRecord> {
@@ -1035,9 +1040,14 @@ export class BridgeStore {
     })
   }
 
+  /**
+   * `keepOnWriteFailure`: for facts that already happened outside (the reply is in Feishu). A failed write still throws,
+   * but memory keeps the new state and retries the flush; rolling back would make the next reconnect send it again.
+   */
   async updateRequest(
     requestId: string,
-    updater: (current: BridgeRequestRecord) => BridgeRequestRecord
+    updater: (current: BridgeRequestRecord) => BridgeRequestRecord,
+    opts?: { keepOnWriteFailure?: boolean }
   ): Promise<BridgeRequestRecord | null> {
     return this.enqueue(async () => {
       await this.load()
@@ -1065,7 +1075,8 @@ export class BridgeStore {
           this.scheduleFlush()
         }
       } catch (err) {
-        if (snap) this.rollbackFailedFlush(snap, pendingDirty)
+        if (opts?.keepOnWriteFailure) this.scheduleFlush()
+        else if (snap) this.rollbackFailedFlush(snap, pendingDirty)
         throw err
       }
       return cloneRequest(updated)

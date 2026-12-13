@@ -248,7 +248,7 @@ export async function deliverTerminalCard(env: DeliveryEnv, staged: BridgeReques
     ...cur, status: 'posted', ownerDm: effectiveOwnerDm ?? cur.ownerDm,
     replyMessageId: sent.reply.messageId, repliedInThread: sent.reply.repliedInThread ?? cur.repliedInThread,
     deliveryError: undefined, deliveryBlocked: undefined, postedAt, updatedAt: postedAt
-  }))
+  }), { keepOnWriteFailure: true })
   dispatchBackgroundReactions(env, client, {
     requestId: staged.requestId, messageId: staged.messageId, reactionId: staged.reactionId,
     addDone: outcome === 'completed' && !effectiveOwnerDm
@@ -304,7 +304,7 @@ export async function deliverLateResult(
       deliveredLate: true, deliveryError: undefined, deliveryBlocked: undefined,
       replyMessageId: sent.reply.messageId || cur.replyMessageId, repliedInThread: sent.reply.repliedInThread,
       completedAt: at, postedAt: at, updatedAt: at
-    }))
+    }), { keepOnWriteFailure: true })
     dispatchBackgroundReactions(env, client, {
       requestId, messageId: existing.messageId, reactionId: existing.reactionId,
       addDone: outcome === 'completed' && !effectiveOwnerDm
