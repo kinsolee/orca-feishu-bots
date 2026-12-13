@@ -22,7 +22,9 @@ import {
   serializeExtraBotRoutes
 } from '../src/core/routes'
 import { BridgeStore, STORAGE_KEYS, type KeyValueStorage } from '../src/core/store'
-import { OrcaWebhookDispatcher, type BotDispatchPayload, type BotDispatchResult } from '../src/core/webhook'
+import { buildCacheFriendlyPayload, OrcaWebhookDispatcher, type BotDispatchPayload, type BotDispatchResult } from '../src/core/webhook'
+import { buildRelayHandoffPrompt, PREV_ANSWER_INLINE_MAX_RUNES } from '../src/core/group-relay'
+import { isLightweightTextMessage } from '../src/core/request-engine'
 import {
   buildNoticeCard,
   buildNotifyCard,
@@ -1835,6 +1837,69 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
           assert.notEqual(decision.action, 'dispatch')
         }
       ),
+      { numRuns: PURE_RUNS }
+    )
+  })
+
+  test('P13: token budget — cache-friendly payload order, lazy relay handoff bound, and conservative fast-route text gate', () => {
+    const STATIC_KEYS = new Set(['target_bot', 'chat_type', 'sender_name', 'thread_id', 'conversation_key'])
+    fc.assert(
+      fc.property(
+        fc.record({
+          target_bot: fc.string(), chat_type: fc.constantFrom<'p2p' | 'group'>('p2p', 'group'), sender_name: fc.string(),
+          thread_id: fc.option(fc.string(), { nil: undefined }), message_id: fc.string(), received_at: fc.string(),
+          conversation_key: fc.string(), request_id: fc.string(), text: fc.string()
+        }),
+        fc.boolean(),
+        (base, withRelay) => {
+          const payload: BotDispatchPayload = withRelay
+            ? { ...base, relay: { enabled: true, can_relay: true, relay_depth: 0, max_rounds: 3, root_request_id: 'r', relay_chain: [], available_peers: [] } }
+            : base
+          const ordered = buildCacheFriendlyPayload(payload)
+          const keys = Object.keys(ordered)
+          const lastStatic = Math.max(...keys.map((k, i) => (STATIC_KEYS.has(k) ? i : -1)))
+          const firstDynamic = keys.findIndex((k) => !STATIC_KEYS.has(k))
+          assert.ok(lastStatic < firstDynamic)
+          assert.deepEqual(keys.slice(-4), ['message_id', 'received_at', 'request_id', 'text'])
+          for (const k of keys) assert.deepEqual(ordered[k as keyof BotDispatchPayload], payload[k as keyof BotDispatchPayload])
+        }
+      ),
+      { numRuns: PURE_RUNS }
+    )
+
+    fc.assert(
+      fc.property(fc.string({ maxLength: 6000 }), fc.string({ maxLength: 3000 }), fc.string({ maxLength: 3000 }), (answer, root, task) => {
+        const prompt = buildRelayHandoffPrompt({ rootPrompt: root, fromBotName: 'Coder', previousAnswer: answer, previousRequestId: 'req_prev', handoffTask: task })
+        // Old ceiling was 500 + 3000 + 1500 runes of payload; new ceiling is >= 75% lower.
+        assert.ok(runeLength(prompt) <= 1250, `prompt ${runeLength(prompt)} runes`)
+        const long = runeLength(answer.trim()) > PREV_ANSWER_INLINE_MAX_RUNES
+        assert.equal(prompt.includes('feishu(op="ctx", id="req_prev")'), long)
+      }),
+      { numRuns: PURE_RUNS }
+    )
+
+    // Fast-route gate is allowlist-first: a greeting glued to ANY task text, or any non-DM / quoted / @-mention /
+    // non-text message, never leaves the main route.
+    const dm = { chatType: 'p2p' as const, messageType: 'text', mentions: [] }
+    fc.assert(
+      fc.property(
+        fc.constantFrom('', '你好，', '谢谢！', '好的 ', 'ok '),
+        fc.constantFrom('帮我合并 PR #101', '跑下测试', '跑一下测试', '看下日历', '部署一下', 'merge it', '```ts', 'https://a.b', '/status'),
+        fc.string({ maxLength: 20 }),
+        (greet, task, tail) => {
+          assert.equal(isLightweightTextMessage(dm, `${greet}${task}${tail}`), false)
+        }
+      ),
+      { numRuns: PURE_RUNS }
+    )
+    fc.assert(
+      fc.property(fc.constantFrom('你好', '谢谢！', '收到', '在吗？', 'ok'), (light) => {
+        assert.equal(isLightweightTextMessage(dm, light), true)
+        assert.equal(isLightweightTextMessage({ ...dm, chatType: 'group' }, light), false)
+        assert.equal(isLightweightTextMessage({ ...dm, mentions: [{ key: '@_user_2', openId: 'ou_other', name: 'Other' }] }, light), false)
+        assert.equal(isLightweightTextMessage({ ...dm, parentId: 'om_parent' }, light), false)
+        assert.equal(isLightweightTextMessage({ ...dm, messageType: 'post' }, light), false)
+      }),
       { numRuns: PURE_RUNS }
     )
   })

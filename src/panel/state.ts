@@ -14,16 +14,19 @@ import {
   type BotProfileSnapshot,
   type BridgeSnapshot,
   type ConfigImportResult,
+  type ConversationDetail,
   type DraftClearScope,
   type EditBotDraft,
   type HistoryMaintenanceResult,
   type HistoryPruneRetention,
+  type LocalSessionContext,
   type PanelDraftState,
   type PanelRoute,
   type PanelTab,
   type RequestQueryResult,
   type RequestSceneFilter,
   type RequestStatusFilter,
+  type RequestSummary,
   type StorageStats,
   type TimeRangePreset,
   type UsageReportResult,
@@ -120,6 +123,11 @@ export const usageReportAtom = atom<UsageReportResult | null>(null)
 export const usageLoadingAtom = atom<boolean>(false)
 export const usageRefreshingAtom = atom<boolean>(false)
 export const storageStatsAtom = atom<StorageStats | null>(null)
+
+export const conversationRequestAtom = atom<RequestSummary | null>(null)
+export const conversationDetailAtom = atom<ConversationDetail | null>(null)
+export const localContextAtom = atom<LocalSessionContext | null>(null)
+export const localContextLoadingAtom = atom<boolean>(false)
 
 const PAGE_SIZE = 30
 
@@ -458,6 +466,54 @@ export function goBackToRoot(): void {
   set(confirmHistoryActionAtom, null)
   set(noticeAtom, null)
   scheduleDraftSync()
+}
+
+export async function openConversation(req: RequestSummary): Promise<void> {
+  set(conversationRequestAtom, req)
+  set(conversationDetailAtom, null)
+  set(localContextAtom, null)
+  set(noticeAtom, null)
+  set(routeAtom, 'conversation')
+  if (read(snapshotAtom)?.settings.enableUsageAttribution !== false && req.kind !== 'notify') {
+    void loadLocalContext()
+  }
+  try {
+    const detail = await plugin.request('conversation.get', { requestId: req.requestId })
+    if (read(conversationRequestAtom)?.requestId === req.requestId) set(conversationDetailAtom, detail)
+  } catch {
+    // Older worker or evicted record: fall back to what the snapshot already holds.
+    const items = (read(snapshotAtom)?.recentRequests ?? [])
+      .filter((r) => r.conversationKey === req.conversationKey)
+      .sort((a, b) => a.createdAt - b.createdAt)
+    if (read(conversationRequestAtom)?.requestId === req.requestId) {
+      set(conversationDetailAtom, { conversationKey: req.conversationKey, items: items.length ? items : [req], relayHops: [] })
+    }
+  }
+}
+
+export async function loadLocalContext(): Promise<void> {
+  const req = read(conversationRequestAtom)
+  if (!req || read(localContextLoadingAtom)) return
+  set(localContextLoadingAtom, true)
+  try {
+    const ctx = await plugin.request('conversation.localContext', { requestId: req.requestId })
+    if (read(conversationRequestAtom)?.requestId === req.requestId) set(localContextAtom, ctx)
+  } catch (err) {
+    if (read(conversationRequestAtom)?.requestId === req.requestId) {
+      set(localContextAtom, { source: 'none', messages: [], reason: errText(err) })
+    }
+  } finally {
+    set(localContextLoadingAtom, false)
+  }
+}
+
+export async function openBotWorkspace(targetBot: string): Promise<void> {
+  try {
+    const res = await plugin.request('bot.openWorkspace', { targetBot })
+    if (!res.opened) set(noticeAtom, { tone: 'warning', text: res.reason ?? '无法打开 Bot 工作区' })
+  } catch (err) {
+    set(noticeAtom, { tone: 'warning', text: `无法打开 Bot 工作区：${errText(err)}` })
+  }
 }
 
 export function openToolsView(): void {

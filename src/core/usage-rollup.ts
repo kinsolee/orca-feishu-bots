@@ -256,7 +256,13 @@ export function timeRangeStartDateKey(range: TimeRangePreset | undefined, now: n
   return null
 }
 
-export function toRequestSummary(r: BridgeRequestRecord, botNameById: ReadonlyMap<string, string>): RequestSummary {
+export function toRequestSummary(
+  r: BridgeRequestRecord,
+  botNameById: ReadonlyMap<string, string>,
+  opts?: { includeFullText?: boolean }
+): RequestSummary {
+  const rawPrompt = (r.promptText || r.rawText).trim()
+  const rawAnswer = r.finalAnswer?.trim()
   return {
     requestId: r.requestId,
     botId: r.botId,
@@ -276,7 +282,9 @@ export function toRequestSummary(r: BridgeRequestRecord, botNameById: ReadonlyMa
     outcome: r.outcome,
     repliedToOwnerDm: r.ownerDm ? true : undefined,
     promptSummary: summarizeText(r.promptText || r.rawText, 80),
+    ...(opts?.includeFullText && rawPrompt ? { promptFull: rawPrompt } : {}),
     answerPreview: r.finalAnswer ? summarizeText(r.finalAnswer, 120) : undefined,
+    ...(opts?.includeFullText && rawAnswer ? { answerFull: rawAnswer } : {}),
     errorMessage: r.errorMessage,
     deliveryError: r.deliveryError,
     deliveredLate: r.deliveredLate,

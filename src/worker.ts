@@ -3,6 +3,7 @@ import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { defaultRuntimeDescriptorPath, LocalCallbackServer } from './bridge/callback-server'
 import { BotManager, type FeishuClientFactory } from './core/bot-manager'
 import { PanelDraftStore } from './core/draft-store'
+import { findBotHomeWorkspace } from './core/orca-bots'
 import {
   currentModuleUrl,
   defaultStableMcpBridgePath,
@@ -281,6 +282,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       settings = next
       manager.emitSnapshot({ immediate: true })
       return manager.getSnapshot()
+    }),
+    panels.handle('conversation.get', ({ requestId }) => manager.getConversation(requestId)),
+    panels.handle('conversation.localContext', ({ requestId }) => manager.getLocalContext(requestId)),
+    panels.handle('bot.openWorkspace', async ({ targetBot }) => {
+      const name = targetBot.trim().toLowerCase()
+      const bot = manager.getSnapshot().localOrcaBots.find((b) => b.name.toLowerCase() === name)
+      if (!bot) return { opened: false, reason: `本机 ~/.orca/bots 下没有「${targetBot}」` }
+      try {
+        const { workspaces } = (await orca.host.call('workspace.list')) as { workspaces: { id: string; kind: string; path: string }[] }
+        const ws = findBotHomeWorkspace(workspaces, bot.dirName)
+        if (!ws) return { opened: false, reason: `Orca 中未找到「${bot.name}」的工作区` }
+        await orca.host.call('workspace.open', { workspaceId: ws.id })
+        return { opened: true }
+      } catch (err) {
+        return { opened: false, reason: `无法打开工作区：${errText(err)}` }
+      }
     }),
     panels.handle('history.stats', () => manager.getStorageStats()),
     panels.handle('history.compact', () => manager.compactHistory()),

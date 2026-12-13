@@ -730,6 +730,14 @@ describe('worker activation, RPCs, commands, and registration', () => {
       assert.equal(refreshedAfterDelete.updated, 0)
       assert.equal(refreshedAfterDelete.report.totals.tokens.total, 1500)
 
+      const convo = await worker.request('conversation.get', { requestId: dispatchedRequestId })
+      assert.deepEqual(convo.items.map((r) => r.requestId), [dispatchedRequestId])
+      assert.deepEqual(convo.relayHops, [])
+      // Fallback-scan attribution has no Orca session id, so local context degrades with a reason.
+      const ctx = await worker.request('conversation.localContext', { requestId: dispatchedRequestId })
+      assert.equal(ctx.source, 'none')
+      assert.match(ctx.reason ?? '', /补算/)
+
       const queried = await worker.request('requests.query', { keyword: 'token usage' })
       assert.equal(queried.total, 1)
       assert.equal(queried.items[0].usage?.total.total, 1500)
@@ -749,6 +757,37 @@ describe('worker activation, RPCs, commands, and registration', () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  test('opens the Bot home folder workspace via workspace.list + workspace.open and degrades without it', async () => {
+    workerModule.setWorkerTestOverrides({
+      runtimeFilePath: null,
+      discoverLocalOrcaBots: async () => [{ id: 'ob_1', name: 'CoderBot', dirName: 'bot-3' }],
+      dispatcher: { dispatch: async () => ({ accepted: true, statusCode: 200 }) }
+    })
+    const host = mockHost({
+      capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show', 'workspace:read', 'workspace:write'],
+      settings: { callbackPort: 0, requestTimeoutSec: 300, autoConnect: true },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'wt:repo', kind: 'worktree', name: 'repo', path: '/Users/demo/code/bot-3', branch: 'main', hostId: 'local' },
+            { id: 'folder:home3', kind: 'folder', name: 'CoderBot', path: '/Users/demo/.orca/bots/bot-3/', branch: null, hostId: null }
+          ],
+          truncated: false
+        },
+        'workspace.open': { opened: true }
+      }
+    })
+    worker = await mountWorker(workerModule, { host })
+
+    assert.deepEqual(await worker.request('bot.openWorkspace', { targetBot: 'coderbot' }), { opened: true })
+    assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'folder:home3' }])
+
+    const missing = await worker.request('bot.openWorkspace', { targetBot: 'GhostBot' })
+    assert.equal(missing.opened, false)
+    assert.equal(host.callsOf('workspace.open').length, 1)
+    assert.deepEqual(worker.refusals, [])
   })
 
   test('enforces enableUsageAttribution default=true, blocks local scans when false, and toggles cleanly at runtime', async () => {

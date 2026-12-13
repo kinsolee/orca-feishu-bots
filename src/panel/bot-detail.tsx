@@ -164,7 +164,7 @@ export function BotEditForm(props: {
           <Input
             label="轻量快模型 Webhook URL（可选，留空保持不变）"
             value={draft.fastWebhookUrl ?? ''}
-            placeholder={bot.fastWebhookConfigured ? `当前: ${bot.fastWebhookUrlPreview}` : 'https://...（自动分流纯转发摘要）'}
+            placeholder={bot.fastWebhookConfigured ? `当前: ${bot.fastWebhookUrlPreview}` : 'https://...（自动分流纯转发摘要与短文本轻消息）'}
             disabled={Boolean(draft.clearFastWebhook)}
             onChange={(v) => updateEditDraft((d) => ({ ...d, fastWebhookUrl: v }))}
           />

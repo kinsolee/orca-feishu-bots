@@ -142,6 +142,15 @@ export type UsageNodeRole = 'primary' | 'subagent' | 'worker' | 'handoff' | 'que
 export interface UsageNodeSummary {
   role: UsageNodeRole
   name: string
+  /** Call-chain node id; `parentId` points at the caller. Older records omit both (flat list). */
+  id?: string
+  parentId?: string
+  /** 0 = primary Bot; older records default to `role === 'primary' ? 0 : 1`. */
+  depth?: number
+  /** Edge from the caller, e.g. `派发 Worker` / `转交` / `询问` / `子 Agent`. */
+  edgeLabel?: string
+  /** Readable label from `tasks.task_title`, `messages.subject` or the subagent name. */
+  title?: string
   provider?: string
   model?: string
   sessionId?: string
@@ -475,7 +484,9 @@ export interface RequestSummary
   kind: 'request' | 'notify'
   repliedToOwnerDm?: boolean
   promptSummary: string
+  promptFull?: string
   answerPreview?: string
+  answerFull?: string
   completedAt?: number
   rootRequestId?: string
   relayDepth?: number
@@ -487,6 +498,32 @@ export interface RequestSummary
   relayError?: string
   usage?: RequestUsageAttribution
   compacted?: boolean
+}
+
+export interface ConversationDetail {
+  conversationKey: string
+  /** Feishu turns of this conversation, oldest first. */
+  items: RequestSummary[]
+  /** Every hop sharing the selected request's relay root (empty unless relayed). */
+  relayHops: RequestSummary[]
+}
+
+export interface LocalContextMessage {
+  role: 'user' | 'assistant'
+  text: string
+  at?: number
+}
+
+export interface LocalSessionContext {
+  source: 'journal' | 'native' | 'none'
+  sessionId?: string
+  messages: LocalContextMessage[]
+  reason?: string
+}
+
+export interface OpenBotWorkspaceResult {
+  opened: boolean
+  reason?: string
 }
 
 export interface LocalOrcaBot {
@@ -576,7 +613,7 @@ export interface ConfigImportResult {
 // --- Panel Form Draft Persistence ---
 
 export type PanelTab = 'bots' | 'activity'
-export type PanelRoute = 'root' | 'detail' | 'edit' | 'add' | 'tools'
+export type PanelRoute = 'root' | 'detail' | 'edit' | 'add' | 'tools' | 'conversation'
 export type ActivitySubView = 'feed' | 'usage'
 export type AddMode = 'one-click' | 'manual'
 export type DraftClearScope = 'all' | 'add' | 'edit' | 'import' | 'owner' | 'route'

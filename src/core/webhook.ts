@@ -20,7 +20,10 @@ export interface BotDispatchPayload {
   conversation_key: string; request_id: string; text: string
 }
 
-/** Orders static/session-stable fields before per-request dynamic fields (`request_id`, `conversation_key`, `text`) for Prompt Cache alignment. */
+/**
+ * Prompt Cache alignment: session-stable fields first (`target_bot` … `conversation_key`), then per-request
+ * dynamic fields (`relay`, `message_id`, `received_at`, `request_id`, `text`) strictly last.
+ */
 export function buildCacheFriendlyPayload(payload: BotDispatchPayload): BotDispatchPayload {
   return {
     target_bot: payload.target_bot,
@@ -28,10 +31,10 @@ export function buildCacheFriendlyPayload(payload: BotDispatchPayload): BotDispa
     sender_name: payload.sender_name,
     ...(payload.sender_role ? { sender_role: payload.sender_role, sender_label: payload.sender_label } : {}),
     ...(payload.thread_id ? { thread_id: payload.thread_id } : {}),
+    conversation_key: payload.conversation_key,
+    ...(payload.relay ? { relay: payload.relay } : {}),
     message_id: payload.message_id,
     received_at: payload.received_at,
-    ...(payload.relay ? { relay: payload.relay } : {}),
-    conversation_key: payload.conversation_key,
     request_id: payload.request_id,
     text: payload.text
   }

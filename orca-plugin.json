@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "feishu-bots",
   "name": "Feishu Bots",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Bridge multiple Feishu/Lark self-built bots over persistent WebSocket to your local Orca Bots, with optional local-only token usage and cost attribution.",
   "repository": "https://github.com/yakwu/orca-feishu-bots",
   "license": "MIT",
@@ -117,6 +117,12 @@
     },
     {
       "kind": "notifications:show"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
     }
   ]
 }

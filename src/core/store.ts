@@ -165,6 +165,8 @@ export class BoundedCollection {
 
 export const dedupeKey = (botId: string, messageId: string): string => `${botId}:${messageId}`
 
+const STORED_POSTED_TEXT_LIMIT = 8_000
+
 function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
   const posted = record.status === 'posted'
   const preview = (text: string | undefined, limit: number): string | undefined =>
@@ -177,14 +179,14 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
     : []
   const { finalAnswer: rawFinal, errorMessage: rawError, deliveryError: rawDelivery, relayError: rawRelayError, ...rest } = record
   const isDeepCompact = Boolean(record.compacted)
-  const finalAnswer = preview(rawFinal, isDeepCompact ? 48 : posted ? 120 : CARD_TEXT_LIMITS.answer)
+  const finalAnswer = preview(rawFinal, isDeepCompact ? 48 : posted ? STORED_POSTED_TEXT_LIMIT : CARD_TEXT_LIMITS.answer)
   const errorMessage = preview(rawError, isDeepCompact ? 80 : posted ? 200 : CARD_TEXT_LIMITS.error)
   const deliveryError = preview(rawDelivery, isDeepCompact ? 120 : 240)
   const relayError = preview(rawRelayError, isDeepCompact ? 120 : 240)
   return {
     ...rest,
     rawText: posted || isDeepCompact ? '' : (preview(record.rawText, CARD_TEXT_LIMITS.prompt) ?? ''),
-    promptText: preview(record.promptText || record.rawText, isDeepCompact ? 40 : posted ? 80 : CARD_TEXT_LIMITS.prompt) ?? '',
+    promptText: preview(record.promptText || record.rawText, isDeepCompact ? 40 : posted ? STORED_POSTED_TEXT_LIMIT : CARD_TEXT_LIMITS.prompt) ?? '',
     progressHistory: isDeepCompact ? [] : progressHistory,
     ...(finalAnswer !== undefined ? { finalAnswer } : {}),
     ...(errorMessage !== undefined ? { errorMessage } : {}),
@@ -989,6 +991,26 @@ export class BridgeStore {
     this.dirtyUsageRollup = snap.dirtyUsageRollup
   }
 
+  /** Restores pre-write memory after a failed flush; re-marks whatever already hit disk as dirty so memory wins next flush. */
+  private captureDirtyMarks() {
+    return { active: this.dirtyActive, history: new Set(this.dirtyHistoryShards), rollup: this.dirtyUsageRollup }
+  }
+
+  /**
+   * Restores pre-write memory after a failed flush. `flushLocked` writes in parallel, so some parts may already hold the
+   * rolled-back data on disk: re-mark everything that was pending as dirty so memory wins on the next flush.
+   */
+  private rollbackFailedFlush(snap: ReturnType<BridgeStore['snapshotRequestState']>, pending: ReturnType<BridgeStore['captureDirtyMarks']>): void {
+    const activeFlushed = pending.active && !this.dirtyActive
+    const payloadPersisted = !this.dirtyActive && this.dirtyHistoryShards.size === 0
+    const pendingRoot = payloadPersisted && this.dirtyRequestsRoot && !this.requestsRootIsV2
+    this.restoreRequestState(snap)
+    if (pendingRoot) this.dirtyRequestsRoot = true
+    else if (activeFlushed) this.dirtyActive = true
+    for (const shard of pending.history) this.dirtyHistoryShards.add(shard)
+    if (pending.rollup) this.dirtyUsageRollup = true
+  }
+
   async saveRequest(record: BridgeRequestRecord): Promise<BridgeRequestRecord> {
     return this.enqueue(async () => {
       await this.load()
@@ -997,7 +1019,7 @@ export class BridgeStore {
       this.syncRequestRollupInMemory(compacted, true)
       this.indexRequestInMemory(compacted, true)
       if (!this.requestsRootIsV2) this.dirtyRequestsRoot = true
-      const hadDirtyActive = this.dirtyActive
+      const pendingDirty = this.captureDirtyMarks()
       try {
         // Durable boundary: immediately flush new received/notify record (and complete v1->v2 migration if pending).
         if (compacted.status === 'posted' || this.dirtyHistoryShards.size > 0) await this.flushLocked()
@@ -1006,12 +1028,7 @@ export class BridgeStore {
           if (this.dirtyUsageRollup) this.scheduleFlush()
         }
       } catch (err) {
-        const activeFlushed = hadDirtyActive && !this.dirtyActive
-        const payloadPersisted = !this.dirtyActive && this.dirtyHistoryShards.size === 0
-        const pendingRoot = payloadPersisted && this.dirtyRequestsRoot && !this.requestsRootIsV2
-        this.restoreRequestState(snap)
-        if (pendingRoot) this.dirtyRequestsRoot = true
-        else if (activeFlushed) this.dirtyActive = true
+        this.rollbackFailedFlush(snap, pendingDirty)
         throw err
       }
       return cloneRequest(compacted)
@@ -1027,19 +1044,29 @@ export class BridgeStore {
       const current = this.requestsMap.get(requestId)
       if (!current) return null
       const updated = compactRequest(updater(cloneRequest(current)))
+      // Snapshot only when this call awaits a flush (superset of the branches below); coalesced writes never throw here.
+      const syncFlush = updated.status === 'posted' || current.status === 'posted' || updated.deliveryBlocked ||
+        updated.outcome || updated.deliveryError || this.dirtyHistoryShards.size > 0
+      const snap = syncFlush ? this.snapshotRequestState() : undefined
       this.syncRequestRollupInMemory(updated, true)
       this.indexRequestInMemory(updated, true)
       if (!this.requestsRootIsV2) this.dirtyRequestsRoot = true
+      const pendingDirty = this.captureDirtyMarks()
       // Critical persistence boundary: flush immediately on terminal/posted/error states;
       // coalesce high-frequency intermediate states (`dispatched`, `progress`, reactionId) in 80ms window.
-      if (updated.status === 'posted' || updated.deliveryBlocked || this.dirtyHistoryShards.size > 0) {
-        this.cancelFlushTimer()
-        await this.flushLocked()
-      } else if (updated.outcome || updated.deliveryError) {
-        await this.flushActiveOnly()
-        if (this.dirtyUsageRollup) this.scheduleFlush()
-      } else {
-        this.scheduleFlush()
+      try {
+        if (updated.status === 'posted' || updated.deliveryBlocked || this.dirtyHistoryShards.size > 0) {
+          this.cancelFlushTimer()
+          await this.flushLocked()
+        } else if (updated.outcome || updated.deliveryError) {
+          await this.flushActiveOnly()
+          if (this.dirtyUsageRollup) this.scheduleFlush()
+        } else {
+          this.scheduleFlush()
+        }
+      } catch (err) {
+        if (snap) this.rollbackFailedFlush(snap, pendingDirty)
+        throw err
       }
       return cloneRequest(updated)
     })

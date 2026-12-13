@@ -1,8 +1,8 @@
 // Official model pricing catalog (USD per 1M tokens) and pure token/cost utilities.
 // Zero Node built-ins so both worker and declarative panel can import safely.
-import type { PricingStatus, TokenCounts } from '../types'
+import type { ModelUsageEntry, PricingStatus, RequestUsageAttribution, TokenCounts } from '../types'
 
-export const PRICING_TABLE_VERSION = '2026-04-official-usd'
+export const PRICING_TABLE_VERSION = '2026-12-official-usd'
 export const PRICING_CURRENCY = 'USD' as const
 
 export interface ModelPriceEntry {
@@ -33,6 +33,42 @@ export interface CostEstimateResult {
  */
 export const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPriceEntry>> = {
   // --- Anthropic Claude ---
+  'claude-opus-5-5': {
+    canonical: 'claude-opus-5-5',
+    provider: 'anthropic',
+    input: 4.0,
+    output: 20.0,
+    cacheRead: 0.4,
+    cacheWrite5m: 5.0,
+    cacheWrite1h: 8.0
+  },
+  'claude-opus-5': {
+    canonical: 'claude-opus-5',
+    provider: 'anthropic',
+    input: 5.0,
+    output: 25.0,
+    cacheRead: 0.5,
+    cacheWrite5m: 6.25,
+    cacheWrite1h: 10.0
+  },
+  'claude-opus-4-8': {
+    canonical: 'claude-opus-4-8',
+    provider: 'anthropic',
+    input: 5.0,
+    output: 25.0,
+    cacheRead: 0.5,
+    cacheWrite5m: 6.25,
+    cacheWrite1h: 10.0
+  },
+  'claude-opus-4-7': {
+    canonical: 'claude-opus-4-7',
+    provider: 'anthropic',
+    input: 5.0,
+    output: 25.0,
+    cacheRead: 0.5,
+    cacheWrite5m: 6.25,
+    cacheWrite1h: 10.0
+  },
   'claude-opus-4-6': {
     canonical: 'claude-opus-4-6',
     provider: 'anthropic',
@@ -68,6 +104,24 @@ export const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPriceEntry>> =
     cacheRead: 1.5,
     cacheWrite5m: 18.75,
     cacheWrite1h: 30.0
+  },
+  'claude-sonnet-5-5': {
+    canonical: 'claude-sonnet-5-5',
+    provider: 'anthropic',
+    input: 2.0,
+    output: 10.0,
+    cacheRead: 0.2,
+    cacheWrite5m: 2.5,
+    cacheWrite1h: 4.0
+  },
+  'claude-sonnet-5': {
+    canonical: 'claude-sonnet-5',
+    provider: 'anthropic',
+    input: 2.0,
+    output: 10.0,
+    cacheRead: 0.2,
+    cacheWrite5m: 2.5,
+    cacheWrite1h: 4.0
   },
   'claude-sonnet-4-6': {
     canonical: 'claude-sonnet-4-6',
@@ -113,6 +167,15 @@ export const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPriceEntry>> =
     cacheRead: 0.3,
     cacheWrite5m: 3.75,
     cacheWrite1h: 6.0
+  },
+  'claude-haiku-5-5': {
+    canonical: 'claude-haiku-5-5',
+    provider: 'anthropic',
+    input: 0.1,
+    output: 0.5,
+    cacheRead: 0.01,
+    cacheWrite5m: 0.125,
+    cacheWrite1h: 0.2
   },
   'claude-haiku-4-5': {
     canonical: 'claude-haiku-4-5',
@@ -218,6 +281,13 @@ export const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPriceEntry>> =
     output: 1.25,
     cacheRead: 0.02
   },
+  'gpt-5.5-pro': {
+    canonical: 'gpt-5.5-pro',
+    provider: 'openai',
+    input: 30.0,
+    output: 180.0,
+    cacheRead: 3.0
+  },
   o3: {
     canonical: 'o3',
     provider: 'openai',
@@ -241,6 +311,69 @@ export const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPriceEntry>> =
   },
 
   // --- Google Gemini ---
+  'gemini-4-neon': {
+    canonical: 'gemini-4-neon',
+    provider: 'google',
+    input: 3.0,
+    output: 15.0,
+    cacheRead: 0.15
+  },
+  'gemini-4-carbon': {
+    canonical: 'gemini-4-carbon',
+    provider: 'google',
+    input: 4.0,
+    output: 20.0,
+    cacheRead: 0.2
+  },
+  'gemini-4-argon': {
+    canonical: 'gemini-4-argon',
+    provider: 'google',
+    input: 4.0,
+    output: 20.0,
+    cacheRead: 0.2
+  },
+  'gemini-4-hydrogen': {
+    canonical: 'gemini-4-hydrogen',
+    provider: 'google',
+    input: 1.5,
+    output: 7.5,
+    cacheRead: 0.075
+  },
+  'gemini-3.8-flash': {
+    canonical: 'gemini-3.8-flash',
+    provider: 'google',
+    input: 0.75,
+    output: 3.75,
+    cacheRead: 0.075
+  },
+  'gemini-3.7-flash': {
+    canonical: 'gemini-3.7-flash',
+    provider: 'google',
+    input: 0.75,
+    output: 3.75,
+    cacheRead: 0.075
+  },
+  'gemini-3.5-flash-lite': {
+    canonical: 'gemini-3.5-flash-lite',
+    provider: 'google',
+    input: 0.3,
+    output: 2.5,
+    cacheRead: 0.03
+  },
+  'gemini-3.1-pro': {
+    canonical: 'gemini-3.1-pro',
+    provider: 'google',
+    input: 2.0,
+    output: 12.0,
+    cacheRead: 0.2
+  },
+  'gemini-3.1-flash-lite': {
+    canonical: 'gemini-3.1-flash-lite',
+    provider: 'google',
+    input: 0.25,
+    output: 1.5,
+    cacheRead: 0.025
+  },
   'gemini-2.5-pro': {
     canonical: 'gemini-2.5-pro',
     provider: 'google',
@@ -296,41 +429,6 @@ const KNOWN_PREFIXES = [
 ] as const
 
 const MODEL_ALIASES: Readonly<Record<string, string>> = {
-  // Claude dot/order variants
-  'claude-opus-4.6': 'claude-opus-4-6',
-  'claude-4-6-opus': 'claude-opus-4-6',
-  'claude-4.6-opus': 'claude-opus-4-6',
-  'claude-opus-4.5': 'claude-opus-4-5',
-  'claude-4-5-opus': 'claude-opus-4-5',
-  'claude-4.5-opus': 'claude-opus-4-5',
-  'claude-opus-4.1': 'claude-opus-4-1',
-  'claude-4-1-opus': 'claude-opus-4-1',
-  'claude-4.1-opus': 'claude-opus-4-1',
-  'claude-opus-4-0': 'claude-opus-4',
-  'claude-opus-4.0': 'claude-opus-4',
-  'claude-4-opus': 'claude-opus-4',
-  'claude-sonnet-4.6': 'claude-sonnet-4-6',
-  'claude-4-6-sonnet': 'claude-sonnet-4-6',
-  'claude-4.6-sonnet': 'claude-sonnet-4-6',
-  'claude-sonnet-4.5': 'claude-sonnet-4-5',
-  'claude-4-5-sonnet': 'claude-sonnet-4-5',
-  'claude-4.5-sonnet': 'claude-sonnet-4-5',
-  'claude-sonnet-4-0': 'claude-sonnet-4',
-  'claude-sonnet-4.0': 'claude-sonnet-4',
-  'claude-4-sonnet': 'claude-sonnet-4',
-  'claude-3-7-sonnet': 'claude-sonnet-3-7',
-  'claude-3.7-sonnet': 'claude-sonnet-3-7',
-  'claude-sonnet-3.7': 'claude-sonnet-3-7',
-  'claude-3-5-sonnet': 'claude-sonnet-3-5',
-  'claude-3.5-sonnet': 'claude-sonnet-3-5',
-  'claude-sonnet-3.5': 'claude-sonnet-3-5',
-  'claude-haiku-4.5': 'claude-haiku-4-5',
-  'claude-4-5-haiku': 'claude-haiku-4-5',
-  'claude-4.5-haiku': 'claude-haiku-4-5',
-  'claude-3-5-haiku': 'claude-haiku-3-5',
-  'claude-3.5-haiku': 'claude-haiku-3-5',
-  'claude-haiku-3.5': 'claude-haiku-3-5',
-
   // OpenAI codex / chat aliases
   'gpt-5-codex': 'gpt-5',
   'gpt-5-chat': 'gpt-5',
@@ -341,17 +439,10 @@ const MODEL_ALIASES: Readonly<Record<string, string>> = {
   'gpt-5.3-codex': 'gpt-5.3',
   'gpt-5.4-codex': 'gpt-5.4',
 
-  // Google Gemini preview / version aliases
-  'gemini-2.5-pro-preview': 'gemini-2.5-pro',
+  // Google Gemini version aliases
   'gemini-2.5-pro-exp': 'gemini-2.5-pro',
-  'gemini-2.5-flash-preview': 'gemini-2.5-flash',
-  'gemini-2.5-flash-lite-preview': 'gemini-2.5-flash-lite',
   'gemini-3.0-pro': 'gemini-3-pro',
-  'gemini-3-pro-preview': 'gemini-3-pro',
-  'gemini-3.1-pro': 'gemini-3-pro',
-  'gemini-3.1-pro-preview': 'gemini-3-pro',
-  'gemini-3.0-flash': 'gemini-3-flash',
-  'gemini-3-flash-preview': 'gemini-3-flash'
+  'gemini-3.0-flash': 'gemini-3-flash'
 }
 
 export function normalizeModelName(raw: string): string {
@@ -387,15 +478,25 @@ export function normalizeModelName(raw: string): string {
   s = s.replace(/:[a-z0-9._-]+$/, '')
   s = s.replace(/@[a-z0-9._-]+$/, '')
 
+  // Strip effort suffixes (`-high`, `-medium`, `-low`, `-minimal`, `-xhigh`) first so `-preview-high` / `-20250514-high` still normalize.
+  s = s.replace(/-(?:minimal|low|medium|high|xhigh)$/, '')
+
   // Strip trailing Bedrock/API version & date stamps (`-v1`, `-20250514`, `-2025-08-07`, `-preview-03-25`, `-exp-03-25`).
   s = s.replace(/-v\d+$/, '')
   s = s.replace(/-(?:preview|exp)-\d{2}-\d{2}$/, '')
   s = s.replace(/-\d{4}-\d{2}-\d{2}$/, '')
   s = s.replace(/-\d{8}$/, '')
-  s = s.replace(/-(?:latest)$/, '')
+  s = s.replace(/-(?:latest|preview)$/, '')
 
-  // Strip effort suffixes (`-high`, `-medium`, `-low`, `-minimal`, `-xhigh`) when appended to a base model.
-  s = s.replace(/-(?:minimal|low|medium|high|xhigh)$/, '')
+  // Claude: `claude-3-5-sonnet` / `claude-4.5-haiku` -> `claude-sonnet-3-5`; `claude-opus-4.6` -> `claude-opus-4-6`; `-4-0` -> `-4`.
+  s = s.replace(/^claude-(\d+)(?:[.-](\d+))?-(opus|sonnet|haiku)/, (_m, major: string, minor: string | undefined, fam: string) =>
+    `claude-${fam}-${major}${minor ? `-${minor}` : ''}`
+  )
+  s = s.replace(/^claude-(opus|sonnet|haiku)-(\d+)\.(\d+)/, 'claude-$1-$2-$3')
+  s = s.replace(/^(claude-(?:opus|sonnet|haiku)-\d+)-0$/, '$1')
+
+  // Gemini / GPT hyphenated versions: `gemini-3-8-flash` -> `gemini-3.8-flash`, `gpt-5-5-pro` -> `gpt-5.5-pro`.
+  s = s.replace(/^(gemini|gpt)-(\d+)-(\d+)(?=-|$)/, '$1-$2.$3')
 
   return MODEL_ALIASES[s] ?? s
 }
@@ -492,6 +593,60 @@ export function estimateModelCost(model: string, tokens: TokenCounts): CostEstim
     canonicalModel: price.canonical,
     pricingStatus: 'priced',
     costUsd: Math.round(rawUsd * 1_000_000) / 1_000_000
+  }
+}
+
+const roundUsd = (usd: number): number => Math.round(usd * 1_000_000) / 1_000_000
+
+/**
+ * Re-prices a stored attribution against the current table (no log re-scan), so models that were
+ * `unpriced` under an older table pick up their official price. Returns null when no cost changes.
+ */
+export function repriceUsage(usage: RequestUsageAttribution): RequestUsageAttribution | null {
+  if (usage.pricingVersion === PRICING_TABLE_VERSION) return null
+  let changed = false
+  let pricedSum = 0
+  let pricedCount = 0
+  let unpricedTokens = 0
+  // Rows that now normalize to the same canonical model are merged into one.
+  const merged = new Map<string, { tokens: TokenCounts; prev: ModelUsageEntry[] }>()
+  for (const m of usage.byModel) {
+    const key = estimateModelCost(m.model, m.tokens).canonicalModel ?? m.model
+    const cur = merged.get(key)
+    if (cur) {
+      cur.tokens = addTokenCounts(cur.tokens, m.tokens)
+      cur.prev.push(m)
+    } else {
+      merged.set(key, { tokens: m.tokens, prev: [m] })
+    }
+  }
+  if (merged.size !== usage.byModel.length) changed = true
+  const byModel: ModelUsageEntry[] = Array.from(merged, ([model, { tokens, prev }]) => {
+    const est = estimateModelCost(model, tokens)
+    if (prev.length === 1 && (prev[0].costUsd !== est.costUsd || prev[0].pricingStatus !== est.pricingStatus)) changed = true
+    if (est.costUsd !== null) {
+      pricedSum += est.costUsd
+      pricedCount++
+    } else {
+      unpricedTokens += tokens.total
+    }
+    return { model, tokens, costUsd: est.costUsd, pricingStatus: est.pricingStatus }
+  }).sort((a, b) => b.tokens.total - a.tokens.total || a.model.localeCompare(b.model))
+  if (!changed) return null
+  // ponytail: a node keeps only its dominant model, so an all-unpriced node is re-priced as that model.
+  const nodes = usage.nodes?.map((n) => {
+    if (n.pricingStatus !== 'unpriced' || !n.model) return n
+    const est = estimateModelCost(n.model, n.tokens)
+    return est.costUsd === null ? n : { ...n, costUsd: est.costUsd, pricingStatus: est.pricingStatus }
+  })
+  const { hasUnpricedModels: _h, unpricedTokens: _u, ...rest } = usage
+  return {
+    ...rest,
+    byModel,
+    ...(nodes ? { nodes } : {}),
+    costUsd: usage.total.total === 0 ? 0 : pricedCount > 0 ? roundUsd(pricedSum) : null,
+    ...(unpricedTokens > 0 ? { hasUnpricedModels: true, unpricedTokens } : {}),
+    pricingVersion: PRICING_TABLE_VERSION
   }
 }
 
