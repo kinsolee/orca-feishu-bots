@@ -3,7 +3,13 @@
 import { errText, redactSecrets, unrefTimer } from '../core/utils'
 import type { BotInfoStatus } from '../types'
 import { parseRawMessageItems } from './context'
-import { ATTACHMENT_DOWNLOAD_TIMEOUT_MS, MAX_ATTACHMENT_BYTES, type AttachmentRef } from './attachments'
+import {
+  ATTACHMENT_DOWNLOAD_TIMEOUT_MS,
+  coalesceWithSignal,
+  MAX_ATTACHMENT_BYTES,
+  type AttachmentRef,
+  type CoalescedEntry
+} from './attachments'
 import { retryOutboundRequest } from './outbound-policy'
 import {
   BOT_INFO_TIMEOUT_MS,
@@ -31,7 +37,11 @@ export interface WsEndpointResult {
 }
 export interface FeishuOpenApiOptions {
   appId: string; appSecret: string; domain: string; fetchImpl?: typeof fetch; log?: (msg: string) => void
+  memberNameCacheTtlMs?: number; memberNameCacheMaxEntries?: number; now?: () => number
 }
+
+const DEFAULT_MEMBER_NAME_TTL_MS = 5 * 60_000
+const DEFAULT_MEMBER_NAME_MAX_ENTRIES = 1_000
 
 const withDeadline = (signal: AbortSignal | undefined, ms = FEISHU_HTTP_TIMEOUT_MS): AbortSignal => {
   const timeout = AbortSignal.timeout(ms)
@@ -55,11 +65,20 @@ export class FeishuOpenApiClient {
   protected readonly log: (msg: string) => void
   private tokenCache: { token: string; expiresAt: number } | null = null
   private tokenInFlight: Promise<string> | null = null
+  private readonly memberNameCacheTtlMs: number
+  private readonly memberNameCacheMaxEntries: number
+  private readonly now: () => number
+  private readonly memberNameCache = new Map<string, { name: string; expiresAt: number }>()
+  private readonly memberNameInFlight = new Map<string, CoalescedEntry<string | undefined>>()
+  private readonly messageInFlight = new Map<string, CoalescedEntry<FeishuMessageItem[]>>()
 
   constructor(opts: FeishuOpenApiOptions) {
     this.appId = opts.appId; this.appSecret = opts.appSecret
     this.domain = opts.domain.replace(/\/+$/, '')
     this.fetchImpl = opts.fetchImpl ?? fetch; this.log = opts.log ?? (() => undefined)
+    this.memberNameCacheTtlMs = opts.memberNameCacheTtlMs ?? DEFAULT_MEMBER_NAME_TTL_MS
+    this.memberNameCacheMaxEntries = opts.memberNameCacheMaxEntries ?? DEFAULT_MEMBER_NAME_MAX_ENTRIES
+    this.now = opts.now ?? Date.now
   }
 
   async fetchWsEndpoint(): Promise<WsEndpointResult> {
@@ -187,8 +206,13 @@ export class FeishuOpenApiClient {
   }
 
   async getMessage(messageId: string, signal?: AbortSignal): Promise<FeishuMessageItem[]> {
-    const data = await this.apiRequest<{ items?: unknown }>('GET', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, undefined, signal)
-    return parseRawMessageItems(data.items)
+    signal?.throwIfAborted()
+    return coalesceWithSignal(this.messageInFlight, messageId, signal, async (upstreamSignal) => {
+      const data = await this.apiRequest<{ items?: unknown }>(
+        'GET', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, undefined, upstreamSignal
+      )
+      return parseRawMessageItems(data.items)
+    })
   }
 
   async listAttachmentMessages(params: { containerId: string; thread: boolean; after: number; before: number }, signal?: AbortSignal): Promise<{ items: FeishuMessageItem[]; incomplete: boolean }> {
@@ -265,18 +289,57 @@ export class FeishuOpenApiClient {
     throw new Error('附件下载 token 刷新后仍失败')
   }
 
-  async getChatMemberName(chatId: string, openId: string, signal?: AbortSignal): Promise<string | undefined> {
-    let pageToken: string | undefined
-    for (let page = 0; page < 3; page++) {
-      const query = new URLSearchParams({ member_id_type: 'open_id', page_size: '100' })
-      if (pageToken) query.set('page_token', pageToken)
-      const data = await this.apiRequest<{ items?: Array<{ member_id?: string; name?: string }>; has_more?: boolean; page_token?: string }>('GET', `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members?${query}`, undefined, signal)
-      const member = data.items?.find((entry) => entry.member_id === openId)
-      if (typeof member?.name === 'string' && member.name.trim()) return member.name.trim()
-      if (!data.has_more || !data.page_token || data.page_token === pageToken) return undefined
-      pageToken = data.page_token
+  private getCachedMemberName(key: string): string | undefined {
+    const entry = this.memberNameCache.get(key)
+    if (!entry) return undefined
+    if (entry.expiresAt <= this.now()) {
+      this.memberNameCache.delete(key)
+      return undefined
     }
-    return undefined
+    this.memberNameCache.delete(key)
+    this.memberNameCache.set(key, entry)
+    return entry.name
+  }
+
+  private setCachedMemberName(key: string, name: string): void {
+    if (this.memberNameCacheMaxEntries <= 0 || this.memberNameCacheTtlMs <= 0) return
+    if (this.memberNameCache.has(key)) this.memberNameCache.delete(key)
+    else {
+      while (this.memberNameCache.size >= this.memberNameCacheMaxEntries) {
+        const oldest = this.memberNameCache.keys().next().value
+        if (oldest === undefined) break
+        this.memberNameCache.delete(oldest)
+      }
+    }
+    this.memberNameCache.set(key, { name, expiresAt: this.now() + this.memberNameCacheTtlMs })
+  }
+
+  async getChatMemberName(chatId: string, openId: string, signal?: AbortSignal): Promise<string | undefined> {
+    signal?.throwIfAborted()
+    const key = `${chatId}\0${openId}`
+    const cached = this.getCachedMemberName(key)
+    if (cached !== undefined) return cached
+    return coalesceWithSignal(this.memberNameInFlight, key, signal, async (upstreamSignal) => {
+      const recheck = this.getCachedMemberName(key)
+      if (recheck !== undefined) return recheck
+      let pageToken: string | undefined
+      for (let page = 0; page < 3; page++) {
+        const query = new URLSearchParams({ member_id_type: 'open_id', page_size: '100' })
+        if (pageToken) query.set('page_token', pageToken)
+        const data = await this.apiRequest<{ items?: Array<{ member_id?: string; name?: string }>; has_more?: boolean; page_token?: string }>(
+          'GET', `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members?${query}`, undefined, upstreamSignal
+        )
+        const member = data.items?.find((entry) => entry.member_id === openId)
+        const trimmed = typeof member?.name === 'string' ? member.name.trim() : ''
+        if (trimmed) {
+          this.setCachedMemberName(key, trimmed)
+          return trimmed
+        }
+        if (!data.has_more || !data.page_token || data.page_token === pageToken) return undefined
+        pageToken = data.page_token
+      }
+      return undefined
+    })
   }
 
   async sendMessage(p: { target: FeishuReceiveTarget; msgType: string; content: string; uuid: string }): Promise<FeishuReplyResult> {

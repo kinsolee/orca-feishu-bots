@@ -56,6 +56,128 @@ describe('Group member name lookup', () => {
     assert.equal(await client.getChatMemberName('oc_group', 'ou_missing'), undefined)
     assert.equal(urls.length, 5)
   })
+
+  test('caches positive hits with TTL/LRU, never caches misses/errors, and coalesces in-flight with isolated AbortSignals', async () => {
+    let nowMs = 1_000
+    let apiCalls = 0
+    let failNext = false
+    let memberName = ' Alice '
+    let releaseLookup: (() => void) | null = null
+    let lookupStarted: (() => void) | null = null
+    let upstreamAborted = 0
+
+    const client = new FeishuOpenApiClient({
+      appId: 'cli_cache',
+      appSecret: 'sec_cache',
+      domain: 'https://open.feishu.cn',
+      memberNameCacheTtlMs: 5_000,
+      memberNameCacheMaxEntries: 2,
+      now: () => nowMs,
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.includes('/tenant_access_token/internal')) {
+          return Response.json({ code: 0, tenant_access_token: 'tok', expire: 7200 })
+        }
+        apiCalls++
+        if (failNext) {
+          failNext = false
+          return Response.json({ code: 50000, msg: 'boom' }, { status: 500 })
+        }
+        if (releaseLookup) {
+          lookupStarted?.()
+          lookupStarted = null
+          await new Promise<void>((resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              upstreamAborted++
+              reject(new DOMException('Aborted', 'AbortError'))
+            }, { once: true })
+            const prev = releaseLookup!
+            releaseLookup = () => {
+              prev()
+              resolve()
+            }
+          })
+        }
+        const q = url.includes('oc_lru') ? new URL(url).searchParams.get('page_token') : null
+        void q
+        if (url.includes('/chats/oc_miss/')) {
+          return Response.json({ code: 0, data: { items: [], has_more: false } })
+        }
+        const match = url.match(/\/chats\/([^/]+)\/members/)
+        const chatId = match?.[1] ?? 'oc_group'
+        const idForChat = chatId === 'oc_u1' ? 'ou_1' : chatId === 'oc_u2' ? 'ou_2' : chatId === 'oc_u3' ? 'ou_3' : 'ou_1'
+        return Response.json({
+          code: 0,
+          data: { items: [{ member_id: idForChat, name: memberName }], has_more: false }
+        })
+      }) as typeof fetch
+    })
+
+    // Misses and errors are never cached.
+    assert.equal(await client.getChatMemberName('oc_miss', 'ou_x'), undefined)
+    assert.equal(apiCalls, 1)
+    assert.equal(await client.getChatMemberName('oc_miss', 'ou_x'), undefined)
+    assert.equal(apiCalls, 2)
+
+    failNext = true
+    await assert.rejects(() => client.getChatMemberName('oc_u1', 'ou_1'))
+    assert.equal(apiCalls, 3)
+
+    // Positive hit is cached until TTL expires.
+    assert.equal(await client.getChatMemberName('oc_u1', 'ou_1'), 'Alice')
+    assert.equal(apiCalls, 4)
+    assert.equal(await client.getChatMemberName('oc_u1', 'ou_1'), 'Alice')
+    assert.equal(apiCalls, 4)
+
+    // LRU eviction with maxEntries=2: populate ou_2, touch ou_1, then insert ou_3 -> ou_2 evicted, ou_1 kept.
+    memberName = 'Bob'
+    assert.equal(await client.getChatMemberName('oc_u2', 'ou_2'), 'Bob')
+    assert.equal(apiCalls, 5)
+    assert.equal(await client.getChatMemberName('oc_u1', 'ou_1'), 'Alice') // refresh ou_1 recency
+    assert.equal(apiCalls, 5)
+    memberName = 'Carol'
+    assert.equal(await client.getChatMemberName('oc_u3', 'ou_3'), 'Carol')
+    assert.equal(apiCalls, 6)
+    assert.equal(await client.getChatMemberName('oc_u1', 'ou_1'), 'Alice') // still cached
+    assert.equal(apiCalls, 6)
+    assert.equal(await client.getChatMemberName('oc_u2', 'ou_2'), 'Carol') // evicted -> re-fetched
+    assert.equal(apiCalls, 7)
+
+    // TTL expiration triggers fresh lookup.
+    nowMs += 5_001
+    memberName = 'Alice2'
+    assert.equal(await client.getChatMemberName('oc_u1', 'ou_1'), 'Alice2')
+    assert.equal(apiCalls, 8)
+
+    // In-flight coalescing with isolated per-caller AbortSignal.
+    nowMs += 10_000
+    memberName = 'Alice3'
+    releaseLookup = () => undefined
+    const started1 = new Promise<void>((r) => { lookupStarted = r })
+    const c1 = new AbortController()
+    const c2 = new AbortController()
+    const p1 = client.getChatMemberName('oc_u1', 'ou_1', c1.signal)
+    const p2 = client.getChatMemberName('oc_u1', 'ou_1', c2.signal)
+    await started1
+    c1.abort()
+    await assert.rejects(() => p1)
+    assert.equal(upstreamAborted, 0)
+    releaseLookup!()
+    releaseLookup = null
+    assert.equal(await p2, 'Alice3')
+    assert.equal(apiCalls, 9)
+
+    // Aborting the sole/all callers aborts upstream.
+    nowMs += 10_000
+    releaseLookup = () => undefined
+    const started2 = new Promise<void>((r) => { lookupStarted = r })
+    const cAll = new AbortController()
+    const pAll = client.getChatMemberName('oc_u1', 'ou_1', cAll.signal)
+    await started2
+    cAll.abort()
+    await assert.rejects(() => pAll)
+    assert.equal(upstreamAborted, 1)
+  })
 })
 
 // Minimal RFC 6455 binary WebSocket frame encoder/decoder for loopback WS reconnect tests.
@@ -554,6 +676,129 @@ describe('cards, message parsing, and context isolation', () => {
     assert.ok(timedOutCtx.quoted?.includes('超时'))
     assert.ok(timedOutCtx.forwarded?.includes('超时'))
     assert.equal(CONTEXT_LIMITS.timeoutMs, 8000)
+  })
+
+  test('keeps renderQuotedTranscript and renderForwardTranscript strictly sequential for deterministic SharedBudget & SenderLabeler', async () => {
+    const order: string[] = []
+    const seqMsg: FeishuIncomingMessage = {
+      messageId: 'om_seq_fwd',
+      chatId: 'oc_1',
+      chatType: 'p2p',
+      parentId: 'om_seq_parent',
+      senderOpenId: 'ou_owner',
+      senderType: 'user',
+      messageType: 'merge_forward',
+      rawContent: '{}',
+      text: '[合并转发聊天记录]',
+      mentions: [],
+      createTimeMs: 400
+    }
+    const ctx = await buildMessageContext({
+      client: {
+        getMessage: async (id) => {
+          order.push(`start:${id}`)
+          if (id === 'om_seq_parent') {
+            await new Promise((r) => setTimeout(r, 15))
+            order.push(`end:${id}`)
+            return [{
+              messageId: 'om_seq_parent',
+              msgType: 'text',
+              content: '{"text":"quoted msg"}',
+              createTimeMs: 100,
+              senderId: 'ou_q',
+              senderType: 'user'
+            }]
+          }
+          order.push(`end:${id}`)
+          return [{
+            messageId: 'om_seq_child',
+            msgType: 'text',
+            content: '{"text":"fwd msg"}',
+            createTimeMs: 200,
+            senderId: 'ou_f',
+            senderType: 'user',
+            upperMessageId: 'om_seq_fwd'
+          }]
+        }
+      },
+      msg: seqMsg,
+      ownerOpenId: 'ou_owner'
+    })
+    assert.deepEqual(order, ['start:om_seq_parent', 'end:om_seq_parent', 'start:om_seq_fwd', 'end:om_seq_fwd'])
+    assert.ok(ctx.quoted?.includes('User 1: quoted msg'))
+    assert.ok(ctx.forwarded?.includes('User 2: fwd msg'))
+  })
+
+  test('FeishuOpenApiClient.getMessage coalesces in-flight with isolated AbortSignal and never caches recalled messages across turns', async () => {
+    let messageCalls = 0
+    let deleted = false
+    let releaseFetch: (() => void) | null = null
+    let fetchStarted: (() => void) | null = null
+    let upstreamAborted = 0
+
+    const client = new FeishuOpenApiClient({
+      appId: 'cli_msg',
+      appSecret: 'sec_msg',
+      domain: 'https://open.feishu.cn',
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.includes('/tenant_access_token/internal')) {
+          return Response.json({ code: 0, tenant_access_token: 'tok', expire: 7200 })
+        }
+        messageCalls++
+        if (releaseFetch) {
+          fetchStarted?.()
+          fetchStarted = null
+          await new Promise<void>((resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              upstreamAborted++
+              reject(new DOMException('Aborted', 'AbortError'))
+            }, { once: true })
+            const prev = releaseFetch!
+            releaseFetch = () => {
+              prev()
+              resolve()
+            }
+          })
+        }
+        return Response.json({
+          code: 0,
+          data: {
+            items: [{
+              message_id: 'om_parent',
+              msg_type: 'text',
+              create_time: '100',
+              deleted,
+              sender: { id: 'ou_s', sender_type: 'user' },
+              body: { content: '{"text":"secret"}' }
+            }]
+          }
+        })
+      }) as typeof fetch
+    })
+
+    // Concurrent calls share 1 HTTP request; aborting caller 1 does not abort caller 2.
+    releaseFetch = () => undefined
+    const started = new Promise<void>((r) => { fetchStarted = r })
+    const c1 = new AbortController()
+    const c2 = new AbortController()
+    const p1 = client.getMessage('om_parent', c1.signal)
+    const p2 = client.getMessage('om_parent', c2.signal)
+    await started
+    c1.abort()
+    await assert.rejects(() => p1)
+    assert.equal(upstreamAborted, 0)
+    releaseFetch!()
+    releaseFetch = null
+    const items = await p2
+    assert.equal(items[0]?.deleted, undefined)
+    assert.equal(messageCalls, 1)
+
+    // Subsequent turn sees recalled state immediately (not cached across turns).
+    deleted = true
+    const recalled = await client.getMessage('om_parent')
+    assert.equal(recalled[0]?.deleted, true)
+    assert.equal(messageCalls, 2)
   })
 
   test('parseFeishuReceiveEvent ignores non-message events', () => {

@@ -1,6 +1,6 @@
 import { assert, describe, test } from 'orca/testing'
 import { attachmentLabel, attachmentManifest, asksAboutAttachments, collectAttachments, extractAttachments, MAX_ATTACHMENT_BYTES, normalizeAttachmentLookback, sanitizeAttachmentName } from './attachments'
-import { describeMessageContent } from './context'
+import { buildMessageContext, describeMessageContent } from './context'
 import { FeishuOpenApiClient } from './openapi'
 import type { FeishuClient, FeishuIncomingMessage, FeishuMessageItem } from './types'
 
@@ -274,5 +274,62 @@ describe('Attachment OpenAPI', () => {
       controller.close()
     } })))
     await assert.rejects(() => oversized.downloadAttachment(resource))
+  })
+
+  test('shares getMessage(parentId) across same-turn context + attachment resolution with isolated AbortSignal and no cross-turn recall cache', async () => {
+    let parentReads = 0
+    let deleted = false
+    let releaseRead: (() => void) | null = null
+    const client = collector([])
+    client.getMessage = async (id, signal) => {
+      parentReads++
+      if (releaseRead) {
+        await new Promise<void>((resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+          const prev = releaseRead!
+          releaseRead = () => { prev(); resolve() }
+        })
+      }
+      return [{
+        messageId: id,
+        createTimeMs: 890_000,
+        senderId: 'other',
+        senderType: 'user',
+        deleted: deleted || undefined,
+        msgType: 'file',
+        content: JSON.stringify({ file_key: 'fk_shared', file_name: 'shared.pdf' })
+      }]
+    }
+
+    // 1. Same-turn sequential: buildMessageContext -> collectAttachments uses 1 getMessage call.
+    const msgSeq = message({ parentId: 'om_parent' })
+    const ctxSeq = await buildMessageContext({ client, msg: msgSeq, ownerOpenId: 'owner' })
+    const attSeq = await collectAttachments({ msg: msgSeq, client, owner: true })
+    assert.ok(ctxSeq.quoted?.includes('[shared.pdf]'))
+    assert.deepEqual(attSeq.refs.map((r) => r.key), ['fk_shared'])
+    assert.equal(parentReads, 1)
+
+    // 2. Same-turn concurrent with isolated AbortSignal: context timeout does not abort attachment fetch.
+    const msgConc = message({ messageId: 'current_2', parentId: 'om_parent' })
+    releaseRead = () => undefined
+    const ctxPromise = buildMessageContext({ client, msg: msgConc, ownerOpenId: 'owner', timeoutMs: 20 })
+    const attPromise = collectAttachments({ msg: msgConc, client, owner: true })
+    const ctxTimedOut = await ctxPromise
+    assert.ok(ctxTimedOut.quoted?.includes('超时'))
+    releaseRead!()
+    releaseRead = null
+    const attConc = await attPromise
+    assert.deepEqual(attConc.refs.map((r) => r.key), ['fk_shared'])
+    assert.equal(parentReads, 2)
+
+    // 3. Cross-turn recall safety: new msg object fetches fresh and sees deleted: true.
+    deleted = true
+    const msgNext = message({ messageId: 'current_3', parentId: 'om_parent' })
+    const ctxNext = await buildMessageContext({ client, msg: msgNext, ownerOpenId: 'owner' })
+    const attNext = await collectAttachments({ msg: msgNext, client, owner: true })
+    assert.ok(ctxNext.quoted?.includes('[消息已撤回]'))
+    assert.equal(attNext.refs.length, 0)
+    assert.equal(attNext.incomplete, true)
+    assert.equal(parentReads, 3)
   })
 })
