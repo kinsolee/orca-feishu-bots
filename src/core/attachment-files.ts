@@ -26,6 +26,8 @@ export async function cleanupAttachments(root = attachmentRoot(), now = Date.now
   }
 }
 
+const ATTACHMENT_DOWNLOAD_CONCURRENCY = 4
+
 export async function downloadAttachments(input: {
   requestId: string; refs: AttachmentRef[]; client: FeishuClient; root?: string; authorize?: () => boolean; signal?: AbortSignal; log?: (message: string) => void
 }): Promise<{ attachments: DownloadedAttachment[]; failed: FailedAttachment[] }> {
@@ -33,31 +35,50 @@ export async function downloadAttachments(input: {
   if (input.refs.length > MAX_ATTACHMENTS) throw new Error('每个请求最多 20 个附件')
   if (!input.client.downloadAttachment) throw new Error('附件下载不可用')
   const root = input.root ?? attachmentRoot(), directory = join(root, input.requestId)
-  const signal = input.signal ?? AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS)
+  const outerSignal = input.signal ?? AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS)
+  const batchAbort = new AbortController()
+  const signal = AbortSignal.any([outerSignal, batchAbort.signal])
   const ensureAuthorized = () => {
     if (input.authorize && !input.authorize()) throw new Error('附件请求授权已失效')
   }
   ensureAuthorized()
   await privateDirectory(root)
   await privateDirectory(directory)
-  const paths: string[] = [], attachments: DownloadedAttachment[] = [], failed: FailedAttachment[] = []
-  try {
-    for (const [index, ref] of input.refs.entries()) {
-      ensureAuthorized()
+  const paths: string[] = []
+  type SlotResult = { attachment?: DownloadedAttachment; failed?: FailedAttachment }
+  const slots = new Array<SlotResult | undefined>(input.refs.length)
+  let nextIndex = 0
+  let fatalError: unknown
+  let hasFatal = false
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (hasFatal) return
+      const index = nextIndex++
+      if (index >= input.refs.length) return
+      const ref = input.refs[index]
+      try {
+        ensureAuthorized()
+      } catch (err) {
+        if (!hasFatal) {
+          hasFatal = true
+          fatalError = err
+          batchAbort.abort(err)
+        }
+        return
+      }
       const name = ref.type === 'audio' ? `${sanitizeAttachmentName(ref.name || 'audio').replace(/\.[^.]*$/, '')}.opus` : sanitizeAttachmentName(ref.name || `${ref.type}.${ref.type === 'image' ? 'jpg' : ref.type === 'media' ? 'mp4' : 'bin'}`)
       const identity = createHash('sha256').update(JSON.stringify([ref.messageId, ref.key, ref.resourceType, ref.type])).digest('hex')
       const path = join(directory, `${identity}-${name}`)
       const temporary = join(directory, `${randomUUID()}.part`)
       try {
         if (ref.size !== undefined && ref.size > MAX_ATTACHMENT_BYTES) throw new Error('附件超过 100MB 上限')
-        await privateDirectory(root)
-        await privateDirectory(directory)
         try {
           const cached = await lstat(path)
           if (!cached.isFile() || cached.isSymbolicLink()) throw new Error('附件缓存必须是本机真实文件')
           if (cached.size > 0 && cached.size <= MAX_ATTACHMENT_BYTES && (ref.size === undefined || ref.size === cached.size)) {
             await chmod(path, 0o600)
-            attachments.push({ path, name, size: cached.size, type: ref.type })
+            slots[index] = { attachment: { path, name, size: cached.size, type: ref.type } }
             continue
           }
         } catch (error) { if ((error as { code?: string }).code !== 'ENOENT') throw error }
@@ -67,26 +88,46 @@ export async function downloadAttachments(input: {
         if (!bytes.byteLength) throw new Error('附件下载无内容')
         ensureAuthorized()
         signal.throwIfAborted()
-        await privateDirectory(root)
-        await privateDirectory(directory)
         await writeFile(temporary, bytes, { mode: 0o600, flag: 'wx' })
         ensureAuthorized()
         signal.throwIfAborted()
         await rename(temporary, path)
         paths.push(path)
-        attachments.push({ path, name, size: bytes.byteLength, type: ref.type })
+        slots[index] = { attachment: { path, name, size: bytes.byteLength, type: ref.type } }
       } catch (error) {
-        ensureAuthorized()
+        try {
+          ensureAuthorized()
+        } catch (authError) {
+          if (!hasFatal) {
+            hasFatal = true
+            fatalError = authError
+            batchAbort.abort(authError)
+          }
+          return
+        }
+        if (hasFatal) return
         const details = error as { message?: string; name?: string; code?: string; feishuCode?: number; feishuStatus?: number }
-        const code = details.message?.includes('100MB') ? 'too_large' : signal.aborted || details.name === 'TimeoutError' || details.name === 'AbortError' ? 'timeout' : details.message === '附件下载无内容' ? 'empty' : details.feishuStatus === 403 || details.feishuCode === 230027 || details.feishuCode === 99991672 ? 'forbidden' : 'unavailable'
+        const code = details.message?.includes('100MB') ? 'too_large' : outerSignal.aborted || details.name === 'TimeoutError' || details.name === 'AbortError' ? 'timeout' : details.message === '附件下载无内容' ? 'empty' : details.feishuStatus === 403 || details.feishuCode === 230027 || details.feishuCode === 99991672 ? 'forbidden' : 'unavailable'
         const reasons = { too_large: '附件超过 100MB 上限', timeout: '本次附件下载总时限已到，请重试；已完成的文件会复用', empty: '附件响应为空', forbidden: '没有读取该附件的权限', unavailable: '附件下载失败，请检查网络、资源和本机目录' }
         const status = typeof details.feishuStatus === 'number' ? ` HTTP=${details.feishuStatus}` : ''
         const apiCode = typeof details.feishuCode === 'number' ? ` feishuCode=${details.feishuCode}` : ''
-        failed.push({ name, type: ref.type, code, reason: reasons[code] + status + apiCode })
+        slots[index] = { failed: { name, type: ref.type, code, reason: reasons[code] + status + apiCode } }
         input.log?.(`attachment download failed for ${input.requestId} item=${index + 1} code=${code}${status}${apiCode}`)
       } finally { await rm(temporary, { force: true }) }
     }
+  }
+
+  try {
+    const workerCount = Math.min(ATTACHMENT_DOWNLOAD_CONCURRENCY, input.refs.length)
+    await Promise.all(Array.from({ length: workerCount }, () => worker()))
     ensureAuthorized()
+    if (hasFatal) throw fatalError
+    const attachments: DownloadedAttachment[] = []
+    const failed: FailedAttachment[] = []
+    for (const slot of slots) {
+      if (slot?.attachment) attachments.push(slot.attachment)
+      else if (slot?.failed) failed.push(slot.failed)
+    }
     return { attachments, failed }
   } catch (error) {
     await Promise.all(paths.map((path) => rm(path, { force: true })))

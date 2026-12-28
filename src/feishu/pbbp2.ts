@@ -273,8 +273,12 @@ export class FrameFragmentAssembler {
 
     let entry = this.partials.get(messageId)
     if (!entry || entry.parts.length !== sum) {
-      if (!entry && this.partials.size >= MAX_FRAGMENT_PARTIALS) {
-        return null
+      if (!entry) {
+        while (this.partials.size >= MAX_FRAGMENT_PARTIALS) {
+          const oldestKey = this.partials.keys().next().value
+          if (oldestKey === undefined) break
+          this.partials.delete(oldestKey)
+        }
       }
       entry = { parts: new Array<Uint8Array | null>(sum).fill(null), totalBytes: 0, updatedAt: now }
       this.partials.set(messageId, entry)
@@ -290,6 +294,8 @@ export class FrameFragmentAssembler {
     entry.updatedAt = now
     entry.totalBytes = nextTotalBytes
     entry.parts[seq] = chunk
+    this.partials.delete(messageId)
+    this.partials.set(messageId, entry)
 
     if (entry.parts.some((p) => p === null)) return null
 

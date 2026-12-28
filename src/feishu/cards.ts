@@ -16,11 +16,30 @@ export const CARD_TEXT_LIMITS = {
   error: 2000
 } as const
 
-/** Truncates by Unicode code points so CJK/emoji never split mid-surrogate. */
+/** Zero-allocation Unicode code-point count matching `Array.from(text).length`. */
+export function runeLength(text: string): number {
+  let count = 0
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i)!
+    count++
+    i += cp > 0xffff ? 2 : 1
+  }
+  return count
+}
+
+/** Truncates by Unicode code points in O(maxRunes) with zero array allocation. */
 export function truncateRunes(text: string, maxRunes: number): string {
-  const runes = Array.from(text)
-  if (runes.length <= maxRunes) return text
-  return `${runes.slice(0, Math.max(0, maxRunes - 1)).join('')}…`
+  if (!(maxRunes > 0)) return text.length === 0 && maxRunes === 0 ? '' : '…'
+  if (text.length <= maxRunes) return text
+  const keep = maxRunes - 1
+  let count = 0
+  let cutIdx = 0
+  for (const ch of text) {
+    if (count < keep) cutIdx += ch.length
+    count++
+    if (count > maxRunes) return `${text.slice(0, cutIdx)}…`
+  }
+  return text
 }
 
 /** Zero-allocation UTF-8 byte length calculation via codePointAt. */

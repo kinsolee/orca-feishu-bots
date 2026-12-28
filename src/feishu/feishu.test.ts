@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { createServer, type HttpUpgradeSocket } from 'node:http'
 import { gunzipSync } from 'node:zlib'
 import { assert, describe, test } from 'orca/testing'
-import { buildChatAppLink, buildNotifyCard, buildStageCard, jsonByteLength, MAX_CARD_BYTES } from './cards'
+import { buildChatAppLink, buildNotifyCard, buildStageCard, jsonByteLength, MAX_CARD_BYTES, runeLength, truncateRunes } from './cards'
 import {
   BARE_FORWARD_TASK,
   buildMessageContext,
@@ -147,6 +147,32 @@ describe('pbbp2 frame codec & fragment reassembly', () => {
     }
     assert.ok(asm.partialCount <= MAX_FRAGMENT_PARTIALS)
   })
+
+  test('evicts least-recently-updated partial frame when at capacity instead of dropping new frames', () => {
+    const asm = new FrameFragmentAssembler(10_000)
+    const enc = new TextEncoder()
+    for (let i = 0; i < MAX_FRAGMENT_PARTIALS; i++) {
+      assert.equal(asm.push(`orphan_${i}`, 2, 0, enc.encode('part0-'), 1000 + i), null)
+    }
+    assert.equal(asm.partialCount, MAX_FRAGMENT_PARTIALS)
+
+    // Touch orphan_0 so orphan_1 becomes the least-recently-updated partial.
+    assert.equal(asm.push('orphan_0', 3, 0, enc.encode('keep-'), 2000), null)
+
+    // New multi-part frame must evict orphan_1 (not be dropped) and reassemble cleanly.
+    assert.equal(asm.push('valid_new', 2, 0, enc.encode('hello '), 2001), null)
+    const full = asm.push('valid_new', 2, 1, enc.encode('world'), 2002)
+    assert.ok(full)
+    assert.equal(new TextDecoder().decode(full), 'hello world')
+    assert.equal(asm.partialCount, MAX_FRAGMENT_PARTIALS - 1)
+
+    // orphan_1 was evicted, while orphan_0 remained buffered.
+    assert.equal(asm.push('orphan_1', 2, 1, enc.encode('late'), 2003), null)
+    assert.equal(asm.push('orphan_0', 3, 1, enc.encode('mid-'), 2004), null)
+    const kept = asm.push('orphan_0', 3, 2, enc.encode('end'), 2005)
+    assert.ok(kept)
+    assert.equal(new TextDecoder().decode(kept), 'keep-mid-end')
+  })
 })
 
 describe('FeishuWsClient long connection, ACK & reconnect', () => {
@@ -261,6 +287,153 @@ describe('FeishuWsClient long connection, ACK & reconnect', () => {
         await new Promise((r) => setTimeout(r, 25))
       }
       assert.ok(connections >= 2, `expected reconnect (>=2 connections), got ${connections}`)
+    } finally {
+      await client.stop()
+      for (const s of sockets) s.destroy()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
+  test('times out hung WS handshake and triggers reconnect instead of staying stuck in connecting', async () => {
+    const blackholeSockets: HttpUpgradeSocket[] = []
+    let upgradeAccepts = 0
+    let endpointCalls = 0
+    const server = createServer((_req, res) => {
+      res.statusCode = 404
+      res.end()
+    })
+    server.on('upgrade', (_req, socket) => {
+      // Accept the TCP/HTTP upgrade request and silently hang without sending 101 Switching Protocols.
+      upgradeAccepts++
+      blackholeSockets.push(socket)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address() as { port: number }
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws?service_id=9`
+    const states: string[] = []
+
+    const client = new FeishuWsClient({
+      appId: 'cli_hang',
+      appSecret: 'sec_hang',
+      domain: 'https://open.feishu.cn',
+      handshakeTimeoutMs: 60,
+      minBackoffMs: 20,
+      maxBackoffMs: 40,
+      jitterMaxMs: 5,
+      random: () => 0,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/callback/ws/endpoint')) {
+          endpointCalls++
+          return new Response(JSON.stringify({ code: 0, data: { URL: wsUrl, ClientConfig: { PingInterval: 60 } } }))
+        }
+        if (url.includes('/tenant_access_token/internal')) {
+          return new Response(JSON.stringify({ code: 0, tenant_access_token: 't-token', expire: 7200 }))
+        }
+        return new Response(JSON.stringify({ code: 0, bot: { open_id: 'ou_bot_hang', app_name: 'HangBot' } }))
+      }) as typeof fetch
+    })
+
+    try {
+      await client.start(async () => undefined, (snap) => {
+        states.push(`${snap.state}:${snap.error ?? ''}`)
+      })
+      for (let i = 0; i < 40 && endpointCalls < 2; i++) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      assert.ok(endpointCalls >= 2, `expected reconnect attempts (>=2), got ${endpointCalls}`)
+      assert.ok(upgradeAccepts >= 2, `expected >=2 upgrade attempts, got ${upgradeAccepts}`)
+      assert.ok(states.some((s) => s.startsWith('error:') && s.includes('handshake timed out')))
+    } finally {
+      await client.stop()
+      for (const s of blackholeSockets) s.destroy()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
+  test('detects half-open socket on missed pongs and stays healthy when pongs arrive', async () => {
+    let connections = 0
+    let respondPong = false
+    const sockets: HttpUpgradeSocket[] = []
+
+    const server = createServer((_req, res) => {
+      res.statusCode = 404
+      res.end()
+    })
+    server.on('upgrade', (req, socket) => {
+      connections++
+      sockets.push(socket)
+      const key = String(req.headers['sec-websocket-key'] ?? '')
+      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+      socket.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+      )
+      socket.on('data', (chunk) => {
+        const parsed = decodeClientWsFrame(chunk)
+        if (!parsed || parsed.opcode !== 2) return
+        const frame = unmarshalPbbp2Frame(parsed.payload)
+        if (!frame || frame.method !== FRAME_METHOD_CONTROL) return
+        if (getFrameHeader(frame, 'type') === 'ping' && respondPong) {
+          const pongFrame = marshalPbbp2Frame({
+            seqId: 0n,
+            logId: 0n,
+            service: frame.service,
+            method: FRAME_METHOD_CONTROL,
+            headers: [{ key: 'type', value: 'pong' }],
+            payloadEncoding: '',
+            payloadType: '',
+            logIdNew: ''
+          })
+          socket.write(encodeWsBinary(pongFrame))
+        }
+      })
+    })
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address() as { port: number }
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws?service_id=8`
+
+    const fakeFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/callback/ws/endpoint')) {
+        return new Response(JSON.stringify({ code: 0, data: { URL: wsUrl, ClientConfig: { PingInterval: 0.05 } } }))
+      }
+      if (url.includes('/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 't-token', expire: 7200 }))
+      }
+      return new Response(JSON.stringify({ code: 0, bot: { open_id: 'ou_bot_pong', app_name: 'PongBot' } }))
+    }) as typeof fetch
+
+    const client = new FeishuWsClient({
+      appId: 'cli_pong',
+      appSecret: 'sec_pong',
+      domain: 'https://open.feishu.cn',
+      fetchImpl: fakeFetch,
+      minBackoffMs: 20,
+      maxBackoffMs: 40,
+      jitterMaxMs: 5,
+      random: () => 0,
+      pongTimeoutMs: 100
+    })
+
+    try {
+      await client.start(async () => undefined)
+      // 0 pongs -> watchdog closes silent half-open connection and reconnects.
+      for (let i = 0; i < 40 && connections < 2; i++) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.ok(connections >= 2, `expected half-open watchdog reconnect (>=2), got ${connections}`)
+
+      // Enable pong replies -> connection stabilizes with zero further reconnects.
+      respondPong = true
+      for (let i = 0; i < 40 && client.getStatus().state !== 'connected'; i++) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      assert.equal(client.getStatus().state, 'connected')
+      const stableConns = connections
+      await new Promise((r) => setTimeout(r, 220))
+      assert.equal(connections, stableConns)
+      assert.equal(client.getStatus().state, 'connected')
     } finally {
       await client.stop()
       for (const s of sockets) s.destroy()
@@ -452,6 +625,18 @@ describe('cards, message parsing, and context isolation', () => {
     )
     const notify = buildNotifyCard({ botName: 'Coder', notifyId: 'ntf_1', text: huge })
     assert.ok(jsonByteLength(notify) <= MAX_CARD_BYTES)
+  })
+
+  test('truncateRunes and runeLength match full code-point semantics without splitting surrogate pairs', () => {
+    const samples = ['', 'a', 'abc', '🚀', '🚀a', '中文🚀测试abc🎉xyz', '🙂'.repeat(50)]
+    for (const sample of samples) {
+      const runes = Array.from(sample)
+      assert.equal(runeLength(sample), runes.length)
+      for (const maxRunes of [0, 1, 2, 5, runes.length, runes.length + 10]) {
+        const expected = runes.length <= maxRunes ? sample : `${runes.slice(0, Math.max(0, maxRunes - 1)).join('')}…`
+        assert.equal(truncateRunes(sample, maxRunes), expected)
+      }
+    }
   })
 
   test('expands quoted & nested merge_forward with cycle detection, sender anonymization, fence neutralization, and timeout degradation', async () => {
