@@ -70,6 +70,7 @@ export interface BotCoreFields {
   groupAccess?: Record<string, GroupAccess>
   memberRejectionText?: string
   enableOutboundMessages?: boolean
+  enableNeedsYou?: boolean
   enableAttachments?: boolean
   attachmentLookbackMinutes?: number
   allowedFileRoots?: string[]
@@ -81,6 +82,7 @@ export interface BotCoreFields {
 
 /** Persisted per-bot profile stored in `storage:own`. App Secret is stored separately in `secrets:own`. */
 export interface BotProfile extends BotCoreFields {
+  needsYouSince?: number
   id: string
   createdAt: number
   updatedAt: number

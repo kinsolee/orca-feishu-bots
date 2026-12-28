@@ -88,6 +88,7 @@ export const EMPTY_EDIT_DRAFT: EditBotDraft = {
   ...EMPTY_ADD_DRAFT,
   clearWebhook: false, fastWebhookUrl: '', clearFastWebhook: false, botRoutes: '', clearBotRoutes: false, allowedChatIds: '',
   enableOutboundMessages: false, allowedFileRoots: [],
+  enableNeedsYou: false,
   enableAttachments: false, attachmentLookbackMinutes: 10,
   enableMemberAccess: false, groupAccess: {}, memberRejectionText: '',
   allowGroupPrefixWithoutMention: false, groupReplyMode: 'in-place', sessionMode: DEFAULT_SESSION_MODE, autoConnect: true
@@ -161,6 +162,7 @@ const buildEditDraftFromBot = (bot: BotProfileSnapshot): EditBotDraft => ({
   enableMemberAccess: bot.enableMemberAccess === true,
   groupAccess: structuredClone(bot.groupAccess ?? {}), memberRejectionText: bot.memberRejectionText ?? '',
   enableOutboundMessages: bot.enableOutboundMessages === true, allowedFileRoots: [...(bot.allowedFileRoots ?? [])],
+  enableNeedsYou: bot.enableNeedsYou === true,
   enableAttachments: bot.enableAttachments === true, attachmentLookbackMinutes: bot.attachmentLookbackMinutes ?? 10,
   allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention,
   groupReplyMode: bot.groupReplyMode,
@@ -807,6 +809,7 @@ export async function submitUpdateBot(botId: string): Promise<void> {
         ...(d.clearBotRoutes ? { botRoutes: '' } : d.botRoutes.trim() ? { botRoutes: d.botRoutes.trim() } : {}),
         allowedChatIds: d.allowedChatIds, allowGroupPrefixWithoutMention: d.allowGroupPrefixWithoutMention,
         enableOutboundMessages: d.enableOutboundMessages === true, allowedFileRoots: d.allowedFileRoots ?? [],
+        enableNeedsYou: d.enableNeedsYou === true,
         enableAttachments: d.enableAttachments === true, attachmentLookbackMinutes: d.attachmentLookbackMinutes ?? 10,
         enableMemberAccess: d.enableMemberAccess === true, groupAccess: d.groupAccess ?? {}, memberRejectionText: d.memberRejectionText ?? '',
         groupReplyMode: d.groupReplyMode, sessionMode: d.sessionMode ?? DEFAULT_SESSION_MODE, autoConnect: d.autoConnect

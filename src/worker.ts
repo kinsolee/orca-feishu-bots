@@ -12,6 +12,7 @@ import {
   UNRESOLVED_PLUGIN_DIR,
   type PluginDirInfo
 } from './core/setup-guide'
+import { localItems } from './core/needs-you-items'
 import { BridgeStore, toStrictJson, type KeyValueStorage } from './core/store'
 import { UsageTracker } from './core/usage-tracker'
 import { errText, unrefTimer } from './core/utils'
@@ -135,6 +136,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         : new UsageTracker({ now, log })
 
   const manager = new BotManager({
+    questions: process.env.ORCA_FEISHU_BOTS_RUNTIME === 'none' ? undefined : { reader: localItems(), storage,
+      dispatcher: testOverrides?.dispatcher ?? new OrcaWebhookDispatcher({ retryDelaysMs: [0] }) },
     store, secrets: orca.secrets, dispatcher, getSettings: () => settings,
     clientFactory: testOverrides?.clientFactory, discoverLocalOrcaBots: testOverrides?.discoverLocalOrcaBots,
     usageTracker,

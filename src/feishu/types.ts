@@ -66,7 +66,7 @@ export type FeishuMessageHandler = (
 export type FeishuStatusHandler = (status: BotConnectionSnapshot) => void
 
 export interface FeishuClient {
-  start(onMessage: FeishuMessageHandler, onStatus?: FeishuStatusHandler): Promise<void>
+  start(onMessage: FeishuMessageHandler, onStatus?: FeishuStatusHandler, onQuestion?: import('./needs-you').QuestionHandler): Promise<void>
   stop(): Promise<void>
   getStatus(): BotConnectionSnapshot
   refreshBotInfo(options?: { force?: boolean }): Promise<FeishuBotInfo>
@@ -78,7 +78,7 @@ export interface FeishuClient {
     replyInThread: boolean
     uuid?: string
   }): Promise<FeishuReplyResult>
-  patchCard(messageId: string, card: Record<string, unknown>): Promise<void>
+  patchCard(messageId: string, card: Record<string, unknown>, check?: () => void): Promise<void>
   replyText(params: {
     messageId: string
     text: string
@@ -89,7 +89,7 @@ export interface FeishuClient {
     target: FeishuReceiveTarget
     card: Record<string, unknown>
     uuid?: string
-  }): Promise<{ messageId: string }>
+  }, check?: () => void): Promise<{ messageId: string }>
   getMessage(messageId: string, signal?: AbortSignal): Promise<FeishuMessageItem[]>
   listAttachmentMessages?(params: { containerId: string; thread: boolean; after: number; before: number }, signal?: AbortSignal): Promise<{ items: FeishuMessageItem[]; incomplete: boolean }>
   downloadAttachment?(ref: AttachmentRef, signal?: AbortSignal): Promise<Uint8Array>
