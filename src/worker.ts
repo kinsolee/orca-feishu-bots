@@ -84,17 +84,82 @@ const resolveMcpBridgeTargetPath = (): string | null => {
   return defaultStableMcpBridgePath()
 }
 
+function cloneJsonProperty(value: unknown, key: string): unknown {
+  if (value === null) return null
+  let v: unknown = value
+  if (typeof v === 'object') {
+    const toJson = (v as { toJSON?: unknown }).toJSON
+    if (typeof toJson === 'function') {
+      v = (toJson as (k: string) => unknown).call(v, key)
+      if (v === null) return null
+    }
+  }
+  const t = typeof v
+  if (t === 'string' || t === 'boolean') return v
+  if (t === 'number') return Number.isFinite(v as number) ? ((v as number) === 0 ? 0 : v) : null
+  if (t === 'undefined' || t === 'function' || t === 'symbol') return undefined
+  if (t === 'bigint') throw new TypeError('Do not know how to serialize a BigInt')
+
+  if (v instanceof Number) {
+    const n = v.valueOf()
+    return Number.isFinite(n) ? (n === 0 ? 0 : n) : null
+  }
+  if (v instanceof String) return v.valueOf()
+  if (v instanceof Boolean) return v.valueOf()
+
+  if (Array.isArray(v)) {
+    const len = v.length
+    const out = new Array<unknown>(len)
+    for (let i = 0; i < len; i++) {
+      const item = v[i]
+      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
+        out[i] = null
+      } else {
+        const cloned = cloneJsonProperty(item, String(i))
+        out[i] = cloned === undefined ? null : cloned
+      }
+    }
+    return out
+  }
+
+  const keys = Object.keys(v as object)
+  const out: Record<string, unknown> = {}
+  const rec = v as Record<string, unknown>
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]
+    const prop = rec[k]
+    if (prop === undefined || typeof prop === 'function' || typeof prop === 'symbol') continue
+    const cloned = cloneJsonProperty(prop, k)
+    if (cloned === undefined) continue
+    if (k === '__proto__') {
+      Object.defineProperty(out, k, { value: cloned, enumerable: true, writable: true, configurable: true })
+    } else {
+      out[k] = cloned
+    }
+  }
+  return out
+}
+
+/**
+ * Zero-serialization recursive clone matching `JSON.parse(JSON.stringify(v))` edge semantics
+ * (`[undefined] -> [null]`, `NaN/Infinity -> null`, `-0 -> 0`, `Date`/`.toJSON`, omitting `undefined` object props)
+ * so Orca `zod z.json()` IPC succeeds without string round-tripping.
+ */
+export function cloneJsonValue<T>(v: T): T {
+  if (v === undefined) return v
+  return cloneJsonProperty(v, '') as T
+}
+
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   if (activeDispose) { await activeDispose().catch(() => undefined); activeDispose = null }
 
   // Orca validates panel answers and storage writes with zod `z.json()` over advanced-serialization IPC,
   // so an object holding `undefined` fails the call. Every panel-bound and storage-bound value crosses JSON sanitization.
-  const jsonSafe = <T>(v: T): T => (v === undefined ? v : JSON.parse(JSON.stringify(v)))
   const panels = {
     handle: ((name: string, fn: (...a: unknown[]) => unknown) =>
-      orca.panels.handle(name as never, (async (...a: unknown[]) => jsonSafe(await fn(...a))) as never)) as OrcaWorkerApi['panels']['handle'],
+      orca.panels.handle(name as never, (async (...a: unknown[]) => cloneJsonValue(await fn(...a))) as never)) as OrcaWorkerApi['panels']['handle'],
     post: ((event: string, payload?: unknown) =>
-      orca.panels.post(event as never, jsonSafe(payload) as never)) as OrcaWorkerApi['panels']['post']
+      orca.panels.post(event as never, cloneJsonValue(payload) as never)) as OrcaWorkerApi['panels']['post']
   }
   const storage: KeyValueStorage = {
     get: (key) => orca.storage.get(key),

@@ -948,4 +948,56 @@ describe('worker activation, RPCs, commands, and registration', () => {
     assert.equal(host.data().settings.enableGroupRelay, false)
     assert.deepEqual(worker.refusals, [])
   })
+
+  test('cloneJsonValue matches JSON.parse(JSON.stringify(v)) edge semantics for zod z.json() IPC', () => {
+    assert.equal(workerModule.cloneJsonValue(undefined), undefined)
+    assert.equal(workerModule.cloneJsonValue(null), null)
+    assert.equal(workerModule.cloneJsonValue(NaN), null)
+    assert.equal(workerModule.cloneJsonValue(Infinity), null)
+    assert.equal(workerModule.cloneJsonValue(-Infinity), null)
+    assert.equal(Object.is(workerModule.cloneJsonValue(-0), 0), true)
+    assert.equal(workerModule.cloneJsonValue(new Date('2026-12-28T00:00:00.000Z')), '2026-12-28T00:00:00.000Z')
+    assert.equal(workerModule.cloneJsonValue(new Date(NaN)), null)
+    assert.equal(workerModule.cloneJsonValue({ toJSON: () => undefined }), undefined)
+
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse = [1, , 3]
+    const complex = {
+      keep: 'ok',
+      dropUndef: undefined,
+      dropFn: () => 1,
+      dropSym: Symbol('x'),
+      nanVal: NaN,
+      infVal: Infinity,
+      negZero: -0,
+      dateVal: new Date('2026-12-28T12:34:56.000Z'),
+      badDate: new Date(NaN),
+      arr: [1, undefined, () => 2, Symbol('y'), NaN, Infinity, { toJSON: () => undefined }, { a: undefined, b: 2 }],
+      sparse,
+      customToJson: {
+        toJSON(key: string) {
+          return { key, nestedUndef: undefined, nestedNan: NaN, nestedDate: new Date('2026-01-01T00:00:00.000Z') }
+        }
+      },
+      returnedToJsonIgnored: {
+        toJSON() {
+          return { keep: 1, toJSON: () => 'should-not-run' }
+        }
+      },
+      dropViaToJson: { toJSON: () => undefined },
+      boxed: [new Number(42), new Number(NaN), new String('hi'), new Boolean(false)]
+    }
+
+    const cloned = workerModule.cloneJsonValue(complex)
+    const viaJson = JSON.parse(JSON.stringify(complex))
+    assert.deepEqual(cloned, viaJson)
+    assert.equal(Object.is((cloned as Record<string, unknown>).negZero, 0), true)
+
+    // __proto__ own property handled without mutating Object.prototype
+    const protoPayload = JSON.parse('{"__proto__":{"polluted":true},"ok":1}') as Record<string, unknown>
+    const protoCloned = workerModule.cloneJsonValue(protoPayload) as Record<string, unknown>
+    assert.equal(Object.prototype.hasOwnProperty.call(protoCloned, '__proto__'), true)
+    assert.deepEqual(Object.getOwnPropertyDescriptor(protoCloned, '__proto__')?.value, { polluted: true })
+    assert.equal(({} as Record<string, unknown>).polluted, undefined)
+  })
 })

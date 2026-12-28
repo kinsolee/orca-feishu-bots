@@ -21,6 +21,39 @@ async function isDirectoryEntry(baseDir: string, entry: Dirent): Promise<boolean
   }
 }
 
+const DISCOVERY_CONCURRENCY = 8
+
+async function readBotCandidate(baseDir: string, entry: Dirent): Promise<LocalOrcaBot | null> {
+  if (!(await isDirectoryEntry(baseDir, entry))) return null
+  let rawText: string
+  try {
+    rawText = await readFile(join(baseDir, entry.name, 'bot.json'), 'utf8')
+  } catch {
+    return null
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText)
+  } catch {
+    return null
+  }
+
+  if (!isPlainObject(parsed) || typeof parsed.name !== 'string') return null
+  const name = parsed.name.trim()
+  if (!isValidBotName(name)) return null
+
+  const id = typeof parsed.id === 'string' && parsed.id.trim() ? parsed.id.trim() : entry.name
+  const agent = typeof parsed.agent === 'string' && parsed.agent.trim() ? parsed.agent.trim() : undefined
+
+  return {
+    id,
+    name,
+    dirName: entry.name,
+    ...(agent ? { agent } : {})
+  }
+}
+
 /**
  * Scans `baseDir` (default `~/.orca/bots`) for valid `<dir>/bot.json` definitions.
  * Safely ignores missing directories, non-directories, unreadable/malformed JSON,
@@ -38,42 +71,31 @@ export async function discoverLocalOrcaBots(options?: { baseDir?: string }): Pro
 
   // Sort directory names first so deduplication picks the same winner regardless of FS order.
   const sortedEntries = [...entries].sort((a, b) => a.name.localeCompare(b.name))
+  const candidates = new Array<LocalOrcaBot | null>(sortedEntries.length).fill(null)
+
+  if (sortedEntries.length > 0) {
+    let nextIndex = 0
+    const workerCount = Math.min(DISCOVERY_CONCURRENCY, sortedEntries.length)
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const idx = nextIndex++
+          if (idx >= sortedEntries.length) return
+          candidates[idx] = await readBotCandidate(baseDir, sortedEntries[idx])
+        }
+      })
+    )
+  }
+
   const seenNames = new Set<string>()
   const bots: LocalOrcaBot[] = []
-
-  for (const entry of sortedEntries) {
-    if (!(await isDirectoryEntry(baseDir, entry))) continue
-    let rawText: string
-    try {
-      rawText = await readFile(join(baseDir, entry.name, 'bot.json'), 'utf8')
-    } catch {
-      continue
-    }
-
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(rawText)
-    } catch {
-      continue
-    }
-
-    if (!isPlainObject(parsed) || typeof parsed.name !== 'string') continue
-    const name = parsed.name.trim()
-    if (!isValidBotName(name)) continue
-
-    const dedupeKey = name.toLowerCase()
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i]
+    if (!candidate) continue
+    const dedupeKey = candidate.name.toLowerCase()
     if (seenNames.has(dedupeKey)) continue
     seenNames.add(dedupeKey)
-
-    const id = typeof parsed.id === 'string' && parsed.id.trim() ? parsed.id.trim() : entry.name
-    const agent = typeof parsed.agent === 'string' && parsed.agent.trim() ? parsed.agent.trim() : undefined
-
-    bots.push({
-      id,
-      name,
-      dirName: entry.name,
-      ...(agent ? { agent } : {})
-    })
+    bots.push(candidate)
   }
 
   return bots.sort(
