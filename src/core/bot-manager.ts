@@ -44,7 +44,7 @@ import { buildBridgeSnapshot, offlineStatus } from './snapshot'
 import type { BridgeStore } from './store'
 import { buildUsageReport, queryRequests, toRequestSummary } from './usage-rollup'
 import type { UsageTracker } from './usage-tracker'
-import { createKeyedSerialQueue, createSerialQueue, errText, unrefTimer } from './utils'
+import { createKeyedSerialQueue, errText, unrefTimer } from './utils'
 import type { BotDispatcher } from './webhook'
 
 export type { IncomingResult } from './request-engine'
@@ -112,8 +112,9 @@ export class BotManager {
   private readonly runtimes = new Map<string, BotRuntime>()
   private readonly secretPresence = new Map<string, boolean>()
   private readonly connectGeneration = new Map<string, number>()
-  private readonly serializeGuard = createSerialQueue()
+  private readonly serializeGuard = createKeyedSerialQueue()
   private readonly withBotLifecycleLock = createKeyedSerialQueue()
+  private readonly startupConnectPromises = new Set<Promise<void>>()
   private readonly attributingIds = new Set<string>()
   private localOrcaBots: LocalOrcaBot[] = []
   private readonly questions?: NeedsYou
@@ -142,7 +143,7 @@ export class BotManager {
       store: this.store, dispatcher: opts.dispatcher, getSettings: this.getSettings,
       getClient: (id) => this.runtimes.get(id)?.client ?? null,
       updateClientStatus: (id, status) => { const rt = this.runtimes.get(id); if (rt) rt.status = status },
-      serializeGuard: (fn) => this.serializeGuard(fn), emitSnapshot: () => this.emitSnapshot(),
+      serializeGuard: (botId, fn) => this.serializeGuard(botId, fn), emitSnapshot: () => this.emitSnapshot(),
       onRequestSettled: (requestId) => this.scheduleUsageAttribution(requestId),
       onNotify: opts.onNotify, now: this.now, log: this.log, attachmentDirectory: opts.attachmentDirectory
     })
@@ -155,10 +156,17 @@ export class BotManager {
     this.questions?.start()
     await this.engine.reconcileTimers()
     await this.refreshLocalOrcaBots({ emit: false })
-    if (this.getSettings().autoConnect) {
-      await Promise.allSettled(bots.filter((b) => b.autoConnect && this.secretPresence.get(b.id)).map((b) => this.connectBot(b.id)))
-    }
+    if (this.disposed) return
     this.emitSnapshot({ immediate: true })
+    if (this.getSettings().autoConnect) {
+      for (const b of bots) {
+        if (!b.autoConnect || !this.secretPresence.get(b.id)) continue
+        const task = this.connectBot(b.id)
+          .catch((err) => this.log(`startup connectBot(${b.id}) failed: ${errText(err)}`))
+          .finally(() => { this.startupConnectPromises.delete(task) })
+        this.startupConnectPromises.add(task)
+      }
+    }
     if (this.usageTracker && this.isUsageAttributionEnabled()) {
       // Defer background attribution slightly so startup WS connect & panel paint stay responsive.
       this.scheduleStartupUsageRefresh()
@@ -177,12 +185,19 @@ export class BotManager {
     }
   }
 
+  async waitForStartupConnects(): Promise<void> {
+    if (this.startupConnectPromises.size === 0) return
+    await Promise.allSettled(Array.from(this.startupConnectPromises))
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
     this.usageGeneration++
     if (this.snapshotTimer) { clearTimeout(this.snapshotTimer); this.snapshotTimer = null }
     this.cancelStartupUsageTimer()
-    for (const id of new Set([...this.runtimes.keys(), ...this.connectGeneration.keys()])) this.bumpBotGeneration(id)
+    for (const id of new Set([...this.runtimes.keys(), ...this.connectGeneration.keys(), ...this.store.listBots().map((b) => b.id)])) {
+      this.bumpBotGeneration(id)
+    }
     this.engine.dispose()
     await this.questions?.stop()
     const stops = Array.from(this.runtimes.values()).map((rt) => rt.client.stop().catch(() => undefined))
@@ -365,7 +380,7 @@ export class BotManager {
       await this.store.saveBot(updated)
       if (nextAppId !== existing.appId || nextDomain !== existing.domain) {
         await this.store.clearMemberRejections(updated.id)
-        await this.serializeGuard(() => this.store.saveOwnerState(updated.id, {}))
+        await this.serializeGuard(updated.id, () => this.store.saveOwnerState(updated.id, {}))
       }
 
       const superseded = this.disposed || (this.connectGeneration.get(updated.id) ?? 0) !== entryGen
@@ -527,7 +542,7 @@ export class BotManager {
       if (domainChanged && existing) await this.store.clearMemberRejections(existing.id)
       if (!existing) this.secretPresence.set(profile.id, false)
       await this.store.saveBot(profile)
-      if (owner || domainChanged) await this.serializeGuard(() => this.store.saveOwnerState(profile.id, owner ?? {}))
+      if (owner || domainChanged) await this.serializeGuard(profile.id, () => this.store.saveOwnerState(profile.id, owner ?? {}))
 
       if (existing) {
         const hasSecret = Boolean(await this.refreshSecretPresence(existing.id))
@@ -555,7 +570,7 @@ export class BotManager {
   }
 
   async createPairingCode(botId: string): Promise<{ code: string; expiresAt: number }> {
-    const pendingCode = await this.serializeGuard(async () => {
+    const pendingCode = await this.serializeGuard(botId, async () => {
       await this.store.load(); this.requireBot(botId)
       const code = generatePairingCode(this.now())
       await this.store.saveOwnerState(botId, { ...this.store.getOwnerState(botId), pendingCode: code })
@@ -566,13 +581,13 @@ export class BotManager {
   }
 
   async revokeOwnerPairing(botId: string): Promise<void> {
-    await this.serializeGuard(async () => { await this.store.load(); this.requireBot(botId); await this.store.saveOwnerState(botId, {}) })
+    await this.serializeGuard(botId, async () => { await this.store.load(); this.requireBot(botId); await this.store.saveOwnerState(botId, {}) })
     this.emitSnapshot({ immediate: true })
   }
 
   async prebindOwner(botId: string, appId: string, openId: string | undefined, copyOwnerFromBotId?: string): Promise<void> {
     await this.store.load()
-    await this.serializeGuard(async () => {
+    await this.serializeGuard(botId, async () => {
       const target = this.store.getBot(botId), src = copyOwnerFromBotId ? this.store.getBot(copyOwnerFromBotId) : undefined
       const srcOwner = src && target && src.domain === target.domain ? this.store.getOwnerState(copyOwnerFromBotId!) : undefined
       const validSrc = srcOwner?.ownerOpenId && srcOwner.ownerUnionId ? srcOwner : undefined
@@ -589,7 +604,7 @@ export class BotManager {
 
   async copyOwnerFromBot(fromBotId: string, toBotId: string): Promise<void> {
     await this.store.load()
-    await this.serializeGuard(async () => {
+    await this.serializeGuard(toBotId, async () => {
       if (fromBotId === toBotId) throw new Error('不能从当前机器人自身复用 Owner')
       const fromBot = this.store.getBot(fromBotId), toBot = this.store.getBot(toBotId)
       if (!fromBot || !toBot) throw new Error('指定的机器人不存在')
@@ -608,7 +623,7 @@ export class BotManager {
   async updateOwnerName(botId: string, ownerName: string): Promise<void> {
     await this.store.load()
     const clean = ownerName.trim().slice(0, 40)
-    await this.serializeGuard(async () => {
+    await this.serializeGuard(botId, async () => {
       this.requireBot(botId)
       await this.store.saveOwnerState(botId, { ...this.store.getOwnerState(botId), ownerName: clean || undefined })
     })
@@ -641,7 +656,7 @@ export class BotManager {
   private async attributeSingleRequest(requestId: string, opts?: { skipFallbackScan?: boolean }): Promise<boolean> {
     if (!this.usageTracker || this.disposed || !this.isUsageAttributionEnabled()) return false
     const gen = this.usageGeneration
-    const rec = this.store.getRequest(requestId)
+    const rec = this.store.peekRequest(requestId)
     if (!rec || rec.kind === 'notify') return false
     const nextUsage = await this.usageTracker.attributeRequest({
       requestId: rec.requestId,
@@ -654,7 +669,7 @@ export class BotManager {
       skipFallbackScan: opts?.skipFallbackScan
     })
     if (this.disposed || !this.isUsageAttributionEnabled() || this.usageGeneration !== gen) return false
-    const latestPrev = this.store.getRequest(requestId)?.usage ?? rec.usage
+    const latestPrev = this.store.peekRequest(requestId)?.usage ?? rec.usage
     // Guard against regressing already-attributed non-zero usage back to pending/zero (e.g. log rotation/lock).
     if (latestPrev && latestPrev.total.total > 0 && (nextUsage.status === 'pending' || nextUsage.total.total === 0)) {
       return false
@@ -683,7 +698,7 @@ export class BotManager {
 
   async queryRequests(input?: RequestQueryInput): Promise<RequestQueryResult> {
     await this.store.load()
-    return queryRequests(this.store.listAllRequests(), this.store.listBots(), input, this.now())
+    return queryRequests(this.store.peekAllRequests(), this.store.listBots(), input, this.now())
   }
 
   async getConversation(requestId: string): Promise<ConversationDetail> {
@@ -739,7 +754,7 @@ export class BotManager {
     let updated = 0
 
     // Pure re-pricing against the current table (no disk scan): picks up models priced since attribution.
-    for (const r of this.store.listAllRequests()) {
+    for (const r of this.store.peekAllRequests()) {
       if (!r.usage || !repriceUsage(r.usage)) continue
       await this.store.updateRequest(r.requestId, (cur) => (cur.usage ? { ...cur, usage: repriceUsage(cur.usage) ?? cur.usage } : cur))
       scanned++
@@ -748,7 +763,7 @@ export class BotManager {
 
     if (this.usageTracker && enabled) {
       this.usageTracker.clearCache()
-      const candidates = this.store.listAllRequests().filter((r) => {
+      const candidates = this.store.peekAllRequests().filter((r) => {
         if (r.kind === 'notify' || r.createdAt < cutoff) return false
         const settledAt = r.postedAt ?? r.completedAt ?? r.updatedAt ?? r.createdAt
         const ageSinceSettled = now - settledAt
@@ -756,7 +771,8 @@ export class BotManager {
         const isEmptyPending = r.usage?.status === 'pending' && r.usage.total.total === 0
 
         if (input.isStartup) {
-          // On startup, skip stale failed/timeout or already-checked unpersisted requests to avoid repeated fallback scans.
+          // On startup, skip stale failed/timeout, already-checked unpersisted, or already-final requests to avoid repeated disk scans.
+          if (r.usage?.status === 'final') return false
           if (isFailed && ageSinceSettled >= STALE_FAILED_RETRY_SKIP_MS && (!r.usage || isEmptyPending)) return false
           if (
             isEmptyPending &&

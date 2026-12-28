@@ -84,7 +84,7 @@ export interface RequestEngineEnv {
   getSettings: () => GlobalSettings
   getClient: (botId: string) => FeishuClient | null
   updateClientStatus: (botId: string, status: BotConnectionSnapshot) => void
-  serializeGuard: <T>(fn: () => Promise<T>) => Promise<T>
+  serializeGuard: <T>(botId: string, fn: () => Promise<T>) => Promise<T>
   emitSnapshot: () => void
   onRequestSettled?: (requestId: string) => void
   onNotify?: (title: string, body: string) => void
@@ -159,7 +159,7 @@ export class RequestEngine {
       unrefTimer(this.attachmentCleanupTimer)
     }
     const now = this.env.now()
-    for (const req of this.env.store.listAllRequests()) {
+    for (const req of this.env.store.peekActiveRequests()) {
       if (req.status !== 'dispatched' && req.status !== 'received') continue
       if (req.deadlineAt <= now) await this.handleTimeout(req.requestId)
       else this.scheduleTimeout(req.requestId, req.deadlineAt - now)
@@ -197,7 +197,7 @@ export class RequestEngine {
       this.env.updateClientStatus(botId, conn)
     }
 
-    const ownerStateBeforeGate = this.env.store.getOwnerState(botId)
+    const ownerStateBeforeGate = this.env.store.peekOwnerState(botId)
     const rosterLabel = bot.groupAccess?.[msg.chatId]?.roster?.find((entry) => entry.openId === msg.senderOpenId)?.label
     const wantsMemberName = Boolean(
       bot.enableMemberAccess && ownerStateBeforeGate.ownerOpenId && client?.getChatMemberName && msg.chatType === 'group' && !msg.senderName && !rosterLabel
@@ -205,7 +205,7 @@ export class RequestEngine {
       && this.memberNoticeThrottle.peek(botId, msg.senderOpenId, currentNow)
     )
     if (wantsMemberName) {
-      const preview = evaluateIncomingMessage(msg, { ownerState: this.env.store.getOwnerState(botId), allowedChatIds, defaultRoute, routes, botOpenId: conn.botOpenId, enableMemberAccess: true, groupAccess: bot.groupAccess, appId: bot.appId, now: currentNow })
+      const preview = evaluateIncomingMessage(msg, { ownerState: ownerStateBeforeGate, allowedChatIds, defaultRoute, routes, botOpenId: conn.botOpenId, enableMemberAccess: true, groupAccess: bot.groupAccess, appId: bot.appId, now: currentNow })
       const lookupName = client?.getChatMemberName?.bind(client)
       if (lookupName && preview.action !== 'ignore') {
         const key = JSON.stringify([botId, bot.appId, bot.domain, msg.chatId, msg.senderOpenId])
@@ -226,8 +226,8 @@ export class RequestEngine {
       }
     }
 
-    const gate = await this.env.serializeGuard(async () => {
-      const ownerState = this.env.store.getOwnerState(botId)
+    const gate = await this.env.serializeGuard(botId, async () => {
+      const ownerState = this.env.store.peekOwnerState(botId)
       let decision = evaluateIncomingMessage(msg, {
         ownerState, allowedChatIds, defaultRoute, routes, botOpenId: conn.botOpenId,
         enableMemberAccess: bot.enableMemberAccess, groupAccess: bot.groupAccess, memberRejectionText: bot.memberRejectionText,
@@ -371,14 +371,14 @@ export class RequestEngine {
     }))
     this.scheduleTimeout(requestId, timeoutMs)
     this.preparingRequestIds.delete(requestId)
-    await this.advanceAttachmentCursor(this.env.store.getRequest(requestId))
+    await this.advanceAttachmentCursor(this.env.store.peekRequest(requestId))
   }
 
   private attachmentCursorScope(record: BridgeRequestRecord, threadId: string): string {
     return JSON.stringify([record.botId, record.tenantAppScope, record.chatId, threadId])
   }
 
-  private async advanceAttachmentCursor(record?: BridgeRequestRecord): Promise<void> {
+  private async advanceAttachmentCursor(record?: Readonly<BridgeRequestRecord>): Promise<void> {
     if (record?.attachmentSourceThreadId && record.attachmentCollectionComplete && record.attachmentSourceTimeMs !== undefined) {
       await this.env.store.advanceAttachmentCursor(this.attachmentCursorScope(record, record.attachmentSourceThreadId), record.attachmentSourceTimeMs)
     }
@@ -426,7 +426,7 @@ export class RequestEngine {
         } catch (err) { this.env.log(`initial card failed for ${requestId}: ${errText(err)}`) }
       })
 
-      const context = await buildMessageContext({ client, msg, ownerOpenId: this.env.store.getOwnerState(bot.id).ownerOpenId, roster: rosterLabels(bot, msg.chatId), log: this.env.log })
+      const context = await buildMessageContext({ client, msg, ownerOpenId: this.env.store.peekOwnerState(bot.id).ownerOpenId, roster: rosterLabels(bot, msg.chatId), log: this.env.log })
       const prepared = preparePromptWithContext({
         promptText: decision.promptText,
         ctx: context,
@@ -450,7 +450,7 @@ export class RequestEngine {
         return { handled: true, reason: 'attachment_forbidden', requestId }
       }
       const after = msg.threadId ? this.env.store.getAttachmentCursor(this.attachmentCursorScope(record, msg.threadId)) : 0
-      const collected = await collectAttachments({ msg, client, owner: record.senderOpenId === this.env.store.getOwnerState(bot.id).ownerOpenId, after, lookbackMinutes: bot.attachmentLookbackMinutes, log: this.env.log })
+      const collected = await collectAttachments({ msg, client, owner: record.senderOpenId === this.env.store.peekOwnerState(bot.id).ownerOpenId, after, lookbackMinutes: bot.attachmentLookbackMinutes, log: this.env.log })
       if (!this.authorizeAttachments(record)) {
         await this.transitionTerminal(requestId, 'failed', () => ({ errorMessage: '附件请求授权已失效' }))
         return { handled: true, reason: 'attachment_forbidden', requestId }
@@ -474,7 +474,7 @@ export class RequestEngine {
     const withRelay = attachGroupRelayPromptContext({
       record,
       sourceBot: bot,
-      sourceOwnerState: this.env.store.getOwnerState(bot.id),
+      sourceOwnerState: this.env.store.peekOwnerState(bot.id),
       promptBody: promptForBot,
       settings: this.env.getSettings(),
       env: this.relayLookupEnv()
@@ -504,7 +504,7 @@ export class RequestEngine {
     const dispatchedAt = this.env.now()
     await this.withRequestLock(requestId, async () => {
       if (!this.isSettled(requestId)) await this.markDispatchedLocked(requestId, timeoutMs, dispatchedAt)
-      else await this.advanceAttachmentCursor(this.env.store.getRequest(requestId))
+      else await this.advanceAttachmentCursor(this.env.store.peekRequest(requestId))
     })
     this.env.emitSnapshot()
     return { handled: true, reason: 'dispatched', requestId }
@@ -544,12 +544,12 @@ export class RequestEngine {
     relayPrompt?: string
   }): Promise<CallbackOutcome> {
     await this.env.store.load()
-    const beforeSettle = this.env.store.getRequest(input.requestId)
+    const beforeSettle = this.env.store.peekRequest(input.requestId)
     const rootPromptHint = (() => {
       if (!beforeSettle) return undefined
       const rootRec =
         beforeSettle.rootRequestId && beforeSettle.rootRequestId !== beforeSettle.requestId
-          ? this.env.store.getRequest(beforeSettle.rootRequestId)
+          ? this.env.store.peekRequest(beforeSettle.rootRequestId)
           : beforeSettle
       return rootRec?.promptText || beforeSettle.promptText
     })()
@@ -557,7 +557,7 @@ export class RequestEngine {
     const outcome = await this.transitionTerminal(input.requestId, 'completed', () => ({ finalAnswer: input.answer, finalReplyType: input.type }))
     if (!outcome.ok || input.relayTo === undefined) return outcome
 
-    const settled = this.env.store.getRequest(input.requestId)
+    const settled = this.env.store.peekRequest(input.requestId)
     if (settled?.deliveredLate) {
       const relay: RelayCallbackResult = {
         ok: false,
@@ -906,10 +906,10 @@ export class RequestEngine {
    * also counts, so the pointer still resolves when saving `relayToRequestId` on the source failed. The policy used at
    * dispatch (recorded as `senderRole`) is a floor: later bot settings may tighten the cleaning, never loosen it.
    */
-  private relayAnswerContext(source: BridgeRequestRecord): string | undefined {
+  private relayAnswerContext(source: Readonly<BridgeRequestRecord>): string | undefined {
     if (!source.finalAnswer) return undefined
-    const relay = (source.relayToRequestId ? this.env.store.getRequest(source.relayToRequestId) : undefined) ??
-      this.env.store.listAllRequests().find((r) => r.relayParentRequestId === source.requestId)
+    const relay = (source.relayToRequestId ? this.env.store.peekRequest(source.relayToRequestId) : undefined) ??
+      this.env.store.peekAllRequests().find((r) => r.relayParentRequestId === source.requestId)
     if (!relay && !source.relayToRequestId) return undefined
     const targetBot = relay && this.env.store.getBot(relay.botId)
     const strict = !relay || !targetBot || Boolean(relay.senderRole) || targetBot.enableMemberAccess === true
@@ -918,7 +918,7 @@ export class RequestEngine {
 
   async handleBotContext(input: { requestId: string }): Promise<CallbackOutcome> {
     await this.env.store.load()
-    const req = this.env.store.getRequest(input.requestId)
+    const req = this.env.store.peekRequest(input.requestId)
     // Relay sources persist their full reply, which the next bot lazily fetches (see buildRelayHandoffPrompt).
     const context = this.lazyContexts.get(input.requestId) ?? (req ? this.relayAnswerContext(req) : undefined)
     if (!req || req.kind === 'notify' || !context) {
@@ -960,8 +960,8 @@ export class RequestEngine {
     })
   }
 
-  private findActiveConversationRequests(botId: string, msg: FeishuIncomingMessage): BridgeRequestRecord[] {
-    return this.env.store.listAllRequests().filter((r) => {
+  private findActiveConversationRequests(botId: string, msg: FeishuIncomingMessage): readonly BridgeRequestRecord[] {
+    return this.env.store.peekActiveRequests().filter((r) => {
       if (r.botId !== botId || r.kind === 'notify' || r.outcome || r.status === 'posted') return false
       if (r.chatId !== msg.chatId) return false
       if (msg.chatType === 'p2p') return true
@@ -991,7 +991,7 @@ export class RequestEngine {
       const uptime = conn.state === 'connected' && conn.since > 0 ? formatUptime(currentNow - conn.since) : '-'
       const health = conn.botInfoStatus === 'ok' ? '健康' : conn.botInfoStatus === 'retrying' ? `重试中(${conn.botInfoRetryCount})` : conn.botInfoStatus
       const convActive = this.findActiveConversationRequests(bot.id, msg)
-      const botActive = this.env.store.listAllRequests().filter((r) => r.botId === bot.id && r.kind !== 'notify' && !r.outcome && r.status !== 'posted')
+      const botActive = this.env.store.peekActiveRequests().filter((r) => r.botId === bot.id && r.kind !== 'notify' && !r.outcome && r.status !== 'posted')
       const sessionMode = bot.sessionMode === 'new' ? 'new（每次新建会话）' : `${DEFAULT_SESSION_MODE}（热会话复用）`
       markdown = [
         `- **连接状态**：${stateLabel}（在线时长 ${uptime} · 健康度：${health}）`,
@@ -1086,7 +1086,7 @@ export class RequestEngine {
   async sweepTimeouts(nowOverride?: number): Promise<string[]> {
     await this.env.store.load()
     const checkNow = nowOverride ?? this.env.now(), timedOut: string[] = []
-    for (const req of this.env.store.listAllRequests()) {
+    for (const req of this.env.store.peekActiveRequests()) {
       if ((req.status === 'received' || req.status === 'dispatched') && req.deadlineAt <= checkNow) {
         if (await this.handleTimeout(req.requestId)) timedOut.push(req.requestId)
       }
@@ -1097,7 +1097,7 @@ export class RequestEngine {
   async flushPendingDeliveries(targetBotId?: string): Promise<string[]> {
     await this.env.store.load()
     const delivered: string[] = []
-    for (const req of this.env.store.listAllRequests()) {
+    for (const req of this.env.store.peekActiveRequests()) {
       if (!req.outcome || req.denialReason || req.status === 'posted' || req.deliveryBlocked || (targetBotId && req.botId !== targetBotId)) continue
       const res = await this.withRequestLock(req.requestId, async () => {
         const cur = this.env.store.getRequest(req.requestId)
