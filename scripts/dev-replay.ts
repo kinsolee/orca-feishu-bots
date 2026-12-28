@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 /**
- * Local zero-network Feishu event replay CLI (`bun run replay`).
- * Drives the real BotManager + BridgeStore + RequestEngine + Guard + Context + Cards pipeline
- * through 6 critical end-to-end scenarios in < 2s without touching live Feishu servers.
+ * Local zero-network Feishu event replay CLI (`bun run replay`, supports `--json`).
+ * Drives the real BotManager + BridgeStore + RequestEngine + Guard + Context + Cards + GroupRelay pipeline
+ * through 11 critical end-to-end scenarios in < 2s without touching live Feishu servers.
  */
 import assert from 'node:assert/strict'
 import type { JsonValue } from 'orca/host'
@@ -71,25 +71,34 @@ const msg = (o: Partial<FeishuIncomingMessage>): FeishuIncomingMessage => ({
 })
 
 let clock = 1_765_000_000_000
+let relayMaxRounds = 2
+const jsonMode = process.argv.includes('--json')
 const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string }> = []
 const clients = new Map<string, ReplayClient>()
 const manager = new BotManager({
   store: new BridgeStore(new MemStorage()),
   secrets: new MemSecrets(),
   dispatcher: { dispatch: async (p, opts) => { dispatched.push({ payload: p, webhookUrl: opts?.webhookUrl }); return { accepted: true, statusCode: 200 } } },
-  getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, requestTimeoutSec: 20 }),
+  getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, requestTimeoutSec: 20, enableGroupRelay: true, groupRelayMaxRounds: relayMaxRounds }),
   clientFactory: (b) => { const c = new ReplayClient(`ou_bot_${b.appId}`); clients.set(b.id, c); return c },
   now: () => clock
 })
 
 const results: Array<{ name: string; ms: number }> = []
+let failedScenario: string | undefined
 const runScenario = async (name: string, fn: () => Promise<void>) => {
   const t0 = performance.now()
-  await fn()
-  results.push({ name, ms: +(performance.now() - t0).toFixed(2) })
+  try {
+    await fn()
+    results.push({ name, ms: +(performance.now() - t0).toFixed(2) })
+  } catch (err) {
+    failedScenario = name
+    throw err
+  }
 }
 
 const tTotal = performance.now()
+try {
 await manager.initialize()
 const bot = await manager.createBot({
   name: 'ReplayBot', appId: 'cli_replay', appSecret: 'sec_replay', domain: 'https://open.feishu.cn',
@@ -242,6 +251,116 @@ await runScenario('9. 轻量分级路由 fastWebhookUrl 分流纯转发摘要 (P
   await manager.handleBotComplete({ requestId: bareFwd.requestId!, answer: '轻量摘要完成' })
 })
 
+// Add a peer bot in the same group for Cluster 10 group relay anti-ack / anti-loop scenarios.
+const reviewer = await manager.createBot({
+  name: 'Reviewer', appId: 'cli_replay_rev', appSecret: 'sec_replay_rev', domain: 'https://open.feishu.cn',
+  targetBot: 'ReviewerBot', webhookUrl: 'http://127.0.0.1:9999/reviewer-hook', allowedChatIds: 'oc_grp_1', groupReplyMode: 'in-place'
+})
+const { code: revPairCode } = await manager.createPairingCode(reviewer.id)
+await manager.handleIncomingMessage(reviewer.id, msg({ chatId: 'oc_dm_rev', text: `/pair ${revPairCode}` }))
+
+await runScenario('10. 群聊接力转交与已结算防重复确认/防重派 (Cluster 10)', async () => {
+  relayMaxRounds = 2
+  const dispBefore = dispatched.length
+  const res0 = await manager.handleIncomingMessage(bot.id, msg({
+    chatId: 'oc_grp_1', chatType: 'group', text: '@_user_1 请做方案设计并请 Reviewer 复核',
+    mentions: [{ key: '@_user_1', openId: 'ou_bot_cli_replay', name: 'ReplayBot' }]
+  }))
+  assert.equal(res0.reason, 'dispatched')
+  assert.equal(dispatched.length, dispBefore + 1)
+  assert.ok(dispatched[dispatched.length - 1].payload.relay?.available_peers.includes('Reviewer'))
+
+  const done0 = await manager.handleBotComplete({
+    requestId: res0.requestId!, answer: '初版方案完成', relayTo: 'Reviewer', relayPrompt: '请复核边界条件'
+  })
+  assert.equal(done0.ok, true)
+  assert.equal(done0.relay?.ok, true)
+  assert.equal(done0.relay?.bot_name, 'Reviewer')
+  assert.equal(dispatched.length, dispBefore + 2)
+
+  // Duplicate ack / retry on already-settled source request MUST NOT re-dispatch Reviewer.
+  const dupAckSource = await manager.handleBotComplete({
+    requestId: res0.requestId!, answer: '收到', relayTo: 'Reviewer'
+  })
+  assert.equal(dupAckSource.ok, false)
+  assert.equal(dupAckSource.code, 'already_settled')
+  assert.equal(dispatched.length, dispBefore + 2)
+
+  // Peer finishes terminally; subsequent duplicate NO_REPLY / ack loop MUST be rejected with zero extra dispatches.
+  const req1Id = done0.relay!.request_id!
+  const revClient = clients.get(reviewer.id)!
+  const patchesBefore = revClient.patches.length
+  const done1 = await manager.handleBotComplete({ requestId: req1Id, answer: '复核通过，可以合入' })
+  assert.equal(done1.ok, true)
+  assert.equal(done1.relay, undefined)
+  assert.equal(revClient.patches.length, patchesBefore + 1)
+
+  const loopAckPeer = await manager.handleBotComplete({
+    requestId: req1Id, answer: 'NO_REPLY', relayTo: 'ReplayBot'
+  })
+  assert.equal(loopAckPeer.ok, false)
+  assert.equal(loopAckPeer.code, 'already_settled')
+  assert.equal(dispatched.length, dispBefore + 2)
+  assert.equal(revClient.patches.length, patchesBefore + 1)
+})
+
+await runScenario('11. [NO_REPLY] 终态与自转交/扇出/超轮次防环路拦截 (Cluster 10)', async () => {
+  // Self-relay and fan-out must be blocked while preserving Bot A's answer.
+  const dispBefore = dispatched.length
+  const selfRes = await manager.handleIncomingMessage(bot.id, msg({
+    chatId: 'oc_grp_1', chatType: 'group', text: '@_user_1 检查自转交拦截',
+    mentions: [{ key: '@_user_1', openId: 'ou_bot_cli_replay', name: 'ReplayBot' }]
+  }))
+  const selfDone = await manager.handleBotComplete({ requestId: selfRes.requestId!, answer: '自转交测试答复', relayTo: 'ReplayBot' })
+  assert.equal(selfDone.ok, true)
+  assert.equal(selfDone.relay?.ok, false)
+  assert.equal(selfDone.relay?.code, 'self_relay_forbidden')
+  assert.equal(dispatched.length, dispBefore + 1)
+
+  const fanRes = await manager.handleIncomingMessage(bot.id, msg({
+    chatId: 'oc_grp_1', chatType: 'group', text: '@_user_1 检查扇出拦截',
+    mentions: [{ key: '@_user_1', openId: 'ou_bot_cli_replay', name: 'ReplayBot' }]
+  }))
+  const fanDone = await manager.handleBotComplete({ requestId: fanRes.requestId!, answer: '扇出测试答复', relayTo: 'Reviewer, GhostBot' })
+  assert.equal(fanDone.ok, true)
+  assert.equal(fanDone.relay?.ok, false)
+  assert.equal(fanDone.relay?.code, 'relay_fanout_blocked')
+  assert.equal(dispatched.length, dispBefore + 2)
+
+  // Max rounds = 1: round 1 succeeds, round 2 back to ReplayBot is blocked with relay_max_rounds and zero re-dispatch.
+  relayMaxRounds = 1
+  const r0 = await manager.handleIncomingMessage(bot.id, msg({
+    chatId: 'oc_grp_1', chatType: 'group', text: '@_user_1 单轮接力封顶验证',
+    mentions: [{ key: '@_user_1', openId: 'ou_bot_cli_replay', name: 'ReplayBot' }]
+  }))
+  const d0 = await manager.handleBotComplete({ requestId: r0.requestId!, answer: 'Round 0 完成', relayTo: 'Reviewer' })
+  assert.equal(d0.relay?.ok, true)
+  assert.equal(dispatched.length, dispBefore + 4)
+
+  const d1 = await manager.handleBotComplete({
+    requestId: d0.relay!.request_id!, answer: 'Round 1 最终答复', relayTo: 'ReplayBot', relayPrompt: '不应再次转交'
+  })
+  assert.equal(d1.ok, true)
+  assert.equal(d1.relay?.ok, false)
+  assert.equal(d1.relay?.code, 'relay_max_rounds')
+  assert.equal(dispatched.length, dispBefore + 4)
+})
+
+const durationMs = Math.round(performance.now() - tTotal)
 await manager.dispose()
-for (const r of results) process.stdout.write(`  [PASS] ${r.name} (${r.ms}ms)\n`)
-process.stdout.write(`All ${results.length}/${results.length} replay scenarios passed in ${Math.round(performance.now() - tTotal)}ms.\n`)
+if (jsonMode) {
+  process.stdout.write(`${JSON.stringify({ ok: true, total: results.length, passed: results.length, durationMs, scenarios: results })}\n`)
+} else {
+  for (const r of results) process.stdout.write(`  [PASS] ${r.name} (${r.ms}ms)\n`)
+  process.stdout.write(`All ${results.length}/${results.length} replay scenarios passed in ${durationMs}ms.\n`)
+}
+} catch (err) {
+  const durationMs = Math.round(performance.now() - tTotal)
+  await manager.dispose().catch(() => undefined)
+  if (jsonMode) {
+    const error = err instanceof Error ? err.message : String(err)
+    process.stdout.write(`${JSON.stringify({ ok: false, total: results.length + 1, passed: results.length, failedScenario, error, durationMs, scenarios: results })}\n`)
+    process.exit(1)
+  }
+  throw err
+}
