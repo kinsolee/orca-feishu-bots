@@ -107,12 +107,13 @@ export class FeishuOpenApiClient {
     })
   }
 
-  private async apiRequest<T>(method: string, path: string, payload?: Record<string, unknown> | FormData, signal?: AbortSignal): Promise<T> {
+  private async apiRequest<T>(method: string, path: string, payload?: Record<string, unknown> | FormData, signal?: AbortSignal, check?: () => void): Promise<T> {
     const deadline = withDeadline(signal)
     for (let attempt = 0; attempt < 2; attempt++) {
       deadline.throwIfAborted()
       const token = await this.getTenantAccessToken(deadline)
       deadline.throwIfAborted()
+      check?.()
       const res = await this.fetchImpl(`${this.domain}${path}`, {
         method, headers: { Authorization: `Bearer ${token}`, ...(payload instanceof FormData ? {} : { 'Content-Type': 'application/json; charset=utf-8' }) },
         body: payload instanceof FormData ? payload : payload ? JSON.stringify(payload) : undefined, signal: deadline
@@ -170,17 +171,17 @@ export class FeishuOpenApiClient {
   replyCard = (p: { messageId: string; card: Record<string, unknown>; replyInThread: boolean; uuid?: string }) =>
     this.sendReplyInternal({ messageId: p.messageId, msgType: 'interactive', content: JSON.stringify(p.card), replyInThread: p.replyInThread, uuid: p.uuid })
 
-  async patchCard(messageId: string, card: Record<string, unknown>): Promise<void> {
-    await this.apiRequest('PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, { content: JSON.stringify(card) })
+  async patchCard(messageId: string, card: Record<string, unknown>, check?: () => void): Promise<void> {
+    await this.apiRequest('PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, { content: JSON.stringify(card) }, undefined, check)
   }
 
   replyText = (p: { messageId: string; text: string; replyInThread: boolean; uuid?: string }) =>
     this.sendReplyInternal({ messageId: p.messageId, msgType: 'text', content: JSON.stringify({ text: p.text }), replyInThread: p.replyInThread, uuid: p.uuid })
 
-  async sendCard(p: { target: FeishuReceiveTarget; card: Record<string, unknown>; uuid?: string }): Promise<{ messageId: string }> {
+  async sendCard(p: { target: FeishuReceiveTarget; card: Record<string, unknown>; uuid?: string }, check?: () => void): Promise<{ messageId: string }> {
     const data = await this.apiRequest<{ message_id?: string }>(
       'POST', `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(p.target.receiveIdType)}`,
-      { receive_id: p.target.receiveId, msg_type: 'interactive', content: JSON.stringify(p.card), ...(p.uuid ? { uuid: p.uuid } : {}) }
+      { receive_id: p.target.receiveId, msg_type: 'interactive', content: JSON.stringify(p.card), ...(p.uuid ? { uuid: p.uuid } : {}) }, undefined, check
     )
     if (!data.message_id) throw new Error('Feishu message create returned no message_id')
     return { messageId: data.message_id }

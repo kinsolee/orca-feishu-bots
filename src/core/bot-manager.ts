@@ -37,6 +37,7 @@ import { generatePairingCode, parseAllowedChatIds } from './guard'
 import { normalizeFileRoots, type OutboundMessageInput } from './outbound-message'
 import { discoverLocalOrcaBots } from './orca-bots'
 import { repriceUsage } from './pricing'
+import { NeedsYou, type QuestionOptions } from './needs-you'
 import { RequestEngine, type IncomingResult } from './request-engine'
 import { findSavedWebhookUrlForOrcaBot, isValidBotName, parseExtraBotRoutes, serializeExtraBotRoutes } from './routes'
 import { buildBridgeSnapshot, offlineStatus } from './snapshot'
@@ -70,6 +71,7 @@ export interface BotManagerOptions {
   getRegistrationSnapshot?: () => RegistrationSnapshot; getSetupSnapshot?: () => SetupSnapshot
   onSnapshotChanged?: (snapshot: BridgeSnapshot) => void; onNotify?: (title: string, body: string) => void
   now?: () => number; log?: (msg: string) => void
+  questions?: QuestionOptions
   attachmentDirectory?: string
 }
 interface BotRuntime { client: FeishuClient; status: BotConnectionSnapshot }
@@ -114,6 +116,7 @@ export class BotManager {
   private readonly withBotLifecycleLock = createKeyedSerialQueue()
   private readonly attributingIds = new Set<string>()
   private localOrcaBots: LocalOrcaBot[] = []
+  private readonly questions?: NeedsYou
   private readonly engine: RequestEngine
   private disposed = false
   private usageGeneration = 0
@@ -131,6 +134,10 @@ export class BotManager {
     this.getSetupSnapshot = opts.getSetupSnapshot ?? (() => UNRESOLVED_SETUP)
     this.onSnapshotChanged = opts.onSnapshotChanged; this.now = opts.now ?? Date.now; this.log = opts.log ?? (() => undefined)
     this.clientFactory = opts.clientFactory ?? ((bot, appSecret) => new FeishuWsClient({ appId: bot.appId, appSecret, domain: bot.domain, log: this.log }))
+    if (opts.questions) this.questions = new NeedsYou({
+      now: this.now, ...opts.questions, store: this.store, log: this.log,
+      client: id => this.getSettings().autoConnect ? this.runtimes.get(id)?.client : undefined
+    })
     this.engine = new RequestEngine({
       store: this.store, dispatcher: opts.dispatcher, getSettings: this.getSettings,
       getClient: (id) => this.runtimes.get(id)?.client ?? null,
@@ -145,6 +152,7 @@ export class BotManager {
     await this.store.load()
     const bots = this.store.listBots()
     await Promise.all(bots.map((bot) => this.refreshSecretPresence(bot.id)))
+    this.questions?.start()
     await this.engine.reconcileTimers()
     await this.refreshLocalOrcaBots({ emit: false })
     if (this.getSettings().autoConnect) {
@@ -157,6 +165,18 @@ export class BotManager {
     }
   }
 
+  // Called before exposing the new global setting, so no scan can use the old cutoff.
+  async resetNeedsYouSince(): Promise<void> {
+    if (!this.questions) return
+    const since = this.now()
+    for (const { id } of this.store.listBots()) {
+      await this.withBotLifecycleLock(id, async () => {
+        const bot = this.store.getBot(id)
+        if (bot?.autoConnect && bot.enableNeedsYou) await this.store.saveBot({ ...bot, needsYouSince: since })
+      })
+    }
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
     this.usageGeneration++
@@ -164,6 +184,7 @@ export class BotManager {
     this.cancelStartupUsageTimer()
     for (const id of new Set([...this.runtimes.keys(), ...this.connectGeneration.keys()])) this.bumpBotGeneration(id)
     this.engine.dispose()
+    await this.questions?.stop()
     const stops = Array.from(this.runtimes.values()).map((rt) => rt.client.stop().catch(() => undefined))
     this.runtimes.clear()
     await Promise.allSettled(stops)
@@ -268,6 +289,10 @@ export class BotManager {
       autoConnect: input.autoConnect !== false
     }, this.now())
 
+    if (input.enableNeedsYou === true && profile.autoConnect) {
+      profile.enableNeedsYou = true
+      profile.needsYouSince = this.now()
+    }
     await this.secrets.set(secretKeyForBot(profile.id), appSecret)
     this.secretPresence.set(profile.id, true)
     await this.store.saveBot(profile)
@@ -330,6 +355,12 @@ export class BotManager {
         autoConnect: input.autoConnect ?? existing.autoConnect
       }, this.now(), existing)
 
+      const sameBinding = nextAppId === existing.appId && nextDomain === existing.domain &&
+        nextTargetBot === existing.targetBot && nextWebhookUrl === existing.webhookUrl
+      if (sameBinding && updated.autoConnect && (input.enableNeedsYou ?? existing.enableNeedsYou) === true) {
+        updated.enableNeedsYou = true
+        updated.needsYouSince = existing.autoConnect && existing.enableNeedsYou && existing.needsYouSince || this.now()
+      }
       if (nextSecret) { await this.secrets.set(secretKeyForBot(updated.id), nextSecret); this.secretPresence.set(updated.id, true) }
       await this.store.saveBot(updated)
       if (nextAppId !== existing.appId || nextDomain !== existing.domain) {
@@ -338,12 +369,15 @@ export class BotManager {
       }
 
       const superseded = this.disposed || (this.connectGeneration.get(updated.id) ?? 0) !== entryGen
-      if (options?.deferConnect) {
+      if (existing.autoConnect && !updated.autoConnect && this.runtimes.has(updated.id)) {
+        await this.disconnectBotInternal(updated.id, false)
+      } else if (options?.deferConnect) {
         if (credsChanged && this.runtimes.has(updated.id)) await this.disconnectBotInternal(updated.id, false)
-      } else if (!superseded && ((credsChanged && this.runtimes.has(updated.id)) || (updated.autoConnect && !this.runtimes.has(updated.id) && this.secretPresence.get(updated.id)))) {
+      } else if (!superseded && ((credsChanged && this.runtimes.has(updated.id)) || (updated.autoConnect && this.getSettings().autoConnect && !this.runtimes.has(updated.id) && this.secretPresence.get(updated.id)))) {
         await this.connectBotInternal(updated.id, this.bumpBotGeneration(updated.id))
       }
       this.emitSnapshot({ immediate: true })
+      if (updated.enableNeedsYou) void this.questions?.poll()
       return updated
     })
   }
@@ -405,6 +439,10 @@ export class BotManager {
     await this.disconnectBotInternal(bot.id, false)
     if (this.isStaleConnect(bot.id, gen)) return
 
+    if (bot.autoConnect && bot.enableNeedsYou && this.getSettings().autoConnect) {
+      await this.questions?.preload()
+      if (this.isStaleConnect(bot.id, gen)) return
+    }
     const client = this.clientFactory(bot, secret)
     const runtime: BotRuntime = { client, status: client.getStatus() }
     this.runtimes.set(bot.id, runtime)
@@ -422,9 +460,11 @@ export class BotManager {
           this.emitSnapshot()
           if (status.state === 'connected' && !wasConnected) {
             wasConnected = true
+            void this.questions?.poll()
             void this.engine.flushPendingDeliveries(bot.id).catch((err) => this.log(`flushPendingDeliveries(${bot.id}) error: ${errText(err)}`))
           } else if (status.state !== 'connected') wasConnected = false
-        }
+        },
+        this.questions ? action => this.questions!.click(bot.id, client, action) : undefined
       )
     } catch (err) { await cleanup(); throw err }
     if (this.isStaleConnect(bot.id, gen)) return cleanup()
@@ -460,7 +500,7 @@ export class BotManager {
       if (!(await this.refreshSecretPresence(bot.id))) throw new Error('该机器人尚未补填 App Secret，请先点击「编辑」补填后再连接')
       return this.connectBot(botId)
     }
-    await Promise.allSettled(this.store.listBots().map(async (b) => { if (await this.refreshSecretPresence(b.id)) await this.connectBot(b.id) }))
+    await Promise.allSettled(this.store.listBots().filter(b => b.autoConnect).map(async (b) => { if (await this.refreshSecretPresence(b.id)) await this.connectBot(b.id) }))
     this.emitSnapshot({ immediate: true })
   }
 

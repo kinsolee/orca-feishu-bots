@@ -2,6 +2,7 @@
 // exponential backoff + jitter reconnect, extending FeishuOpenApiClient with BotInfoTracker.
 import { errText, unrefTimer } from '../core/utils'
 import type { BotConnectionSnapshot } from '../types'
+import { parseQuestionAction, type QuestionHandler } from './needs-you'
 import { describeMessageContent } from './context'
 import { BotInfoTracker, FeishuOpenApiClient, type BotInfoTrackerOptions } from './openapi'
 import { FRAME_METHOD_CONTROL, FRAME_METHOD_DATA, FrameFragmentAssembler, getFrameHeader, marshalPbbp2Frame, unmarshalPbbp2Frame } from './pbbp2'
@@ -55,6 +56,7 @@ export class FeishuWsClient extends FeishuOpenApiClient implements FeishuClient 
   private readonly jitterMaxMs: number
   private readonly random: () => number
   private status: BotConnectionSnapshot = { state: 'offline', since: Date.now(), botInfoStatus: 'idle', botInfoRetryCount: 0 }
+  private onQuestion?: QuestionHandler
   private onMessage?: FeishuMessageHandler
   private onStatus?: FeishuStatusHandler
   private running = false
@@ -93,7 +95,8 @@ export class FeishuWsClient extends FeishuOpenApiClient implements FeishuClient 
     this.onStatus?.(this.getStatus())
   }
 
-  async start(onMessage: FeishuMessageHandler, onStatus?: FeishuStatusHandler): Promise<void> {
+  async start(onMessage: FeishuMessageHandler, onStatus?: FeishuStatusHandler, onQuestion?: QuestionHandler): Promise<void> {
+    this.onQuestion = onQuestion
     this.onMessage = onMessage; this.onStatus = onStatus
     if (this.running) return
     this.running = true; this.backoffMs = this.minBackoffMs
@@ -193,14 +196,21 @@ export class FeishuWsClient extends FeishuOpenApiClient implements FeishuClient 
 
     const startMs = Date.now()
     this.status.lastEventAt = startMs
-    const sendAck = (code: number): void => {
+    const sendAck = (code: number, toast?: ReturnType<QuestionHandler>): void => {
       if (ws.readyState !== WebSocket.OPEN) return
       ws.send(marshalPbbp2Frame({
         ...frame, headers: [...frame.headers, { key: 'biz_rt', value: String(Date.now() - startMs) }],
-        payload: textEncoder.encode(JSON.stringify({ code, headers: null, data: null }))
+        payload: textEncoder.encode(JSON.stringify({ code, headers: null, data: toast ? Buffer.from(JSON.stringify({ toast })).toString('base64') : null }))
       }))
     }
 
+    if (this.onQuestion && this.running && ws === this.ws) {
+      const action = parseQuestionAction(payload)
+      if (action) {
+        sendAck(200, this.onQuestion(action))
+        return
+      }
+    }
     let accepted: void | { completion?: Promise<unknown> } = undefined
     if (frameType === 'event' && this.onMessage) {
       const parsed = parseFeishuReceiveEvent(payload)

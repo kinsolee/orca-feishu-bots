@@ -63,6 +63,7 @@ export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftS
       botRoutes: str(raw.editDraft.botRoutes),
       clearBotRoutes: Boolean(raw.editDraft.clearBotRoutes), allowedChatIds: str(raw.editDraft.allowedChatIds),
       enableOutboundMessages: raw.editDraft.enableOutboundMessages === true,
+      enableNeedsYou: raw.editDraft.enableNeedsYou === true,
       enableAttachments: raw.editDraft.enableAttachments === true,
       attachmentLookbackMinutes: normalizeAttachmentLookback(raw.editDraft.attachmentLookbackMinutes),
       enableMemberAccess: raw.editDraft.enableMemberAccess === true,
