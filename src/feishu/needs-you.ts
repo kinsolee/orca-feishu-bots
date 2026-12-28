@@ -91,7 +91,7 @@ export function readAnswers({ decisions }: Question, action: QuestionAction): st
   for (const [i, { replies, multi }] of decisions.entries()) {
     const value = action.form?.['q' + i]
     if (!replies?.length) {
-      if (typeof value !== 'string' || !value.trim() || value.length > 1000) return
+      if (typeof value !== 'string' || !value.trim()) return
       answers.push(value.trim())
       continue
     }

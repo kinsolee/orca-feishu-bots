@@ -12,7 +12,7 @@ import type { BotDispatcher } from './webhook'
 export const CARD_KEY = 'feishu-bots:needs-you:v1'
 const RETENTION = 30 * 24 * 60 * 60_000
 const MAX_SENDS = 3
-const MAX_PATCH_FAILURES = 5
+const PATCH_DELAYS_MS = [30_000, 120_000, 600_000, 3600_000]
 const CONFIRM_MS = 90_000
 
 export interface QuestionOptions {
@@ -32,7 +32,7 @@ interface Binding {
 }
 interface Entry {
   scope: string; since: number; uid: string; number: number; bot: string; event: string; version: number
-  createdAt?: number; submittedAt?: number; patchFailures?: number; restore?: boolean
+  createdAt?: number; submittedAt?: number; patchFailures?: number; nextPatchAt?: number; restore?: boolean
   nonce: string; messageId?: string; commentHash?: string; waiting?: boolean
 }
 const key = (e: Entry) => digest([e.uid, e.event])
@@ -271,16 +271,21 @@ export class NeedsYou {
 
   private async patch(b: Binding, e: Entry, card: Record<string, unknown>) {
     this.check(b)
+    // Readback can run every five seconds. Only actual PATCH attempts consume the retry budget.
+    if (e.nextPatchAt && this.now() < e.nextPatchAt) return false
     try {
       await b.client.patchCard(e.messageId!, card, () => this.check(b))
       e.patchFailures = 0
+      e.nextPatchAt = undefined
+      return true
     } catch (error) {
       this.check(b)
       const patchFailures = (e.patchFailures ?? 0) + 1
-      if (patchFailures >= MAX_PATCH_FAILURES) {
+      const delay = PATCH_DELAYS_MS[patchFailures - 1]
+      if (delay === undefined) {
         await this.save(e, 'done')
         this.env.log('Needs you: card update retry limit reached')
-      } else await this.save({ ...e, patchFailures })
+      } else await this.save({ ...e, patchFailures, nextPatchAt: this.now() + delay })
       throw error
     }
   }
@@ -289,7 +294,7 @@ export class NeedsYou {
     const expired = e.submittedAt === undefined || this.now() - e.submittedAt >= CONFIRM_MS
     if (e.waiting === expired) return
     const text = expired ? '尚未确认写入，请在 Orca 核对。' : '已提交，正在写入'
-    await this.patch(b, e, statusCard(e.number, text))
+    if (!await this.patch(b, e, statusCard(e.number, text))) return
     await this.save({ ...e, waiting: expired })
   }
 
@@ -301,7 +306,7 @@ export class NeedsYou {
     const { item } = detail
     const answer = !item.people?.length && item.owner.botId === e.bot && item.owner.name === b.target ? outcome(detail, e.event, e.commentHash) : undefined
     if (answer || e.since !== b.since || !this.current(b, e, item)) {
-      await this.patch(b, e, statusCard(e.number, answer ? '已选 ✓\n' + answer : '卡片已失效'))
+      if (!await this.patch(b, e, statusCard(e.number, answer ? '已选 ✓\n' + answer : '卡片已失效'))) return
       await this.save(e, 'done')
       return
     }
@@ -312,16 +317,24 @@ export class NeedsYou {
         commentHash: undefined, submittedAt: undefined, waiting: undefined, restore: undefined }
       const card = questionCard(questionOf(detail), nonceFor(refreshed))
       if (jsonByteLength(card) > MAX_CARD_BYTES) throw new Error('Oversized card')
-      await this.patch(b, e, card)
+      if (!await this.patch(b, e, card)) return
       refreshed.patchFailures = 0
+      refreshed.nextPatchAt = undefined
       await this.save(refreshed)
       return
     }
     if (e.commentHash) return this.showProgress(b, e)
     if (!action) return
-    const answers = readAnswers(questionOf(detail), action)
+    const question = questionOf(detail)
+    const answers = readAnswers(question, action)
     if (!answers) return
-    const { payload, commentHash } = decisionRequest(b.target, item, answers, 'req_' + randomUUID(), e.messageId!)
+    const request = decisionRequest(b.target, item, answers, 'req_' + randomUUID(), e.messageId!)
+    if (!request) {
+      // Keep the same controls usable. Nothing has been reserved or dispatched.
+      await this.patch(b, e, questionCard({ ...question, title: '回复过长，未提交，请在 Orca 作答' }, nonceFor(e)))
+      return
+    }
+    const { payload, commentHash } = request
     const submitted: Entry = { ...e, commentHash, submittedAt: this.now() }
     await this.save(submitted)
     try { this.check(b) } catch (error) {
@@ -330,7 +343,9 @@ export class NeedsYou {
     }
     // A transport ACK says nothing about who won. Only readback settles the card.
     const result = await this.env.dispatcher.dispatch(payload, { webhookUrl: b.webhookUrl }).catch(() => undefined)
-    if (result?.accepted === false && positive(result.statusCode)) {
+    const status = result?.statusCode
+    // A timeout, rate limit or upstream failure cannot prove non-delivery.
+    if (result?.accepted === false && positive(status) && status >= 400 && status < 500 && status !== 408 && status !== 429) {
       this.env.log('Needs you: webhook rejected submission')
       // Rotate the controls so a replay of the rejected click cannot submit again.
       submitted.restore = true
