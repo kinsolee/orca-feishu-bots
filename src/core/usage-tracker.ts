@@ -453,13 +453,18 @@ export async function parseClaudeSessionLog(
     defaultModel?: string
     fallbackTimeMs?: number
     includeSubagents?: boolean
+    rawText?: string
   } = {}
 ): Promise<ParsedTurnResult> {
   let raw: string
-  try {
-    raw = await readFile(filePath, 'utf8')
-  } catch {
-    return { found: false, turnStartMs: options.fallbackTimeMs ?? 0, turnEndMs: options.fallbackTimeMs ?? 0, byModel: new Map(), subagentNodes: [] }
+  if (options.rawText !== undefined) {
+    raw = options.rawText
+  } else {
+    try {
+      raw = await readFile(filePath, 'utf8')
+    } catch {
+      return { found: false, turnStartMs: options.fallbackTimeMs ?? 0, turnEndMs: options.fallbackTimeMs ?? 0, byModel: new Map(), subagentNodes: [] }
+    }
   }
 
   const lines = raw.split('\n')
@@ -625,13 +630,18 @@ export async function parseAntigravitySessionLog(
     visitedConvIds?: Set<string>
     depth?: number
     maxDepth?: number
+    rawText?: string
   } = {}
 ): Promise<ParsedTurnResult> {
   let raw: string
-  try {
-    raw = await readFile(filePath, 'utf8')
-  } catch {
-    return { found: false, turnStartMs: options.fallbackTimeMs ?? 0, turnEndMs: options.fallbackTimeMs ?? 0, byModel: new Map(), subagentNodes: [] }
+  if (options.rawText !== undefined) {
+    raw = options.rawText
+  } else {
+    try {
+      raw = await readFile(filePath, 'utf8')
+    } catch {
+      return { found: false, turnStartMs: options.fallbackTimeMs ?? 0, turnEndMs: options.fallbackTimeMs ?? 0, byModel: new Map(), subagentNodes: [] }
+    }
   }
 
   // Infer current conversationId from `.../brain/<convId>/.system_generated/logs/transcript.jsonl`
@@ -921,13 +931,18 @@ export async function parseCodexSessionLog(
     anchorMarker?: string
     defaultModel?: string
     fallbackTimeMs?: number
+    rawText?: string
   } = {}
 ): Promise<ParsedTurnResult> {
   let raw: string
-  try {
-    raw = await readFile(filePath, 'utf8')
-  } catch {
-    return { found: false, turnStartMs: options.fallbackTimeMs ?? 0, turnEndMs: options.fallbackTimeMs ?? 0, byModel: new Map(), subagentNodes: [] }
+  if (options.rawText !== undefined) {
+    raw = options.rawText
+  } else {
+    try {
+      raw = await readFile(filePath, 'utf8')
+    } catch {
+      return { found: false, turnStartMs: options.fallbackTimeMs ?? 0, turnEndMs: options.fallbackTimeMs ?? 0, byModel: new Map(), subagentNodes: [] }
+    }
   }
 
   const lines = raw.split('\n')
@@ -1615,14 +1630,15 @@ export class UsageTracker {
   private async parseProviderLog(
     provider: string,
     filePath: string,
-    opts: { anchorMarker?: string; defaultModel?: string; fallbackTimeMs?: number; visitedAgyConvs?: Set<string> }
+    opts: { anchorMarker?: string; defaultModel?: string; fallbackTimeMs?: number; visitedAgyConvs?: Set<string>; rawText?: string }
   ): Promise<ParsedTurnResult> {
     if (provider === 'claude') {
       return parseClaudeSessionLog(filePath, {
         anchorMarker: opts.anchorMarker,
         defaultModel: opts.defaultModel,
         fallbackTimeMs: opts.fallbackTimeMs,
-        includeSubagents: true
+        includeSubagents: true,
+        rawText: opts.rawText
       })
     }
     if (provider === 'antigravity') {
@@ -1632,14 +1648,16 @@ export class UsageTracker {
         fallbackTimeMs: opts.fallbackTimeMs,
         agySessionsDir: this.agySessionsDir,
         visitedConvIds: opts.visitedAgyConvs,
-        maxDepth: this.maxDepth
+        maxDepth: this.maxDepth,
+        rawText: opts.rawText
       })
     }
     if (provider === 'codex') {
       return parseCodexSessionLog(filePath, {
         anchorMarker: opts.anchorMarker,
         defaultModel: opts.defaultModel,
-        fallbackTimeMs: opts.fallbackTimeMs
+        fallbackTimeMs: opts.fallbackTimeMs,
+        rawText: opts.rawText
       })
     }
     return { found: false, turnStartMs: opts.fallbackTimeMs ?? 0, turnEndMs: opts.fallbackTimeMs ?? 0, byModel: new Map(), subagentNodes: [] }
@@ -1700,10 +1718,11 @@ export class UsageTracker {
       const filePath = await this.findNativeLogForSession(s, dirHint)
       if (!filePath || checkedPaths.has(filePath)) continue
       checkedPaths.add(filePath)
+      let text: string
       try {
         const st = await stat(filePath)
         if (!st.isFile() || st.size <= 0 || st.size > maxCandidateFileBytes) continue
-        const text = await readFile(filePath, 'utf8')
+        text = await readFile(filePath, 'utf8')
         if (!text.includes(target.requestId)) continue
       } catch {
         continue
@@ -1711,7 +1730,8 @@ export class UsageTracker {
       const parsed = await this.parseProviderLog(s.provider, filePath, {
         anchorMarker: target.requestId,
         defaultModel: s.model ?? undefined,
-        fallbackTimeMs: target.createdAt
+        fallbackTimeMs: target.createdAt,
+        rawText: text
       })
       if (parsed.found) {
         return { session: s, provider: s.provider, filePath, parsed }
@@ -1764,15 +1784,17 @@ export class UsageTracker {
       .slice(0, this.maxFallbackFiles)
 
     for (const item of fallbackFiles) {
+      let text: string
       try {
-        const text = await readFile(item.path, 'utf8')
+        text = await readFile(item.path, 'utf8')
         if (!text.includes(target.requestId)) continue
       } catch {
         continue
       }
       const parsed = await this.parseProviderLog(item.provider, item.path, {
         anchorMarker: target.requestId,
-        fallbackTimeMs: target.createdAt
+        fallbackTimeMs: target.createdAt,
+        rawText: text
       })
       if (parsed.found) {
         return { session: null, provider: item.provider, filePath: item.path, parsed }
