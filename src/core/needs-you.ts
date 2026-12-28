@@ -46,7 +46,7 @@ export class NeedsYou {
   private readonly pending = new Map<string, Entry>()
   private readonly done = new Map<string, number>()
   private readonly now: () => number
-  private readonly busy = new Set<string>()
+  private readonly busy = new Map<string, symbol>()
   private timer?: ReturnType<typeof setInterval>
   private scanning = false
   private receiptDirty = false
@@ -269,10 +269,17 @@ export class NeedsYou {
     await this.save(e)
   }
 
+  private clearNotice(e: Entry) {
+    delete e.oversizeNotice
+    delete e.patchFailures
+  }
+
   private async patch(b: Binding, e: Entry, card: Record<string, unknown>, notice?: 'oversize') {
     this.check(b)
     // Readback can run every five seconds. Only actual PATCH attempts consume the retry budget.
     if (e.nextPatchAt && this.now() < e.nextPatchAt) return false
+    // Keep the message cooldown but never charge notice failures to another update.
+    if (!notice && e.oversizeNotice) this.clearNotice(e)
     try {
       await b.client.patchCard(e.messageId!, card, () => this.check(b))
       e.patchFailures = 0
@@ -283,16 +290,21 @@ export class NeedsYou {
       if (!notice) this.check(b)
       const patchFailures = (e.patchFailures ?? 0) + 1
       const delay = PATCH_DELAYS_MS[patchFailures - 1]
-      if (delay === undefined) {
-        await this.save(e, 'done')
-        this.env.log('Needs you: card update retry limit reached')
-      } else if (notice) {
-        // Keep the same entry so a shorter reply queued during PATCH stays valid.
-        e.oversizeNotice = true
-        e.patchFailures = patchFailures
-        e.nextPatchAt = this.now() + delay
+      if (notice) {
+        // Drop only the notice at the limit. Queued replies still reference this entry.
+        if (delay === undefined) {
+          this.clearNotice(e)
+          delete e.nextPatchAt
+        } else {
+          e.oversizeNotice = true
+          e.patchFailures = patchFailures
+          e.nextPatchAt = this.now() + delay
+        }
         this.receiptDirty = true
         await this.persist()
+      } else if (delay === undefined) {
+        await this.save(e, 'done')
+        this.env.log('Needs you: card update retry limit reached')
       } else await this.save({ ...e, patchFailures, nextPatchAt: this.now() + delay })
       throw error
     }
@@ -302,7 +314,7 @@ export class NeedsYou {
     const card = questionCard({ ...question, title: '内容过长，未提交，请在 Orca 作答' }, nonceFor(e))
     // Store only failed notices, never the answer or a submission lock.
     if (await this.patch(b, e, card, 'oversize') && e.oversizeNotice) {
-      delete e.oversizeNotice
+      this.clearNotice(e)
       this.receiptDirty = true
       await this.persist()
     }
@@ -350,9 +362,14 @@ export class NeedsYou {
     const answers = readAnswers(question, action)
     if (!answers) return
     const request = decisionRequest(b.target, item, answers, 'req_' + randomUUID(), e.messageId!)
-    if (!request) return this.showOversizeNotice(b, e, question)
+    if (!request) {
+      // Nothing was submitted. Accept a corrected answer while the first PATCH is pending.
+      this.busy.delete(e.nonce)
+      return this.showOversizeNotice(b, e, question)
+    }
     const { payload, commentHash } = request
-    const submitted: Entry = { ...e, oversizeNotice: undefined, commentHash, submittedAt: this.now() }
+    const submitted: Entry = { ...e, commentHash, submittedAt: this.now() }
+    if (submitted.oversizeNotice) this.clearNotice(submitted)
     await this.save(submitted)
     try { this.check(b) } catch (error) {
       await this.save(e)
@@ -380,10 +397,13 @@ export class NeedsYou {
     const e = [...this.pending.values()].find(entry => entry.scope === b.scope && entry.since === b.since &&
       entry.messageId === action.messageId && nonceFor(entry)(choice) === action.nonce)
     if (!e?.messageId || e.commentHash || this.busy.has(e.nonce)) return refused
-    this.busy.add(e.nonce)
+    const ticket = Symbol()
+    this.busy.set(e.nonce, ticket)
     void this.serial(async () => {
       if (this.pending.get(key(e)) === e) await this.reconcile(b, e, action)
-    }).catch(() => this.env.log('Needs you: answer unconfirmed')).finally(() => this.busy.delete(e.nonce))
+    }).catch(() => this.env.log('Needs you: answer unconfirmed')).finally(() => {
+      if (this.busy.get(e.nonce) === ticket) this.busy.delete(e.nonce)
+    })
     return { type: 'info', content: '正在核对，以卡片更新为准。' }
   }
 }

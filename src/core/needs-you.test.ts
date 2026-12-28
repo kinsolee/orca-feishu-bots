@@ -82,10 +82,10 @@ async function fixture() {
   const options = { now: () => state.now, reader, storage, dispatcher, store, client: () => client, log: (msg: string) => state.logs.push(msg) }
   const restart = () => new NeedsYou(options)
   const sync = restart()
-  const action = (card = state.sent[0].card): QuestionAction => {
+  const action = (card = state.sent[0].card, button = 0): QuestionAction => {
     const body = card.body as { elements: { tag: string; behaviors: { value: QuestionAction }[] }[] }
     const fields = body.elements.find(e => e.tag === 'form') as { elements?: typeof body.elements } | undefined
-    const value = (fields?.elements ?? body.elements).find(e => e.tag === 'button')!.behaviors[0].value
+    const value = (fields?.elements ?? body.elements).filter(e => e.tag === 'button')[button].behaviors[0].value
     return { ...value, appId: profile.appId, operator: owner.ownerOpenId, chatId: owner.ownerDmChatId, messageId: 'fake-message-1' }
   }
   const click = (override: Partial<QuestionAction> = {}) => sync.click(profile.id, client, { ...action(), ...override }).type
@@ -871,4 +871,114 @@ esac
     assert.equal(state.calls.length, 1)
     assert.ok(state.calls[0].text.includes('短回复'))
   })
+
+  const noticeDelays = [0, 30_000, 120_000, 600_000, 3600_000]
+  function* noticeCases() {
+    for (const [index, delay] of noticeDelays.entries())
+      for (const result of ['success', 'failure', 'pending'])
+        for (const input of ['short', 'option', 'oversize', 'replay'])
+          for (const reboot of [false, true])
+            for (const when of ['before', 'after'])
+              yield { index, delay, result, input, reboot, when }
+  }
+
+  for (const { index, delay, result, input, reboot, when } of noticeCases()) {
+    const attempt = index + 1
+    test(['notice', attempt, result, input, reboot ? 'restart' : 'live', when].join(' '), async () => {
+      const { state, detail, sync, client, action, db, restart, answered } = await fixture()
+      const long = '例'.repeat(900)
+      const option = input === 'option'
+      const valid = option || input === 'short'
+      detail.item.question = { eventId: 'e41', text: '示例问题', decisions: option
+        ? [{ question: '选择', replies: [{ label: '蓝' }, { label: long }] }] : undefined }
+      await sync.poll()
+      const old = action()
+      detail.item.version++
+      await sync.poll()
+      const card = state.patched[0]
+      const current = action(card)
+      assert.ok(old.nonce !== current.nonce)
+      const oversized = option ? action(card, 1) : { ...current, form: { q0: long } }
+      const reply = input === 'oversize' ? oversized : option ? current :
+        { ...(input === 'replay' ? old : current), form: { q0: '短回复' } }
+      let active = sync
+      const resume = async () => {
+        await active.stop()
+        active = restart()
+        await active.preload()
+      }
+      const submit = (a: QuestionAction) => active.click(profile.id, client, a).type
+      const update = async (i: number) => {
+        if (i) await active.poll()
+        else {
+          assert.equal(submit(oversized), 'info')
+          await active.preload() // Drain the first click without starting another scan.
+        }
+      }
+      state.failPatch = true
+      for (let i = 0; i < index; i++) {
+        state.now += noticeDelays[i]
+        await update(i)
+      }
+      assert.equal(state.patches, attempt) // Includes the initial version refresh.
+      if (reboot && when === 'before') await resume()
+      state.now += delay
+      const patch = client.patchCard
+      let toast = '', attempted = false, updated = false
+      let release!: () => void, started!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const entered = new Promise<void>(resolve => { started = resolve })
+      client.patchCard = async (...args) => {
+        attempted = true
+        client.patchCard = patch
+        if (when === 'before') toast = submit(reply)
+        started()
+        if (result === 'pending') await gate
+        state.failPatch = result !== 'success'
+        try {
+          await patch(...args)
+          updated = true
+        } finally { state.failPatch = false }
+      }
+      const updating = update(index)
+      await Promise.race([entered, updating])
+      assert.ok(attempted)
+      if (result === 'pending') {
+        assert.equal(state.calls.length, 0)
+        assert.equal(state.patches, attempt)
+      }
+      release()
+      await updating
+      assert.equal(updated, result === 'success')
+      if (when === 'after') {
+        if (reboot) await resume()
+        toast = submit(reply)
+      }
+      await active.preload()
+      assert.equal(state.calls.length, valid ? 1 : 0)
+      assert.equal(toast, input === 'replay' ? 'error' : 'info')
+      if (valid) {
+        assert.ok(state.calls[0].text.includes('--expected-version 4 '))
+        assert.ok(state.calls[0].text.includes(option ? '蓝' : '短回复'))
+        assert.equal(submit(reply), 'error')
+      }
+      const records = () => db.get(CARD_KEY) as { nonce?: string; commentHash?: string; done?: string }[]
+      assert.equal(records().length, 1)
+      assert.equal(digest([records()[0].nonce, current.choice ?? 'form']), current.nonce)
+      assert.equal(!!records()[0].commentHash, valid)
+      assert.ok(!JSON.stringify(records()).includes(long))
+      const patches = state.patches
+      state.now += 3600_000
+      await active.poll()
+      if (attempt === 5 && input === 'replay') assert.equal(state.patches, patches)
+      assert.ok(records()[0].nonce)
+      if (valid) commit(state.calls[0], detail)
+      else if (when === 'before') answered()
+      else { detail.item.status = 'done'; detail.item.question = null; detail.item.version++ }
+      await active.poll()
+      await active.poll()
+      assert.ok(records()[0].done)
+      assert.deepEqual([state.calls.length, state.sent.length], [valid ? 1 : 0, 1])
+    })
+  }
 })
