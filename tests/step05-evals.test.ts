@@ -98,6 +98,15 @@ function runCmd(
   })
 }
 
+function hasBinary(cmd: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, ['--version'], { stdio: ['pipe', 'pipe', 'pipe'] })
+    child.on('error', () => resolve(false))
+    child.on('exit', (code) => resolve(code === 0))
+    child.stdin.end()
+  })
+}
+
 describe('Cluster 11: Plugin/Runtime Harness & Typecheck Friction', () => {
   test('11.1 AGENTS.md and CLAUDE.md exist and document runtime, typecheck:ci vs tsconfig.json, and verify workflow', async () => {
     await access(join(REPO_ROOT, 'AGENTS.md'))
@@ -395,34 +404,51 @@ describe('Cluster 4: Zsh / JSON Pipe Safety in Scripts & CLI', () => {
     assert.ok(Array.isArray(parsed.scenarios))
   })
 
-  test('4.2 orca plugin validate --json outputs valid non-empty JSON on both success and error, and install.sh tolerates empty JSON', async () => {
-    const okRes = await runCmd('orca', ['plugin', 'validate', '.', '--json'])
-    assert.equal(okRes.code, 0, `orca plugin validate failed: ${okRes.stderr}`)
-    const okJson = JSON.parse(okRes.stdout) as { ok: boolean }
-    assert.equal(okJson.ok, true)
+  test('4.2 CLI/script JSON pipelines output valid JSON and tolerate empty or malformed JSON inputs', async () => {
+    if (await hasBinary('orca')) {
+      const okRes = await runCmd('orca', ['plugin', 'validate', '.', '--json'])
+      assert.equal(okRes.code, 0, `orca plugin validate failed: ${okRes.stderr}`)
+      const okJson = JSON.parse(okRes.stdout) as { ok: boolean }
+      assert.equal(okJson.ok, true)
 
-    const missingDir = join(tmpdir(), `step05-missing-plugin-${Date.now()}`)
-    const errRes = await runCmd('orca', ['plugin', 'validate', missingDir, '--json'])
-    assert.notEqual(errRes.code, 0)
-    const errJson = JSON.parse(errRes.stdout) as { ok: boolean; error?: { code?: string } }
-    assert.equal(errJson.ok, false)
-    assert.equal(typeof errJson.error?.code, 'string')
+      const missingDir = join(tmpdir(), `step05-missing-plugin-${Date.now()}`)
+      const errRes = await runCmd('orca', ['plugin', 'validate', missingDir, '--json'])
+      assert.notEqual(errRes.code, 0)
+      const errJson = JSON.parse(errRes.stdout) as { ok: boolean; error?: { code?: string } }
+      assert.equal(errJson.ok, false)
+      assert.equal(typeof errJson.error?.code, 'string')
+    }
 
-    // Verify install.sh python fallback handles empty stdin/file safely (no JSONDecodeError crash).
+    // Verify install.sh python fallback handles empty and malformed inputs safely (no JSONDecodeError crash).
     const installSh = await readFile(join(REPO_ROOT, 'scripts', 'install.sh'), 'utf8')
     const match = installSh.match(/python3 - [^\n]+<<'PY'\n([\s\S]*?)\nPY\b/)
     assert.ok(match?.[1], 'install.sh python fallback heredoc missing')
     const dir = await mkdtemp(join(tmpdir(), 'step05-install-json-'))
     try {
       const emptyFile = join(dir, 'empty.json')
+      const badFile = join(dir, 'bad.json')
       const outDir = join(dir, 'out')
       await mkdir(outDir, { recursive: true })
       await writeFile(emptyFile, '', 'utf8')
-      const pyRes = await runCmd('python3', ['-c', match[1], emptyFile, outDir, 'yakwu/orca-feishu-bots'])
-      assert.equal(pyRes.code, 0, `install.sh python fallback crashed on empty input: ${pyRes.stderr}`)
+      await writeFile(badFile, '{not-json', 'utf8')
+      const emptyRes = await runCmd('python3', ['-c', match[1], emptyFile, outDir, 'yakwu/orca-feishu-bots'])
+      assert.equal(emptyRes.code, 0, `install.sh python fallback crashed on empty input: ${emptyRes.stderr}`)
+      const badRes = await runCmd('python3', ['-c', match[1], badFile, outDir, 'yakwu/orca-feishu-bots'])
+      assert.equal(badRes.code, 0, `install.sh python fallback crashed on malformed input: ${badRes.stderr}`)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+
+    // Verify mcp-bridge ignores malformed stdin lines and still emits valid JSON-RPC error output.
+    const missingRuntime = join(tmpdir(), `step05-pipe-missing-${Date.now()}.json`)
+    const bridgeRes = await runCmd('bun', ['scripts/mcp-bridge.ts'], {
+      env: { ORCA_FEISHU_BOTS_RUNTIME: missingRuntime },
+      stdinText: `not-json\n${JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list' })}\n`
+    })
+    assert.equal(bridgeRes.code, 0)
+    const bridgeJson = JSON.parse(bridgeRes.stdout.trim()) as { id: number; error?: { code: number; message: string } }
+    assert.equal(bridgeJson.id, 7)
+    assert.equal(typeof bridgeJson.error?.code, 'number')
   })
 
   test('4.3 AGENTS.md documents zsh glob quoting, JSON pipe guards, and no sleep polling', async () => {
