@@ -750,4 +750,125 @@ esac
     assert.equal(state.calls.length, 1)
     assert.equal(state.sent.length, 1)
   })
+
+  const notice = '内容过长，未提交，请在 Orca 作答'
+
+  async function failedNotice(disconnect = false) {
+    const f = await fixture()
+    f.detail.item.question = { eventId: 'e41', text: '示例问题' }
+    await f.sync.poll()
+    f.state.failPatch = true
+    if (disconnect) {
+      const patch = f.client.patchCard
+      f.client.patchCard = async (...args) => {
+        try { return await patch(...args) } finally { f.state.connected = false }
+      }
+    }
+    const answer = '例'.repeat(700)
+    assert.equal(f.click({ form: { q0: answer } }), 'info')
+    await f.sync.poll()
+    assert.deepEqual([f.state.calls.length, f.state.patches, f.state.patched.length], [0, 1, 0])
+    const saved = JSON.stringify(f.db.get(CARD_KEY))
+    assert.ok(saved.includes('"oversizeNotice":true'))
+    assert.equal(saved.includes(answer), false)
+    assert.equal(saved.includes('commentHash'), false)
+    return f
+  }
+
+  for (const reboot of [false, true]) {
+    test('retry oversized notice once after backoff' + (reboot ? ' across restart' : ''), async () => {
+      const { sync, state, restart, action, db } = await failedNotice(reboot)
+      if (reboot) await sync.stop()
+      const active = reboot ? restart() : sync
+      state.connected = true
+      state.failPatch = false
+      state.now += 29_999
+      await active.poll()
+      assert.equal(state.patches, 1)
+      state.now++
+      await active.poll()
+      assert.equal(state.patches, 2)
+      assert.ok(JSON.stringify(state.patched).includes(notice))
+      assert.equal(action(state.patched[0]).nonce, action().nonce)
+      assert.equal(JSON.stringify(db.get(CARD_KEY)).includes('oversizeNotice'), false)
+      await active.stop()
+      state.now += 120_000
+      await restart().poll()
+      assert.deepEqual([state.patches, state.sent.length, state.calls.length], [2, 1, 0])
+    })
+  }
+
+  test('shorter reply supersedes a failed notice before recovery', async () => {
+    const { sync, state, click, detail, restart, db } = await failedNotice()
+    assert.equal(click({ form: { q0: '短回复' } }), 'info')
+    await sync.poll()
+    assert.equal(state.calls.length, 1)
+    assert.ok(state.calls[0].text.includes('短回复'))
+    assert.equal(JSON.stringify(db.get(CARD_KEY)).includes('oversizeNotice'), false)
+    commit(state.calls[0], detail)
+    await sync.stop()
+    state.failPatch = false
+    state.now += 30_000
+    await restart().poll()
+    assert.ok(JSON.stringify(state.patched).includes('已选'))
+    assert.equal(JSON.stringify(state.patched).includes('未提交'), false)
+    assert.equal(state.calls.length, 1)
+  })
+
+  for (const result of ['已选', '卡片已失效']) {
+    test('final Orca state supersedes a failed notice: ' + result, async () => {
+      const { sync, state, answered, detail, restart } = await failedNotice()
+      if (result === '已选') answered()
+      else { detail.item.question = null; detail.item.status = 'done'; detail.item.version++ }
+      await sync.poll()
+      await sync.stop()
+      state.failPatch = false
+      state.now += 30_000
+      const resumed = restart()
+      await resumed.poll()
+      await resumed.poll()
+      assert.deepEqual([state.patched.length, state.calls.length], [1, 0])
+      assert.ok(JSON.stringify(state.patched).includes(result))
+      assert.equal(JSON.stringify(state.patched).includes('未提交'), false)
+    })
+  }
+
+  test('failed button restoration after explicit rejection retries across restart', async () => {
+    const { sync, state, action, click, restart, client } = await fixture()
+    await sync.poll()
+    state.result = { accepted: false, statusCode: 403 }
+    state.failPatch = true
+    click()
+    await sync.poll()
+    assert.equal(state.patches, 1)
+    await sync.stop()
+    state.failPatch = false
+    state.now += 30_000
+    const resumed = restart()
+    await resumed.poll()
+    const fresh = action(state.patched[0])
+    assert.ok(fresh.nonce !== action().nonce)
+    assert.equal(resumed.click(profile.id, client, action()).type, 'error')
+    assert.equal(state.calls.length, 1)
+    state.result = { accepted: true }
+    assert.equal(resumed.click(profile.id, client, fresh).type, 'info')
+    await resumed.poll()
+    assert.equal(state.calls.length, 2)
+  })
+
+  test('short reply queued during another failed notice update is still submitted', async () => {
+    const { sync, state, client, click } = await failedNotice()
+    const patch = client.patchCard
+    let toast = ''
+    client.patchCard = async (...args) => {
+      toast = click({ form: { q0: '短回复' } })
+      return patch(...args)
+    }
+    state.now += 30_000
+    await sync.poll()
+    await sync.poll()
+    assert.equal(toast, 'info')
+    assert.equal(state.calls.length, 1)
+    assert.ok(state.calls[0].text.includes('短回复'))
+  })
 })

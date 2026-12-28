@@ -1,7 +1,7 @@
 // Owner-DM port of yakwu/orca-feishu-bots 0.9.1 NeedsYou (© 2026 yakwu, MIT).
 import { randomUUID } from 'node:crypto'
 import { jsonByteLength, MAX_CARD_BYTES } from '../feishu/cards'
-import { questionCard, readAnswers, statusCard, type QuestionAction, type QuestionHandler } from '../feishu/needs-you'
+import { questionCard, readAnswers, statusCard, type Question, type QuestionAction, type QuestionHandler } from '../feishu/needs-you'
 import type { FeishuClient } from '../feishu/types'
 import { decisionRequest, digest, outcome, questionOf, validId, type Detail, type Item, type ItemReader } from './needs-you-items'
 import { resolveBotRoutes } from './routes'
@@ -33,7 +33,7 @@ interface Binding {
 interface Entry {
   scope: string; since: number; uid: string; number: number; bot: string; event: string; version: number
   createdAt?: number; submittedAt?: number; patchFailures?: number; nextPatchAt?: number; restore?: boolean
-  nonce: string; messageId?: string; commentHash?: string; waiting?: boolean
+  nonce: string; messageId?: string; commentHash?: string; waiting?: boolean; oversizeNotice?: boolean
 }
 const key = (e: Entry) => digest([e.uid, e.event])
 const nonceFor = (e: Entry) => (choice?: number) => digest([e.nonce, choice ?? 'form'])
@@ -269,7 +269,7 @@ export class NeedsYou {
     await this.save(e)
   }
 
-  private async patch(b: Binding, e: Entry, card: Record<string, unknown>) {
+  private async patch(b: Binding, e: Entry, card: Record<string, unknown>, notice?: 'oversize') {
     this.check(b)
     // Readback can run every five seconds. Only actual PATCH attempts consume the retry budget.
     if (e.nextPatchAt && this.now() < e.nextPatchAt) return false
@@ -279,14 +279,32 @@ export class NeedsYou {
       e.nextPatchAt = undefined
       return true
     } catch (error) {
-      this.check(b)
+      // If the socket dropped during the first notice, still save its retry intent.
+      if (!notice) this.check(b)
       const patchFailures = (e.patchFailures ?? 0) + 1
       const delay = PATCH_DELAYS_MS[patchFailures - 1]
       if (delay === undefined) {
         await this.save(e, 'done')
         this.env.log('Needs you: card update retry limit reached')
+      } else if (notice) {
+        // Keep the same entry so a shorter reply queued during PATCH stays valid.
+        e.oversizeNotice = true
+        e.patchFailures = patchFailures
+        e.nextPatchAt = this.now() + delay
+        this.receiptDirty = true
+        await this.persist()
       } else await this.save({ ...e, patchFailures, nextPatchAt: this.now() + delay })
       throw error
+    }
+  }
+
+  private async showOversizeNotice(b: Binding, e: Entry, question: Question) {
+    const card = questionCard({ ...question, title: '内容过长，未提交，请在 Orca 作答' }, nonceFor(e))
+    // Store only failed notices, never the answer or a submission lock.
+    if (await this.patch(b, e, card, 'oversize') && e.oversizeNotice) {
+      delete e.oversizeNotice
+      this.receiptDirty = true
+      await this.persist()
     }
   }
 
@@ -314,7 +332,7 @@ export class NeedsYou {
       // Unrelated edits invalidate the old controls. Refresh in place without
       // applying the old click to a new version.
       const refreshed = { ...e, version: item.version, nonce: randomUUID(),
-        commentHash: undefined, submittedAt: undefined, waiting: undefined, restore: undefined }
+        commentHash: undefined, submittedAt: undefined, waiting: undefined, restore: undefined, oversizeNotice: undefined }
       const card = questionCard(questionOf(detail), nonceFor(refreshed))
       if (jsonByteLength(card) > MAX_CARD_BYTES) throw new Error('Oversized card')
       if (!await this.patch(b, e, card)) return
@@ -324,18 +342,17 @@ export class NeedsYou {
       return
     }
     if (e.commentHash) return this.showProgress(b, e)
-    if (!action) return
+    if (!action) {
+      if (e.oversizeNotice) await this.showOversizeNotice(b, e, questionOf(detail))
+      return
+    }
     const question = questionOf(detail)
     const answers = readAnswers(question, action)
     if (!answers) return
     const request = decisionRequest(b.target, item, answers, 'req_' + randomUUID(), e.messageId!)
-    if (!request) {
-      // Keep the same controls usable. Nothing has been reserved or dispatched.
-      await this.patch(b, e, questionCard({ ...question, title: '回复过长，未提交，请在 Orca 作答' }, nonceFor(e)))
-      return
-    }
+    if (!request) return this.showOversizeNotice(b, e, question)
     const { payload, commentHash } = request
-    const submitted: Entry = { ...e, commentHash, submittedAt: this.now() }
+    const submitted: Entry = { ...e, oversizeNotice: undefined, commentHash, submittedAt: this.now() }
     await this.save(submitted)
     try { this.check(b) } catch (error) {
       await this.save(e)
