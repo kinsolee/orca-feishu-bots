@@ -325,6 +325,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const next = parseGlobalSettings((await orca.settings.get()) as Record<string, unknown>)
       const portChanged = next.callbackPort !== settings.callbackPort
       const usageChanged = next.enableUsageAttribution !== settings.enableUsageAttribution
+      if (!settings.autoConnect && next.autoConnect) await manager.resetNeedsYouSince()
       settings = next
       if (portChanged) await startCallbackServer(settings.callbackPort).catch((err) => log(`callback server restart failed: ${errText(err)}`))
       if (usageChanged) manager.syncUsageAttributionSetting()

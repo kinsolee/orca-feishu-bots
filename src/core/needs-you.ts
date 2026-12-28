@@ -10,7 +10,13 @@ import { createSerialQueue, unrefTimer } from './utils'
 import type { BotDispatcher } from './webhook'
 
 export const CARD_KEY = 'feishu-bots:needs-you:v1'
+const RETENTION = 30 * 24 * 60 * 60_000
+const MAX_SENDS = 3
+const MAX_PATCH_FAILURES = 5
+const CONFIRM_MS = 90_000
+
 export interface QuestionOptions {
+  now?: () => number
   reader: ItemReader
   storage: KeyValueStorage
   dispatcher: BotDispatcher
@@ -26,6 +32,7 @@ interface Binding {
 }
 interface Entry {
   scope: string; since: number; uid: string; number: number; bot: string; event: string; version: number
+  createdAt?: number; submittedAt?: number; patchFailures?: number; restore?: boolean
   nonce: string; messageId?: string; commentHash?: string; waiting?: boolean
 }
 const key = (e: Entry) => digest([e.uid, e.event])
@@ -37,6 +44,8 @@ export class NeedsYou {
   private readonly serial = createSerialQueue()
   private readonly cards: BoundedCollection
   private readonly pending = new Map<string, Entry>()
+  private readonly done = new Map<string, number>()
+  private readonly now: () => number
   private readonly busy = new Set<string>()
   private timer?: ReturnType<typeof setInterval>
   private scanning = false
@@ -45,11 +54,21 @@ export class NeedsYou {
   private stopped = false
 
   constructor(private env: Environment) {
+    this.now = env.now ?? Date.now
     this.cards = new BoundedCollection(env.storage, CARD_KEY)
   }
 
+  async preload() {
+    await this.serial(async () => { await this.load(); await this.prune() }).catch(() => this.env.log('Needs you: preload deferred'))
+  }
+
   start() {
-    this.timer = unrefTimer(setInterval(() => void this.poll(), 30_000))
+    let tick = 0
+    this.timer = unrefTimer(setInterval(() => {
+      // A short confirmation tick must not preempt the regular scan.
+      if (++tick % 6 === 0) void this.poll()
+      else if ([...this.pending.values()].some(e => e.commentHash && !e.waiting)) void this.poll(true)
+    }, 5_000))
   }
 
   async stop() {
@@ -83,29 +102,54 @@ export class NeedsYou {
 
   private async load() {
     if (this.loaded) return
-    const entries = await this.cards.load() as unknown as Entry[]
+    const entries = await this.cards.load() as unknown as (Entry | { done: string; at: number })[]
     for (const e of entries) {
-      if (!e?.scope || !positive(e.since) || !e.uid || !positive(e.number) || !e.bot || !validId(e.event) || !positive(e.version) || !e.nonce) {
-        throw new Error('Invalid decision store')
+      if (e && 'done' in e && typeof e.done === 'string' && positive(e.at)) continue
+      if (!e || 'done' in e || !e.scope || !positive(e.since) || !e.uid || !positive(e.number) || !e.bot ||
+          !validId(e.event) || !positive(e.version) || !e.nonce) throw new Error('Invalid decision store')
+    }
+    for (const e of entries) {
+      if ('done' in e) this.done.set(e.done, e.at)
+      else {
+        if (!e.createdAt) { e.createdAt = this.now(); this.receiptDirty = true }
+        this.pending.set(key(e), e)
       }
     }
-    for (const e of entries) this.pending.set(key(e), e)
     this.loaded = true
   }
 
-  // A reservation must be durable before either external side effect. A missing
-  // message id after a crash means unknown delivery, never permission to resend.
-  private async save(e: Entry, remove = false) {
-    const next = new Map(this.pending)
-    if (remove) next.delete(key(e))
-    else next.set(key(e), e)
-    await this.cards.save([...next.values()])
+  private async persist(pending = this.pending, done = this.done) {
+    await this.cards.save([...pending.values(), ...Array.from(done, ([done, at]) => ({ done, at }))])
     this.receiptDirty = false
-    if (remove) this.pending.delete(key(e))
-    else this.pending.set(key(e), e)
   }
 
-  async poll() {
+  // Prune only beyond the same age gate enforced against the original ask in post().
+  private async prune() {
+    const cutoff = this.now() - RETENTION
+    for (const [id, at] of this.done) {
+      if (at <= cutoff) { this.done.delete(id); this.receiptDirty = true }
+    }
+    for (const [id, e] of this.pending) {
+      if (e.createdAt! <= cutoff) { this.pending.delete(id); this.receiptDirty = true }
+    }
+    if (this.receiptDirty) await this.persist()
+  }
+
+  // Only a proven pre-POST cancellation can release the send reservation.
+  private async save(e: Entry, mode: 'keep' | 'release' | 'done' = 'keep') {
+    const next = new Map(this.pending)
+    const id = key(e)
+    if (mode === 'keep') next.set(id, e)
+    else next.delete(id)
+    const done = new Map(this.done)
+    if (mode === 'done') done.set(id, this.now())
+    await this.persist(next, done)
+    if (mode === 'keep') this.pending.set(id, e)
+    else this.pending.delete(id)
+    if (mode === 'done') this.done.set(id, done.get(id)!)
+  }
+
+  async poll(confirmOnly = false) {
     if (this.stopped || this.scanning) return
     this.scanning = true
     try {
@@ -115,19 +159,17 @@ export class NeedsYou {
         try {
           await this.serial(async () => {
             await this.load()
-            if (this.receiptDirty) {
-              await this.cards.save([...this.pending.values()])
-              this.receiptDirty = false
-            }
+            await this.prune()
           })
           for (const e of [...this.pending.values()]) {
+            if (confirmOnly && (!e.commentHash || e.waiting)) continue
             if (e.scope !== b.scope || !e.messageId) continue
             this.check(b)
             await this.serial(async () => {
               if (this.pending.get(key(e)) === e) await this.reconcile(b, e)
             }).catch(() => this.env.log('Needs you: reconciliation deferred'))
           }
-          await this.scan(b)
+          if (!confirmOnly) await this.scan(b)
         } catch { this.env.log('Needs you: scan deferred') }
       }
     } finally { this.scanning = false }
@@ -135,20 +177,28 @@ export class NeedsYou {
 
   private async scan(b: Binding) {
     const cursors = new Set<string>()
+    let remaining = MAX_SENDS
     let cursor: string | undefined
     do {
       this.check(b)
       const page = await this.env.reader.list(b.target, cursor)
       for (const item of page.items) {
         const event = item.question?.eventId
+        if (item.status !== 'needs_you') continue
+        if (!validId(event)) {
+          this.env.log('Needs you: invalid question event')
+          continue
+        }
         if ((item.lastActivityAt !== undefined && item.lastActivityAt <= b.since) ||
-            item.people?.length || !validId(event) || item.status !== 'needs_you' || !positive(item.number) || !item.uid ||
+            item.people?.length || !positive(item.number) || !item.uid ||
             !page.botId || item.owner.botId !== page.botId || item.owner.name !== b.target) continue
         const entry: Entry = { scope: b.scope, since: b.since, uid: item.uid, number: item.number, bot: page.botId,
           event, version: item.version, nonce: randomUUID() }
-        if (this.pending.has(key(entry))) continue
+        if (this.pending.has(key(entry)) || this.done.has(key(entry))) continue
         this.check(b)
         await this.serial(() => this.post(b, entry)).catch(() => this.env.log('Needs you: could not verify or send card'))
+        // Unknown delivery consumes a slot too. Never let a page boundary reset the budget.
+        if (this.pending.has(key(entry)) && --remaining === 0) return
       }
       cursor = page.nextCursor
       if (!cursor || cursors.has(cursor)) return
@@ -187,9 +237,11 @@ export class NeedsYou {
 
   private async post(b: Binding, e: Entry) {
     const detail = await this.detail(b, e)
-    if (!this.current(b, e, detail.item) || this.pending.has(key(e))) return
+    if (!this.current(b, e, detail.item) || this.pending.has(key(e)) || this.done.has(key(e))) return
     const ask = detail.events.find(event => event.id === e.event)
-    if (!ask || ask.actor.kind !== 'bot' || ask.actor.botId !== e.bot || !(ask.at > b.since)) return
+    if (!ask || ask.actor.kind !== 'bot' || ask.actor.botId !== e.bot || !positive(ask.at) ||
+        ask.at <= b.since || ask.at <= this.now() - RETENTION || ask.at > this.now()) return
+    e.createdAt = this.now()
     e.version = detail.item.version
     const card = questionCard(questionOf(detail), nonceFor(e))
     if (jsonByteLength(card) > MAX_CARD_BYTES) throw new Error('Oversized card')
@@ -207,7 +259,7 @@ export class NeedsYou {
       }, beforePost)
       messageId = receipt.messageId
     } catch (error) {
-      if (prevented) await this.save(e, true)
+      if (prevented) await this.save(e, 'release')
       throw error
     }
     if (!messageId) throw new Error('Unknown delivery')
@@ -219,46 +271,73 @@ export class NeedsYou {
 
   private async patch(b: Binding, e: Entry, card: Record<string, unknown>) {
     this.check(b)
-    await b.client.patchCard(e.messageId!, card, () => this.check(b))
+    try {
+      await b.client.patchCard(e.messageId!, card, () => this.check(b))
+      e.patchFailures = 0
+    } catch (error) {
+      this.check(b)
+      const patchFailures = (e.patchFailures ?? 0) + 1
+      if (patchFailures >= MAX_PATCH_FAILURES) {
+        await this.save(e, 'done')
+        this.env.log('Needs you: card update retry limit reached')
+      } else await this.save({ ...e, patchFailures })
+      throw error
+    }
+  }
+
+  private async showProgress(b: Binding, e: Entry) {
+    const expired = e.submittedAt === undefined || this.now() - e.submittedAt >= CONFIRM_MS
+    if (e.waiting === expired) return
+    const text = expired ? '尚未确认写入，请在 Orca 核对。' : '已提交，正在写入'
+    await this.patch(b, e, statusCard(e.number, text))
+    await this.save({ ...e, waiting: expired })
   }
 
   private async reconcile(b: Binding, e: Entry, action?: QuestionAction) {
-    const detail = await this.detail(b, e)
+    const detail = await this.detail(b, e).catch(async error => {
+      if (e.commentHash && !e.restore) await this.showProgress(b, e)
+      throw error
+    })
     const { item } = detail
     const answer = !item.people?.length && item.owner.botId === e.bot && item.owner.name === b.target ? outcome(detail, e.event, e.commentHash) : undefined
     if (answer || e.since !== b.since || !this.current(b, e, item)) {
       await this.patch(b, e, statusCard(e.number, answer ? '已选 ✓\n' + answer : '卡片已失效'))
-      await this.save(e, true)
+      await this.save(e, 'done')
       return
     }
-    if (item.version !== e.version) {
+    if (item.version !== e.version || e.restore) {
       // Unrelated edits invalidate the old controls. Refresh in place without
       // applying the old click to a new version.
-      const refreshed = { ...e, version: item.version, nonce: randomUUID(), commentHash: undefined, waiting: undefined }
-      await this.patch(b, e, questionCard(questionOf(detail), nonceFor(refreshed)))
+      const refreshed = { ...e, version: item.version, nonce: randomUUID(),
+        commentHash: undefined, submittedAt: undefined, waiting: undefined, restore: undefined }
+      const card = questionCard(questionOf(detail), nonceFor(refreshed))
+      if (jsonByteLength(card) > MAX_CARD_BYTES) throw new Error('Oversized card')
+      await this.patch(b, e, card)
+      refreshed.patchFailures = 0
       await this.save(refreshed)
       return
     }
-    if (e.commentHash) {
-      if (!e.waiting) {
-        await this.patch(b, e, statusCard(e.number, '尚未确认写入，请在 Orca 核对。'))
-        await this.save({ ...e, waiting: true })
-      }
-      return
-    }
+    if (e.commentHash) return this.showProgress(b, e)
     if (!action) return
     const answers = readAnswers(questionOf(detail), action)
     if (!answers) return
     const { payload, commentHash } = decisionRequest(b.target, item, answers, 'req_' + randomUUID(), e.messageId!)
-    const submitted = { ...e, commentHash }
+    const submitted: Entry = { ...e, commentHash, submittedAt: this.now() }
     await this.save(submitted)
     try { this.check(b) } catch (error) {
       await this.save(e)
       throw error
     }
     // A transport ACK says nothing about who won. Only readback settles the card.
-    try { await this.env.dispatcher.dispatch(payload, { webhookUrl: b.webhookUrl }) }
-    finally { await this.reconcile(b, submitted) }
+    const result = await this.env.dispatcher.dispatch(payload, { webhookUrl: b.webhookUrl }).catch(() => undefined)
+    if (result?.accepted === false && positive(result.statusCode)) {
+      this.env.log('Needs you: webhook rejected submission')
+      // Rotate the controls so a replay of the rejected click cannot submit again.
+      submitted.restore = true
+      submitted.waiting = true
+      await this.save(submitted)
+    }
+    await this.reconcile(b, submitted)
   }
 
   click(botId: string, client: FeishuClient, action: QuestionAction): ReturnType<QuestionHandler> {

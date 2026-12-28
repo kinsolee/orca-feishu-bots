@@ -135,7 +135,7 @@ export class BotManager {
     this.onSnapshotChanged = opts.onSnapshotChanged; this.now = opts.now ?? Date.now; this.log = opts.log ?? (() => undefined)
     this.clientFactory = opts.clientFactory ?? ((bot, appSecret) => new FeishuWsClient({ appId: bot.appId, appSecret, domain: bot.domain, log: this.log }))
     if (opts.questions) this.questions = new NeedsYou({
-      ...opts.questions, store: this.store, log: this.log,
+      now: this.now, ...opts.questions, store: this.store, log: this.log,
       client: id => this.getSettings().autoConnect ? this.runtimes.get(id)?.client : undefined
     })
     this.engine = new RequestEngine({
@@ -162,6 +162,18 @@ export class BotManager {
     if (this.usageTracker && this.isUsageAttributionEnabled()) {
       // Defer background attribution slightly so startup WS connect & panel paint stay responsive.
       this.scheduleStartupUsageRefresh()
+    }
+  }
+
+  // Called before exposing the new global setting, so no scan can use the old cutoff.
+  async resetNeedsYouSince(): Promise<void> {
+    if (!this.questions) return
+    const since = this.now()
+    for (const { id } of this.store.listBots()) {
+      await this.withBotLifecycleLock(id, async () => {
+        const bot = this.store.getBot(id)
+        if (bot?.autoConnect && bot.enableNeedsYou) await this.store.saveBot({ ...bot, needsYouSince: since })
+      })
     }
   }
 
@@ -347,7 +359,7 @@ export class BotManager {
         nextTargetBot === existing.targetBot && nextWebhookUrl === existing.webhookUrl
       if (sameBinding && updated.autoConnect && (input.enableNeedsYou ?? existing.enableNeedsYou) === true) {
         updated.enableNeedsYou = true
-        updated.needsYouSince = existing.enableNeedsYou && existing.needsYouSince || this.now()
+        updated.needsYouSince = existing.autoConnect && existing.enableNeedsYou && existing.needsYouSince || this.now()
       }
       if (nextSecret) { await this.secrets.set(secretKeyForBot(updated.id), nextSecret); this.secretPresence.set(updated.id, true) }
       await this.store.saveBot(updated)
@@ -357,7 +369,7 @@ export class BotManager {
       }
 
       const superseded = this.disposed || (this.connectGeneration.get(updated.id) ?? 0) !== entryGen
-      if (!updated.autoConnect && this.runtimes.has(updated.id)) {
+      if (existing.autoConnect && !updated.autoConnect && this.runtimes.has(updated.id)) {
         await this.disconnectBotInternal(updated.id, false)
       } else if (options?.deferConnect) {
         if (credsChanged && this.runtimes.has(updated.id)) await this.disconnectBotInternal(updated.id, false)
@@ -427,6 +439,10 @@ export class BotManager {
     await this.disconnectBotInternal(bot.id, false)
     if (this.isStaleConnect(bot.id, gen)) return
 
+    if (bot.autoConnect && bot.enableNeedsYou && this.getSettings().autoConnect) {
+      await this.questions?.preload()
+      if (this.isStaleConnect(bot.id, gen)) return
+    }
     const client = this.clientFactory(bot, secret)
     const runtime: BotRuntime = { client, status: client.getStatus() }
     this.runtimes.set(bot.id, runtime)
