@@ -26,6 +26,7 @@ import {
   syncStableMcpBridge
 } from './setup-guide'
 import { isLightweightTextMessage } from './request-engine'
+import { buildBridgeSnapshot, offlineStatus } from './snapshot'
 import { BoundedCollection, BridgeStore, STORAGE_KEYS, STORAGE_VALUE_BYTES, type KeyValueStorage } from './store'
 import { buildCacheFriendlyPayload, OrcaWebhookDispatcher, type BotDispatchPayload } from './webhook'
 import { MISSING_ATTACHMENT_HINT } from '../feishu/attachments'
@@ -2849,5 +2850,80 @@ describe('v0.2.3 regressions: strict JSON storage writes, saveRequest rollback, 
     const slowCode = await slowPairing
     assert.ok(slowCode.code.length > 0)
     await manager.dispose()
+  })
+
+  test('buildBridgeSnapshot aggregates multi-bot and global stats in a single pass with exact parity and groupAccess isolation', async () => {
+    const store = new BridgeStore(new MemoryStorage())
+    const now = 1_700_000_000_000
+    const botA = await store.saveBot({
+      id: 'bot_a', name: 'Bot A', appId: 'cli_a', domain: 'https://open.feishu.cn',
+      targetBot: 'OrcaA', webhookUrl: 'https://hooks.local/a', botRoutes: '', allowedChatIds: 'oc_1',
+      groupAccess: { oc_1: { wake: 'roster', roster: [{ openId: 'ou_1', label: 'U1', role: 'member' }] } },
+      allowGroupPrefixWithoutMention: false, groupReplyMode: 'in-place', autoConnect: true,
+      createdAt: now, updatedAt: now
+    })
+    const botB = await store.saveBot({
+      id: 'bot_b', name: 'Bot B', appId: 'cli_b', domain: 'https://open.feishu.cn',
+      targetBot: 'OrcaB', webhookUrl: 'https://hooks.local/b', botRoutes: '', allowedChatIds: '',
+      allowGroupPrefixWithoutMention: false, groupReplyMode: 'in-place', autoConnect: true,
+      createdAt: now + 1, updatedAt: now + 1
+    })
+    const botEmpty = await store.saveBot({
+      id: 'bot_empty', name: 'Bot Empty', appId: 'cli_e', domain: 'https://open.feishu.cn',
+      targetBot: 'OrcaE', webhookUrl: 'https://hooks.local/e', botRoutes: '', allowedChatIds: '',
+      allowGroupPrefixWithoutMention: false, groupReplyMode: 'in-place', autoConnect: false,
+      createdAt: now + 2, updatedAt: now + 2
+    })
+
+    const mkReq = (id: string, botId: string, overrides: Partial<Parameters<BridgeStore['saveRequest']>[0]> = {}) => ({
+      requestId: id, botId, appId: `cli_${botId}`, conversationKey: `conv_${botId}`,
+      chatId: 'oc_1', chatType: 'p2p' as const, messageId: `om_${id}`,
+      senderOpenId: 'ou_owner', senderName: 'Owner', rawText: 'hi', promptText: 'hi',
+      targetBot: 'Orca', status: 'completed' as const, outcome: 'completed' as const,
+      progressHistory: [], createdAt: now, updatedAt: now, deadlineAt: now + 60_000,
+      ...overrides
+    })
+
+    await store.saveRequest(mkReq('r1', 'bot_a', { status: 'received', outcome: undefined }))
+    await store.saveRequest(mkReq('r2', 'bot_a', { status: 'dispatched', outcome: undefined }))
+    await store.saveRequest(mkReq('r3', 'bot_a', { status: 'posted', outcome: 'completed' }))
+    await store.saveRequest(mkReq('r4', 'bot_a', { status: 'failed', outcome: undefined }))
+    await store.saveRequest(mkReq('r5', 'bot_a', { kind: 'notify', status: 'posted', outcome: 'completed' }))
+    await store.saveRequest(mkReq('r6', 'bot_a', { denialReason: 'not_paired', status: 'failed', outcome: 'failed' }))
+    await store.saveRequest(mkReq('r7', 'bot_b', { status: 'posted', outcome: 'timeout' }))
+    // Historical request belonging to a deleted bot still contributes to global stats
+    await store.saveRequest(mkReq('r8', 'bot_deleted', { status: 'completed', outcome: 'completed' }))
+
+    const snap = buildBridgeSnapshot({
+      store,
+      bots: [botA, botB, botEmpty],
+      getConnectionStatus: (bot) => ({
+        ...offlineStatus(bot.updatedAt),
+        state: bot.id === 'bot_a' || bot.id === 'bot_b' ? 'connected' : 'offline'
+      }),
+      hasAppSecret: () => true,
+      settings: { ...DEFAULT_GLOBAL_SETTINGS },
+      registration: { state: 'idle' },
+      setup: { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved' }
+    })
+
+    const snapA = snap.bots.find((b) => b.id === 'bot_a')!
+    const snapB = snap.bots.find((b) => b.id === 'bot_b')!
+    const snapEmpty = snap.bots.find((b) => b.id === 'bot_empty')!
+    assert.deepEqual(snapA.stats, { totalRequests: 4, inFlight: 2, completed: 1, failedOrTimeout: 1, notifications: 1 })
+    assert.deepEqual(snapB.stats, { totalRequests: 1, inFlight: 0, completed: 0, failedOrTimeout: 1, notifications: 0 })
+    assert.deepEqual(snapEmpty.stats, { totalRequests: 0, inFlight: 0, completed: 0, failedOrTimeout: 0, notifications: 0 })
+
+    assert.equal(snap.stats.connectedBots, 2)
+    assert.equal(snap.stats.totalBots, 3)
+    assert.equal(snap.stats.totalRequests, 6)
+    assert.equal(snap.stats.inFlight, 2)
+    assert.equal(snap.stats.completed, 2)
+    assert.equal(snap.stats.failedOrTimeout, 2)
+    assert.equal(snap.stats.notifications, 1)
+
+    // Mutating snapshot groupAccess must not mutate source BotProfile
+    snapA.groupAccess!.oc_1.wake = 'all'
+    assert.equal(botA.groupAccess!.oc_1.wake, 'roster')
   })
 })

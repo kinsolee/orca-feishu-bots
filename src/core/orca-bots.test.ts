@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { JsonValue } from 'orca/host'
@@ -163,6 +163,47 @@ describe('discoverLocalOrcaBots', () => {
       ])
     } finally {
       await rm(baseDir, { recursive: true, force: true })
+    }
+  })
+
+  test('discovers >20 directories concurrently with symlinks while preserving deterministic deduplication', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'orca-bots-concurrent-'))
+    const externalDir = await mkdtemp(join(tmpdir(), 'orca-bots-symlink-target-'))
+    try {
+      for (let i = 0; i < 20; i++) {
+        const dirName = `dir-${String(i).padStart(2, '0')}`
+        await mkdir(join(baseDir, dirName))
+        await writeFile(
+          join(baseDir, dirName, 'bot.json'),
+          JSON.stringify({ id: `id-${i}`, name: `ConcurrentBot ${i}`, agent: 'claude' }),
+          'utf8'
+        )
+      }
+      // Duplicate name in a later directory than dir-05 across concurrency batches -> dir-05 must win
+      await mkdir(join(baseDir, 'dir-99-dup'))
+      await writeFile(
+        join(baseDir, 'dir-99-dup', 'bot.json'),
+        JSON.stringify({ id: 'id-dup-late', name: 'concurrentbot 5', agent: 'codex' }),
+        'utf8'
+      )
+      // Symlink to valid external bot directory -> included
+      await writeFile(
+        join(externalDir, 'bot.json'),
+        JSON.stringify({ id: 'id-sym', name: 'SymlinkBot' }),
+        'utf8'
+      )
+      await symlink(externalDir, join(baseDir, 'dir-sym'))
+      // Broken symlink -> safely ignored
+      await symlink(join(externalDir, 'missing'), join(baseDir, 'dir-broken-sym'))
+
+      const bots = await discoverLocalOrcaBots({ baseDir })
+      assert.equal(bots.length, 21)
+      const bot5 = bots.find((b) => b.name === 'ConcurrentBot 5')
+      assert.deepEqual(bot5, { id: 'id-5', name: 'ConcurrentBot 5', dirName: 'dir-05', agent: 'claude' })
+      assert.ok(bots.some((b) => b.id === 'id-sym' && b.name === 'SymlinkBot' && b.dirName === 'dir-sym'))
+    } finally {
+      await rm(baseDir, { recursive: true, force: true })
+      await rm(externalDir, { recursive: true, force: true })
     }
   })
 })

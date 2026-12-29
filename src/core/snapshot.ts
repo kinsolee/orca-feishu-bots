@@ -28,17 +28,46 @@ export const displaySenderName = (name: string | undefined): string => {
   return !clean || /^o[nuc]_[A-Za-z0-9]/.test(clean) ? 'Owner' : clean
 }
 
-function computeStats(list: readonly BridgeRequestRecord[]): BotStats {
-  let totalRequests = 0, notifications = 0, inFlight = 0, completed = 0, failedOrTimeout = 0
-  for (const r of list) {
+const emptyStats = (): BotStats => ({
+  totalRequests: 0,
+  inFlight: 0,
+  completed: 0,
+  failedOrTimeout: 0,
+  notifications: 0
+})
+
+function accumulateStats(
+  allRequests: readonly BridgeRequestRecord[]
+): { globalStats: BotStats; statsByBot: Map<string, BotStats> } {
+  const globalStats = emptyStats()
+  const statsByBot = new Map<string, BotStats>()
+  for (let i = 0; i < allRequests.length; i++) {
+    const r = allRequests[i]
     if (r.denialReason) continue
-    if (r.kind === 'notify') { notifications++; continue }
-    totalRequests++
-    if (r.status === 'received' || r.status === 'dispatched') inFlight++
-    else if (r.outcome === 'completed') completed++
-    else if (r.outcome === 'failed' || r.outcome === 'timeout' || r.status === 'failed' || r.status === 'timeout') failedOrTimeout++
+    let botStats = statsByBot.get(r.botId)
+    if (!botStats) {
+      botStats = emptyStats()
+      statsByBot.set(r.botId, botStats)
+    }
+    if (r.kind === 'notify') {
+      globalStats.notifications++
+      botStats.notifications++
+      continue
+    }
+    globalStats.totalRequests++
+    botStats.totalRequests++
+    if (r.status === 'received' || r.status === 'dispatched') {
+      globalStats.inFlight++
+      botStats.inFlight++
+    } else if (r.outcome === 'completed') {
+      globalStats.completed++
+      botStats.completed++
+    } else if (r.outcome === 'failed' || r.outcome === 'timeout' || r.status === 'failed' || r.status === 'timeout') {
+      globalStats.failedOrTimeout++
+      botStats.failedOrTimeout++
+    }
   }
-  return { totalRequests, inFlight, completed, failedOrTimeout, notifications }
+  return { globalStats, statsByBot }
 }
 
 const maskOwnerState = (o: Readonly<OwnerPairingState>): OwnerPairingState => ({
@@ -65,11 +94,15 @@ export function buildBridgeSnapshot(params: {
   const { store, bots, localOrcaBots = [], getConnectionStatus, hasAppSecret, settings, registration, setup } = params
   const allRequests = store.peekRequests(500)
   const requests = allRequests.slice(0, 50)
-  const botNameById = new Map(bots.map((b) => [b.id, b.name]))
+  const { globalStats, statsByBot } = accumulateStats(allRequests)
+  const botNameById = new Map<string, string>()
+  let connectedBots = 0
 
   const botSnapshots = bots.map((bot) => {
+    botNameById.set(bot.id, bot.name)
     const { defaultRoute, routes } = resolveBotRoutes(bot)
     const rawConn = getConnectionStatus(bot)
+    if (rawConn.state === 'connected') connectedBots++
     const rawOwner = store.peekOwnerState(bot.id)
     const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
     return {
@@ -97,7 +130,7 @@ export function buildBridgeSnapshot(params: {
       connection: { ...rawConn, botOpenId: maskFeishuId(rawConn.botOpenId) },
       ownerStatus: getOwnerPairingStatus(rawOwner),
       ownerPairing: maskOwnerState(rawOwner),
-      stats: computeStats(allRequests.filter((r) => r.botId === bot.id)),
+      stats: statsByBot.get(bot.id) ?? emptyStats(),
       createdAt: bot.createdAt, updatedAt: bot.updatedAt
     }
   })
@@ -111,8 +144,8 @@ export function buildBridgeSnapshot(params: {
     setup: { ...setup, mcpLastSeenAt: store.getSetupState().mcpLastSeenAt },
     recentRequests: requests.map((r) => toRequestSummary(r, botNameById)),
     stats: {
-      ...computeStats(allRequests),
-      connectedBots: botSnapshots.filter((b) => b.connection.state === 'connected').length,
+      ...globalStats,
+      connectedBots,
       totalBots: botSnapshots.length,
       dedupedMessages: store.dedupeCount(),
       bindingsCount: store.bindingCount(),
