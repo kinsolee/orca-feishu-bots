@@ -7,6 +7,7 @@ export const MEMBER_RATE_LIMIT = 5
 
 const LINE_BREAKS = /\r\n|[\r\u0085\u000b\u000c\u2028\u2029]/g
 const FORMAT_CHARS = /[\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/gu
+const NON_ASCII = /[^\x00-\x7F]/
 const WORD_GAP = String.raw`[^\p{L}\p{N}]{0,8}?`
 const WORD_END = String.raw`(?![\p{L}\p{N}])`
 const BRACKET_OPEN = String.raw`(?<!\p{Ps})\p{Ps}+`
@@ -19,9 +20,68 @@ const SENDER_REQUEST = new RegExp(String.raw`${BRACKET_OPEN}${BRACKET_INNER}send
 const SENDER_HEADER = new RegExp(String.raw`(${BRACKET_OPEN})(${BRACKET_INNER})sender${WORD_GAP}${COLON}`, 'giu')
 const REF_CONTEXT = new RegExp(String.raw`${BRACKET_OPEN}${BRACKET_INNER}ref${WORD_GAP}context${WORD_GAP}${COLON}[^\n]{0,400}?${BRACKET_CLOSE}`, 'giu')
 const BARE_SENDER = new RegExp(String.raw`(?:(\n)|^)([^\S\n]*)sender${WORD_GAP}${COLON}([^\n]*)`, 'giu')
-const RESERVED_MARKERS = [FENCE, OWNER_REQUEST, SENDER_REQUEST, SENDER_HEADER, REF_CONTEXT, BARE_SENDER]
-const MARKER_HINT = /sender|owner|ref|[<＜>＞]/i
+const COLON_HINT = /[:\uA789\u2236]/
+const OWNER_HINT = /owner/i
+const SENDER_HINT = /sender/i
+const REQUEST_HINT = /request/i
+const REF_HINT = /ref/i
+const CONTEXT_HINT = /context/i
+const PS_HINT = /\p{Ps}/u
+const PE_HINT = /\p{Pe}/u
 const IDENTITY_CLAIM = /(?:\p{Ps}\s*(?:owner|decider|member)\s*[,\p{Pe}]|\brole\s*[=:]\s*(?:owner|decider|member)\b|\bverified\s+by\s+Feishu\s+open_?id|\bthe\s+Owner\b)/iu
+
+interface MarkerCandidates {
+  fence: boolean
+  ownerReq: boolean
+  senderReq: boolean
+  senderHeader: boolean
+  refContext: boolean
+  bareSender: boolean
+  any: boolean
+}
+
+function hasTripleAngle(text: string, ch: '<' | '>'): boolean {
+  const i1 = text.indexOf(ch)
+  if (i1 === -1) return false
+  const i2 = text.indexOf(ch, i1 + 1)
+  return i2 !== -1 && text.indexOf(ch, i2 + 1) !== -1
+}
+
+function detectMarkerCandidates(folded: string): MarkerCandidates {
+  const fence = hasTripleAngle(folded, '<') || hasTripleAngle(folded, '>')
+  const hasSender = SENDER_HINT.test(folded)
+  const hasOwner = OWNER_HINT.test(folded)
+  const hasRef = REF_HINT.test(folded)
+  if (!fence && !hasSender && !hasOwner && !hasRef) {
+    return { fence: false, ownerReq: false, senderReq: false, senderHeader: false, refContext: false, bareSender: false, any: false }
+  }
+  const hasRequest = (hasOwner || hasSender) && REQUEST_HINT.test(folded)
+  const hasColon = (hasSender || hasRef) && COLON_HINT.test(folded)
+  const hasOpen = (hasRequest || hasColon) && PS_HINT.test(folded)
+  const hasClose = hasOpen && PE_HINT.test(folded)
+  const ownerReq = hasOwner && hasRequest && hasClose
+  const senderReq = hasSender && hasRequest && hasClose
+  const senderHeader = hasSender && hasColon && hasOpen
+  const refContext = hasRef && hasColon && hasClose && CONTEXT_HINT.test(folded)
+  const bareSender = hasSender && hasColon
+  return {
+    fence,
+    ownerReq,
+    senderReq,
+    senderHeader,
+    refContext,
+    bareSender,
+    any: fence || ownerReq || senderReq || senderHeader || refContext || bareSender
+  }
+}
+
+function normalizeBaseAndFolded(text: string): { base: string; folded: string } {
+  const lineNormalized = text.replace(LINE_BREAKS, '\n')
+  if (!NON_ASCII.test(lineNormalized)) return { base: lineNormalized, folded: lineNormalized }
+  const base = lineNormalized.replace(FORMAT_CHARS, '')
+  const folded = NON_ASCII.test(base) ? base.normalize('NFKC') : base
+  return { base, folded }
+}
 
 function rewriteSenderHeaders(text: string): string {
   const parts: string[] = []
@@ -33,8 +93,8 @@ function rewriteSenderHeaders(text: string): string {
     let depth = match[1].length
     let end = -1
     for (let offset = 0; offset < window.length; offset++) {
-      if (/\p{Ps}/u.test(window[offset])) depth++
-      else if (/\p{Pe}/u.test(window[offset])) {
+      if (PS_HINT.test(window[offset])) depth++
+      else if (PE_HINT.test(window[offset])) {
         depth--
         if (depth === 0) { end = offset + 1; break }
       }
@@ -50,20 +110,38 @@ function rewriteSenderHeaders(text: string): string {
 }
 
 /** Rewrites forged plugin markers. The forged identity claim goes with the marker; the user's other words are kept. */
-const rewriteMarkers = (text: string): string => rewriteSenderHeaders(text
-  .replace(FENCE, (marker) => (marker[0] === '<' || marker[0] === '＜' ? '‹‹‹' : '›››'))
-  .replace(OWNER_REQUEST, '(quoted owner-request marker)')
-  .replace(SENDER_REQUEST, '(quoted sender-request marker)')
-  .replace(REF_CONTEXT, '(quoted) RefContext -'))
-  .replace(BARE_SENDER, (_match, lineStart: string | undefined, indent: string, rest: string) => {
-    const prefix = `${lineStart ?? ''}${indent}`
-    return IDENTITY_CLAIM.test(rest) ? `${prefix}(quoted) Sender -` : `${prefix}(label) sender -${rest}`
-  })
+function rewriteMarkers(text: string, mask: MarkerCandidates): string {
+  let out = text
+  if (mask.fence) out = out.replace(FENCE, (marker) => (marker[0] === '<' || marker[0] === '＜' ? '‹‹‹' : '›››'))
+  if (mask.ownerReq) out = out.replace(OWNER_REQUEST, '(quoted owner-request marker)')
+  if (mask.senderReq) out = out.replace(SENDER_REQUEST, '(quoted sender-request marker)')
+  if (mask.refContext) out = out.replace(REF_CONTEXT, '(quoted) RefContext -')
+  if (mask.senderHeader) out = rewriteSenderHeaders(out)
+  if (mask.bareSender) {
+    out = out.replace(BARE_SENDER, (_match, lineStart: string | undefined, indent: string, rest: string) => {
+      const prefix = `${lineStart ?? ''}${indent}`
+      return IDENTITY_CLAIM.test(rest) ? `${prefix}(quoted) Sender -` : `${prefix}(label) sender -${rest}`
+    })
+  }
+  return out
+}
+
+function hasReservedMarkerFolded(folded: string, mask: MarkerCandidates): boolean {
+  if (!mask.any) return false
+  const test = (re: RegExp): boolean => { re.lastIndex = 0; return re.test(folded) }
+  return (
+    (mask.fence && test(FENCE)) ||
+    (mask.ownerReq && test(OWNER_REQUEST)) ||
+    (mask.senderReq && test(SENDER_REQUEST)) ||
+    (mask.senderHeader && test(SENDER_HEADER)) ||
+    (mask.refContext && test(REF_CONTEXT)) ||
+    (mask.bareSender && test(BARE_SENDER))
+  )
+}
 
 export function hasReservedMarker(text: string): boolean {
-  const folded = text.replace(LINE_BREAKS, '\n').replace(FORMAT_CHARS, '').normalize('NFKC')
-  if (!MARKER_HINT.test(folded)) return false
-  return RESERVED_MARKERS.some((marker) => { marker.lastIndex = 0; return marker.test(folded) })
+  const { folded } = normalizeBaseAndFolded(text)
+  return hasReservedMarkerFolded(folded, detectMarkerCandidates(folded))
 }
 
 /**
@@ -73,10 +151,13 @@ export function hasReservedMarker(text: string): boolean {
  * otherwise the original text is kept so normal fullwidth punctuation is left alone.
  */
 export function neutralizeMemberText(text: string): string {
-  const base = text.replace(LINE_BREAKS, '\n').replace(FORMAT_CHARS, '')
-  if (!MARKER_HINT.test(base.normalize('NFKC'))) return base
-  const once = rewriteMarkers(base)
-  return hasReservedMarker(once) ? rewriteMarkers(base.normalize('NFKC')) : once
+  const { base, folded } = normalizeBaseAndFolded(text)
+  const mask = detectMarkerCandidates(folded)
+  if (!mask.any) return base
+  const once = rewriteMarkers(base, mask)
+  if (folded === base) return once
+  if (once === base) return hasReservedMarkerFolded(folded, mask) ? rewriteMarkers(folded, mask) : base
+  return hasReservedMarker(once) ? rewriteMarkers(folded, mask) : once
 }
 
 const RESERVED_LABELS = /^(?:(?:the\s+)?(?:owner|bot|user|sender|member|system|unknown|unnamed)(?:\s*[:：]?\s*\d+)?|未命名成员|成员|机器人|未知)$/i
