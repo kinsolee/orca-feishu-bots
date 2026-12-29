@@ -12,7 +12,7 @@ import type {
   FeishuMessageItem,
   FeishuStatusHandler
 } from '../feishu/types'
-import { DEFAULT_GLOBAL_SETTINGS, type BotConnectionSnapshot } from '../types'
+import { DEFAULT_GLOBAL_SETTINGS, secretKeyForBot, type BotConnectionSnapshot } from '../types'
 import { BotManager, type SecretStore } from './bot-manager'
 import { PAIRING_MAX_ATTEMPTS, PAIRING_TTL_MS } from './guard'
 import { makeTokenCounts, PRICING_TABLE_VERSION } from './pricing'
@@ -2639,6 +2639,215 @@ describe('v0.2.3 regressions: strict JSON storage writes, saveRequest rollback, 
     const conv = await manager.getConversation('req_full_1')
     assert.equal(conv.items[0].promptFull, longPrompt)
     assert.equal(conv.items[0].answerFull, longAnswer)
+    await manager.dispose()
+  })
+
+  test('BridgeStore.loadState() coalesces storage.keys() into a single IPC scan and exposes zero-clone peek helpers', async () => {
+    const storage = new MemoryStorage()
+    const store = new BridgeStore(storage)
+    for (let b = 0; b < 3; b++) {
+      await store.saveBot({
+        id: `bot_k_${b}`,
+        name: `Bot${b}`,
+        appId: `cli_k_${b}`,
+        domain: 'https://open.feishu.cn',
+        targetBot: `Target${b}`,
+        webhookUrl: 'https://hooks.local/1',
+        botRoutes: '',
+        allowedChatIds: '',
+        allowGroupPrefixWithoutMention: false,
+        groupReplyMode: 'in-place',
+        autoConnect: true,
+        createdAt: 100 + b,
+        updatedAt: 100 + b
+      })
+      await store.claimMessageId(`bot_k_${b}`, `om_k_${b}`, 100 + b)
+    }
+    for (let i = 0; i < 32; i++) {
+      await store.upsertBinding({
+        conversationKey: `conv_k_${i}`,
+        botId: `bot_k_${i % 3}`,
+        appId: `cli_k_${i % 3}`,
+        tenantAppScope: 'scope',
+        chatId: `oc_${i}`,
+        chatType: 'p2p',
+        threadOrRootId: `dm:${i}`,
+        targetBot: 'Target0',
+        lastRequestId: `req_k_${i}`,
+        lastMessageId: `om_k_${i}`,
+        createdAt: 100,
+        updatedAt: 100 + i
+      })
+      await store.saveRequest({
+        requestId: `req_k_${i}`,
+        botId: `bot_k_${i % 3}`,
+        appId: `cli_k_${i % 3}`,
+        tenantAppScope: 'scope',
+        conversationKey: `conv_k_${i}`,
+        chatId: `oc_${i}`,
+        chatType: 'p2p',
+        messageId: `om_req_${i}`,
+        senderOpenId: 'ou_1',
+        senderName: 'Owner',
+        rawText: 'hi',
+        promptText: 'hi',
+        targetBot: 'Target0',
+        status: i === 0 ? 'dispatched' : 'posted',
+        ...(i === 0 ? {} : { outcome: 'completed' as const, postedAt: 200 + i, completedAt: 190 + i }),
+        progressHistory: [],
+        createdAt: 100 + i,
+        updatedAt: 200 + i,
+        deadlineAt: 600_000
+      })
+    }
+    await store.advanceAttachmentCursor('scope_1', 500)
+    await store.flush()
+
+    let keysCalls = 0
+    let setCalls = 0
+    const origKeys = storage.keys.bind(storage)
+    const origSet = storage.set.bind(storage)
+    storage.keys = async () => { keysCalls++; return origKeys() }
+    storage.set = async (k, v) => { setCalls++; return origSet(k, v) }
+
+    const reloaded = new BridgeStore(storage)
+    await reloaded.load()
+    assert.equal(keysCalls, 1)
+    assert.equal(reloaded.listBots().length, 3)
+    assert.equal(reloaded.bindingCount(), 32)
+    assert.equal(reloaded.peekAllRequests().length, 32)
+    assert.equal(reloaded.peekActiveRequests().length, 1)
+    assert.equal(reloaded.peekActiveRequests()[0].requestId, 'req_k_0')
+    assert.equal(reloaded.peekRequest('req_k_1')?.status, 'posted')
+
+    // Reloading v2 data marks nothing dirty (flush performs 0 writes).
+    await reloaded.flush()
+    assert.equal(setCalls, 0)
+
+    // Public clone-safe readers must still return defensive copies.
+    const cloned = reloaded.getRequest('req_k_1')!
+    cloned.promptText = 'mutated'
+    assert.equal(reloaded.peekRequest('req_k_1')?.promptText, 'hi')
+  })
+
+  test('BotManager.initialize() does not block on slow WS connect and cleans up deterministically on dispose() and waitForStartupConnects()', async () => {
+    const storage = new MemoryStorage()
+    const secrets = new MemorySecrets()
+    const store = new BridgeStore(storage)
+    const bot = {
+      id: 'bot_slow_ws',
+      name: 'SlowWS',
+      appId: 'cli_slow_ws',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'SlowBot',
+      webhookUrl: 'https://hooks.local/slow',
+      botRoutes: '',
+      allowedChatIds: '',
+      allowGroupPrefixWithoutMention: false,
+      groupReplyMode: 'in-place' as const,
+      autoConnect: true,
+      createdAt: 100,
+      updatedAt: 100
+    }
+    await store.saveBot(bot)
+    await secrets.set(secretKeyForBot('bot_slow_ws'), 'sec_slow')
+    await store.flush()
+
+    // 1. Slow WS start() does not block initialize(); dispose() cleans up immediately.
+    let stopCalled = 0
+    let releaseStart!: () => void
+    const manager1 = new BotManager({
+      store,
+      secrets,
+      dispatcher: { dispatch: async () => ({ accepted: true }) },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, autoConnect: true, enableUsageAttribution: false }),
+      clientFactory: () => ({
+        start: () => new Promise<void>((r) => { releaseStart = r }),
+        stop: async () => { stopCalled++; releaseStart?.() },
+        getStatus: () => ({ state: 'connecting', since: 100, botInfoStatus: 'idle', botInfoRetryCount: 0 }),
+        refreshBotInfo: async () => ({ openId: 'ou_bot' }),
+        addReaction: async () => 'rx', deleteReaction: async () => undefined,
+        replyCard: async () => ({ messageId: 'm', repliedInThread: false }),
+        patchCard: async () => undefined,
+        replyText: async () => ({ messageId: 'm', repliedInThread: false }),
+        sendCard: async () => ({ messageId: 'm' }),
+        getMessage: async () => []
+      })
+    })
+
+    const t0 = performance.now()
+    await manager1.initialize()
+    const initElapsed = performance.now() - t0
+    assert.ok(initElapsed < 150, `initialize() blocked for ${initElapsed}ms`)
+    // Wait a microtask for startup connectBot to reach client.start()
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(manager1.hasRuntime('bot_slow_ws'), true)
+
+    await manager1.dispose()
+    await manager1.waitForStartupConnects()
+    assert.ok(stopCalled >= 1)
+    assert.equal(manager1.hasRuntime('bot_slow_ws'), false)
+
+    // 2. Normal slow connect settles cleanly via waitForStartupConnects().
+    const manager2 = new BotManager({
+      store: new BridgeStore(storage),
+      secrets,
+      dispatcher: { dispatch: async () => ({ accepted: true }) },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, autoConnect: true, enableUsageAttribution: false }),
+      clientFactory: () => {
+        const c = new MockFeishuClient('ou_bot_slow')
+        const origStart = c.start.bind(c)
+        c.start = async (onMsg, onStatus) => {
+          await new Promise((r) => setTimeout(r, 40))
+          return origStart(onMsg, onStatus)
+        }
+        return c
+      }
+    })
+    await manager2.initialize()
+    await manager2.waitForStartupConnects()
+    assert.equal(manager2.getSnapshot().bots[0].connection.state, 'connected')
+    await manager2.dispose()
+  })
+
+  test('per-bot serializeGuard prevents slow bot gate from blocking other bots', async () => {
+    const storage = new MemoryStorage()
+    const secrets = new MemorySecrets()
+    const store = new BridgeStore(storage)
+    const manager = new BotManager({
+      store,
+      secrets,
+      dispatcher: { dispatch: async () => ({ accepted: true }) },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, autoConnect: false, enableUsageAttribution: false }),
+      clientFactory: (bot) => new MockFeishuClient(`ou_${bot.id}`)
+    })
+    await manager.initialize()
+    const slowBot = await manager.createBot({ name: 'Slow', appId: 'cli_s', appSecret: 'sec_s', targetBot: 'SlowBot', webhookUrl: 'https://hooks.local/s', autoConnect: false })
+    const fastBot = await manager.createBot({ name: 'Fast', appId: 'cli_f', appSecret: 'sec_f', targetBot: 'FastBot', webhookUrl: 'https://hooks.local/f', autoConnect: false })
+
+    // Stall saveOwnerState inside slowBot's serializeGuard without holding store.enqueue.
+    let releaseSlowGate!: () => void
+    let slowEntered!: () => void
+    const slowEnteredP = new Promise<void>((r) => { slowEntered = r })
+    const origSaveOwner = store.saveOwnerState.bind(store)
+    store.saveOwnerState = async (botId, nextState) => {
+      if (botId === slowBot.id) {
+        slowEntered()
+        await new Promise<void>((r) => { releaseSlowGate = r })
+      }
+      return origSaveOwner(botId, nextState)
+    }
+
+    const slowPairing = manager.createPairingCode(slowBot.id)
+    await slowEnteredP
+
+    // fastBot must complete createPairingCode immediately without waiting for slowBot!
+    const fastCode = await manager.createPairingCode(fastBot.id)
+    assert.ok(fastCode.code.length > 0)
+
+    releaseSlowGate()
+    const slowCode = await slowPairing
+    assert.ok(slowCode.code.length > 0)
     await manager.dispose()
   })
 })

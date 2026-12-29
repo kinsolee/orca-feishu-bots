@@ -315,6 +315,7 @@ describe('Needs you owner DM', () => {
       getSettings: () => DEFAULT_GLOBAL_SETTINGS, discoverLocalOrcaBots: async () => [], clientFactory: () => client })
     try {
       await manager.initialize()
+      await manager.waitForStartupConnects()
       assert.equal(toast, 'info')
       assert.equal(state.sent.length, 1)
     } finally { await manager.dispose() }

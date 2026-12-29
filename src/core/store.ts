@@ -97,8 +97,8 @@ export class BoundedCollection {
 
   constructor(private readonly storage: KeyValueStorage, private readonly key: string) {}
 
-  async load(): Promise<JsonValue[]> {
-    const root = await this.storage.get(this.key)
+  async load(knownKeys?: readonly string[], prefetchedRoot?: JsonValue | null): Promise<JsonValue[]> {
+    const root = prefetchedRoot !== undefined ? prefetchedRoot : await this.storage.get(this.key)
     let records: JsonValue[] = []
     if (Array.isArray(root)) {
       records = root
@@ -115,8 +115,10 @@ export class BoundedCollection {
       this.activePages = keys
     }
     try {
-      const keys = (await this.storage.keys?.()) ?? []
-      await this.removePages(keys.filter((k) => k.startsWith(this.pagePrefix) && !this.activePages.includes(k)))
+      const keys = knownKeys ?? (await this.storage.keys?.()) ?? []
+      if (keys.length) {
+        await this.removePages(keys.filter((k) => k.startsWith(this.pagePrefix) && !this.activePages.includes(k)))
+      }
     } catch { /* optional orphan cleanup */ }
     return records
   }
@@ -211,6 +213,41 @@ interface RollupLedgerRow {
   entries: DailyUsageBucket[]
 }
 
+function bucketMonth(date: string): string {
+  return date.length >= 7 && date[4] === '-' ? date.slice(0, 7) : 'unknown'
+}
+
+function rollupEntriesEqual(a: readonly DailyUsageBucket[], b: readonly DailyUsageBucket[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i], y = b[i]
+    if (
+      x.key !== y.key ||
+      x.requests !== y.requests ||
+      x.completed !== y.completed ||
+      x.failedOrTimeout !== y.failedOrTimeout ||
+      x.notifications !== y.notifications ||
+      x.costUsd !== y.costUsd ||
+      x.unpricedTokens !== y.unpricedTokens ||
+      x.primaryTokens.input !== y.primaryTokens.input ||
+      x.primaryTokens.output !== y.primaryTokens.output ||
+      x.primaryTokens.cacheRead !== y.primaryTokens.cacheRead ||
+      x.primaryTokens.cacheWrite !== y.primaryTokens.cacheWrite ||
+      (x.primaryTokens.cacheWrite5m ?? 0) !== (y.primaryTokens.cacheWrite5m ?? 0) ||
+      (x.primaryTokens.cacheWrite1h ?? 0) !== (y.primaryTokens.cacheWrite1h ?? 0) ||
+      (x.primaryTokens.reasoning ?? 0) !== (y.primaryTokens.reasoning ?? 0) ||
+      x.downstreamTokens.input !== y.downstreamTokens.input ||
+      x.downstreamTokens.output !== y.downstreamTokens.output ||
+      x.downstreamTokens.cacheRead !== y.downstreamTokens.cacheRead ||
+      x.downstreamTokens.cacheWrite !== y.downstreamTokens.cacheWrite ||
+      (x.downstreamTokens.cacheWrite5m ?? 0) !== (y.downstreamTokens.cacheWrite5m ?? 0) ||
+      (x.downstreamTokens.cacheWrite1h ?? 0) !== (y.downstreamTokens.cacheWrite1h ?? 0) ||
+      (x.downstreamTokens.reasoning ?? 0) !== (y.downstreamTokens.reasoning ?? 0)
+    ) return false
+  }
+  return true
+}
+
 export interface HistoryMaintenanceStats {
   beforeCount: number
   afterCount: number
@@ -233,6 +270,8 @@ export class BridgeStore {
   private readonly usageLedgerCol: BoundedCollection
   private readonly bindingCols = new Map<number, BoundedCollection>()
   private readonly historyCols = new Map<number, BoundedCollection>()
+  private readonly usageRollupMonthCols = new Map<string, BoundedCollection>()
+  private readonly usageLedgerMonthCols = new Map<string, BoundedCollection>()
 
   private loading?: Promise<void>
   private botsMap = new Map<string, BotProfile>()
@@ -260,7 +299,16 @@ export class BridgeStore {
 
   private usageRollupMap = new Map<string, DailyUsageBucket>()
   private usageLedgerMap = new Map<string, DailyUsageBucket[]>()
-  private dirtyUsageRollup = false
+  private rollupBucketsByMonth = new Map<string, Set<string>>()
+  private ledgerRequestsByMonth = new Map<string, Set<string>>()
+  private persistedRollupMonths = new Set<string>()
+  private persistedLedgerMonths = new Set<string>()
+  private dirtyRollupMonths = new Set<string>()
+  private dirtyLedgerMonths = new Set<string>()
+  private dirtyRollupRoot = false
+  private dirtyLedgerRoot = false
+  private rollupRootIsV2 = false
+  private ledgerRootIsV2 = false
 
   private readonly enqueue = createSerialQueue()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
@@ -295,6 +343,18 @@ export class BridgeStore {
     return col
   }
 
+  private usageRollupMonthCol(month: string): BoundedCollection {
+    let col = this.usageRollupMonthCols.get(month)
+    if (!col) { col = new BoundedCollection(this.storage, `${STORAGE_KEYS.usageRollup}:m:${month}`); this.usageRollupMonthCols.set(month, col) }
+    return col
+  }
+
+  private usageLedgerMonthCol(month: string): BoundedCollection {
+    let col = this.usageLedgerMonthCols.get(month)
+    if (!col) { col = new BoundedCollection(this.storage, `${STORAGE_KEYS.usageLedger}:m:${month}`); this.usageLedgerMonthCols.set(month, col) }
+    return col
+  }
+
   private dedupeBotKey(botId: string): string { return `${STORAGE_KEYS.dedupe}:b:${botId}` }
 
   load(): Promise<void> {
@@ -303,23 +363,25 @@ export class BridgeStore {
   }
 
   private async loadState(): Promise<void> {
-    this.attachmentCursors.clear()
-    for (const entry of (await this.attachmentCursorsCol.load()).slice(-5000)) {
-      if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] >= 0) this.attachmentCursors.set(entry[0], entry[1])
-    }
-    this.memberRejections = (await this.memberRejectionsCol.load()).filter((entry) => isPlainObject(entry) && typeof entry.botId === 'string' && typeof entry.openId === 'string') as unknown as MemberRejection[]
-    const [rawBots, rawOwners, rawDedupeRoot, rawBindingsRoot, rawRequestsRoot, rawSetup] = await Promise.all([
+    const [allKeys, rawBots, rawOwners, rawDedupeRoot, rawBindingsRoot, rawRequestsRoot, rawSetup, rawRollupRoot, rawLedgerRoot] = await Promise.all([
+      this.storage.keys?.().catch(() => undefined) ?? Promise.resolve(undefined),
       this.storage.get(STORAGE_KEYS.bots),
       this.storage.get(STORAGE_KEYS.owners),
       this.storage.get(STORAGE_KEYS.dedupe),
       this.storage.get(STORAGE_KEYS.bindings),
       this.storage.get(STORAGE_KEYS.requests),
-      this.storage.get(STORAGE_KEYS.setup)
+      this.storage.get(STORAGE_KEYS.setup),
+      this.storage.get(STORAGE_KEYS.usageRollup),
+      this.storage.get(STORAGE_KEYS.usageLedger)
     ])
+    const pageKeys = allKeys ? allKeys.filter((k) => k.includes(':page:')) : undefined
 
     this.dirtyDedupeBots.clear(); this.dirtyBindingShards.clear(); this.dirtyHistoryShards.clear()
     this.dirtyActive = false; this.dirtyDedupeRoot = false; this.dirtyBindingsRoot = false; this.dirtyRequestsRoot = false
     this.requestsRootIsV2 = false
+    this.dirtyRollupMonths.clear(); this.dirtyLedgerMonths.clear()
+    this.dirtyRollupRoot = false; this.dirtyLedgerRoot = false
+    this.rollupRootIsV2 = false; this.ledgerRootIsV2 = false
 
     this.botsMap.clear()
     if (Array.isArray(rawBots)) {
@@ -331,13 +393,79 @@ export class BridgeStore {
       for (const [botId, val] of Object.entries(rawOwners)) if (botId && isPlainObject(val)) this.ownersMap.set(botId, val as unknown as OwnerPairingState)
     }
 
+    // Prepare Wave 2 parallel loads across cursors, rejections, dedupe, bindings, requests, and rollup/ledger.
+    const dedupeBotIds =
+      isPlainObject(rawDedupeRoot) && rawDedupeRoot.v === 2 && Array.isArray(rawDedupeRoot.bots)
+        ? rawDedupeRoot.bots.filter((b): b is string => typeof b === 'string' && b.length > 0)
+        : null
+
+    const isV2Bindings = Boolean(isPlainObject(rawBindingsRoot) && rawBindingsRoot.v === 2 && Array.isArray(rawBindingsRoot.shards))
+    const bindingShardsList = isV2Bindings
+      ? (rawBindingsRoot as { shards: unknown[] }).shards.filter((n): n is number => typeof n === 'number' && n >= 0 && n < SHARD_COUNT)
+      : []
+
+    const isV2Requests = Boolean(isPlainObject(rawRequestsRoot) && rawRequestsRoot.v === 2 && Array.isArray(rawRequestsRoot.shards))
+    const requestShardsList = isV2Requests
+      ? (rawRequestsRoot as { shards: unknown[] }).shards.filter((n): n is number => typeof n === 'number' && n >= 0 && n < SHARD_COUNT)
+      : []
+
+    const isV2Rollup = Boolean(isPlainObject(rawRollupRoot) && rawRollupRoot.v === 2 && Array.isArray(rawRollupRoot.months))
+    const rollupMonthsList = isV2Rollup
+      ? (rawRollupRoot as { months: unknown[] }).months.filter((m): m is string => typeof m === 'string' && m.length > 0)
+      : []
+
+    const isV2Ledger = Boolean(isPlainObject(rawLedgerRoot) && rawLedgerRoot.v === 2 && Array.isArray(rawLedgerRoot.months))
+    const ledgerMonthsList = isV2Ledger
+      ? (rawLedgerRoot as { months: unknown[] }).months.filter((m): m is string => typeof m === 'string' && m.length > 0)
+      : []
+
+    const [
+      rawCursors,
+      rawRejections,
+      dedupeBucketsRaw,
+      bindingParts,
+      activeReqItems,
+      historyParts,
+      rollupParts,
+      ledgerParts
+    ] = await Promise.all([
+      this.attachmentCursorsCol.load(pageKeys),
+      this.memberRejectionsCol.load(pageKeys),
+      dedupeBotIds ? Promise.all(dedupeBotIds.map((id) => this.storage.get(this.dedupeBotKey(id)))) : Promise.resolve([]),
+      isV2Bindings
+        ? Promise.all(bindingShardsList.map((s) => this.bindingCol(s).load(pageKeys)))
+        : rawBindingsRoot !== null
+          ? this.legacyBindings.load(pageKeys, rawBindingsRoot).then((items) => [items])
+          : Promise.resolve([]),
+      isV2Requests ? this.activeRequestsCol.load(pageKeys) : Promise.resolve([]),
+      isV2Requests
+        ? Promise.all(requestShardsList.map((s) => this.historyCol(s).load(pageKeys)))
+        : rawRequestsRoot !== null
+          ? this.legacyRequests.load(pageKeys, rawRequestsRoot).then((items) => [items])
+          : Promise.resolve([]),
+      isV2Rollup
+        ? Promise.all(rollupMonthsList.map((m) => this.usageRollupMonthCol(m).load(pageKeys).catch(() => [])))
+        : rawRollupRoot !== null
+          ? this.usageRollupCol.load(pageKeys, rawRollupRoot).then((items) => [items]).catch(() => [])
+          : Promise.resolve([]),
+      isV2Ledger
+        ? Promise.all(ledgerMonthsList.map((m) => this.usageLedgerMonthCol(m).load(pageKeys).catch(() => [])))
+        : rawLedgerRoot !== null
+          ? this.usageLedgerCol.load(pageKeys, rawLedgerRoot).then((items) => [items]).catch(() => [])
+          : Promise.resolve([])
+    ])
+
+    this.attachmentCursors.clear()
+    for (const entry of rawCursors.slice(-5000)) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] >= 0) this.attachmentCursors.set(entry[0], entry[1])
+    }
+    this.memberRejections = rawRejections.filter((entry) => isPlainObject(entry) && typeof entry.botId === 'string' && typeof entry.openId === 'string') as unknown as MemberRejection[]
+
     // Load dedupe (v2 per-bot partitioned OR legacy v1 flat array)
     this.dedupeByBot.clear(); this.persistedDedupeBots.clear(); this.totalDedupeCount = 0
-    if (isPlainObject(rawDedupeRoot) && rawDedupeRoot.v === 2 && Array.isArray(rawDedupeRoot.bots)) {
-      const botIds = rawDedupeRoot.bots.filter((b): b is string => typeof b === 'string' && b.length > 0)
-      const buckets = await Promise.all(botIds.map((id) => this.storage.get(this.dedupeBotKey(id))))
-      for (let i = 0; i < botIds.length; i++) {
-        const botId = botIds[i], raw = buckets[i]
+    if (dedupeBotIds) {
+      for (let i = 0; i < dedupeBotIds.length; i++) {
+        const botId = dedupeBotIds[i], raw = dedupeBucketsRaw[i]
         this.persistedDedupeBots.add(botId)
         if (!Array.isArray(raw)) continue
         const bucket: DedupeBucket = { entries: new Map(), bytes: 2 }
@@ -365,17 +493,11 @@ export class BridgeStore {
     // Load bindings (v2 16-shard OR legacy v1 BoundedCollection / plain array)
     this.bindingsMap.clear(); this.bindingBytes.clear(); this.bindingShardBytes.fill(2); this.persistedBindingShards.clear()
     for (const s of this.bindingShards) s.clear()
-    let loadedBindings: JsonValue[] = []
-    let isV2Bindings = false
-    if (isPlainObject(rawBindingsRoot) && rawBindingsRoot.v === 2 && Array.isArray(rawBindingsRoot.shards)) {
-      isV2Bindings = true
-      const shards = rawBindingsRoot.shards.filter((n): n is number => typeof n === 'number' && n >= 0 && n < SHARD_COUNT)
-      for (const s of shards) this.persistedBindingShards.add(s)
-      const parts = await Promise.all(shards.map((s) => this.bindingCol(s).load()))
-      for (const p of parts) loadedBindings.push(...p)
-    } else {
-      loadedBindings = await this.legacyBindings.load()
+    if (isV2Bindings) {
+      for (const s of bindingShardsList) this.persistedBindingShards.add(s)
     }
+    const loadedBindings: JsonValue[] = []
+    for (const p of bindingParts) loadedBindings.push(...p)
     const validBindings = loadedBindings
       .filter((x): x is JsonValue & ConversationBinding => isPlainObject(x) && typeof x.conversationKey === 'string')
       .sort((a, b) => a.updatedAt - b.updatedAt)
@@ -394,19 +516,12 @@ export class BridgeStore {
     this.activeRequestIds.clear(); this.postedOrder.clear(); this.activeBindingRefs.clear(); this.messageRequestKeys.clear()
     this.persistedHistoryShards.clear()
     for (const s of this.historyShards) s.clear()
-    let loadedRequests: JsonValue[] = []
-    let isV2Requests = false
-    if (isPlainObject(rawRequestsRoot) && rawRequestsRoot.v === 2 && Array.isArray(rawRequestsRoot.shards)) {
-      isV2Requests = true
+    if (isV2Requests) {
       this.requestsRootIsV2 = true
-      const shards = rawRequestsRoot.shards.filter((n): n is number => typeof n === 'number' && n >= 0 && n < SHARD_COUNT)
-      for (const s of shards) this.persistedHistoryShards.add(s)
-      const [activeItems, ...histParts] = await Promise.all([this.activeRequestsCol.load(), ...shards.map((s) => this.historyCol(s).load())])
-      loadedRequests.push(...activeItems)
-      for (const p of histParts) loadedRequests.push(...p)
-    } else {
-      loadedRequests = await this.legacyRequests.load()
+      for (const s of requestShardsList) this.persistedHistoryShards.add(s)
     }
+    const loadedRequests: JsonValue[] = [...activeReqItems]
+    for (const p of historyParts) loadedRequests.push(...p)
     const validReqs = loadedRequests
       .filter((x): x is JsonValue & BridgeRequestRecord => isPlainObject(x) && typeof x.requestId === 'string')
       .map((x) => compactRequest(x))
@@ -421,33 +536,66 @@ export class BridgeStore {
 
     this.setupState = isPlainObject(rawSetup) && typeof rawSetup.mcpLastSeenAt === 'number' ? { mcpLastSeenAt: rawSetup.mcpLastSeenAt } : {}
 
-    // Load daily usage rollup & per-request delta ledger
+    // Load daily usage rollup & per-request delta ledger (v2 monthly-sharded OR legacy v1 BoundedCollection)
     this.usageRollupMap.clear()
     this.usageLedgerMap.clear()
-    this.dirtyUsageRollup = false
-    const [rawRollup, rawLedger] = await Promise.all([
-      this.usageRollupCol.load().catch(() => []),
-      this.usageLedgerCol.load().catch(() => [])
-    ])
-    for (const item of rawRollup) {
-      if (isPlainObject(item) && typeof item.key === 'string' && typeof item.date === 'string') {
-        this.usageRollupMap.set(item.key, cloneBucket(item as unknown as DailyUsageBucket))
+    this.rollupBucketsByMonth.clear()
+    this.ledgerRequestsByMonth.clear()
+    this.persistedRollupMonths.clear()
+    this.persistedLedgerMonths.clear()
+    if (isV2Rollup) {
+      this.rollupRootIsV2 = true
+      for (const m of rollupMonthsList) this.persistedRollupMonths.add(m)
+    }
+    if (isV2Ledger) {
+      this.ledgerRootIsV2 = true
+      for (const m of ledgerMonthsList) this.persistedLedgerMonths.add(m)
+    }
+    for (const part of rollupParts) {
+      for (const item of part) {
+        if (isPlainObject(item) && typeof item.key === 'string' && typeof item.date === 'string') {
+          const bucket = cloneBucket(item as unknown as DailyUsageBucket)
+          this.usageRollupMap.set(bucket.key, bucket)
+          const month = bucketMonth(bucket.date)
+          let set = this.rollupBucketsByMonth.get(month)
+          if (!set) { set = new Set(); this.rollupBucketsByMonth.set(month, set) }
+          set.add(bucket.key)
+          if (!isV2Rollup) this.dirtyRollupMonths.add(month)
+        }
       }
     }
-    for (const item of rawLedger) {
-      if (isPlainObject(item) && typeof item.requestId === 'string' && Array.isArray(item.entries)) {
-        const entries = (item.entries as unknown[])
-          .filter((e): e is DailyUsageBucket => isPlainObject(e) && typeof e.key === 'string')
-          .map(cloneBucket)
-        if (entries.length > 0) this.usageLedgerMap.set(item.requestId, entries)
+    if (!isV2Rollup && this.usageRollupMap.size > 0) this.dirtyRollupRoot = true
+
+    for (const part of ledgerParts) {
+      for (const item of part) {
+        if (isPlainObject(item) && typeof item.requestId === 'string' && Array.isArray(item.entries)) {
+          const entries = (item.entries as unknown[])
+            .filter((e): e is DailyUsageBucket => isPlainObject(e) && typeof e.key === 'string' && typeof e.date === 'string')
+            .map(cloneBucket)
+          if (entries.length > 0) {
+            this.usageLedgerMap.set(item.requestId, entries)
+            const month = bucketMonth(entries[0].date)
+            let set = this.ledgerRequestsByMonth.get(month)
+            if (!set) { set = new Set(); this.ledgerRequestsByMonth.set(month, set) }
+            set.add(item.requestId)
+            if (!isV2Ledger) this.dirtyLedgerMonths.add(month)
+          }
+        }
       }
     }
+    if (!isV2Ledger && this.usageLedgerMap.size > 0) this.dirtyLedgerRoot = true
+
     // Backfill rollup once from existing requests when upgrading from pre-rollup storage.
     if (this.usageRollupMap.size === 0 && this.usageLedgerMap.size === 0 && this.requestsMap.size > 0) {
       for (const req of this.requestsMap.values()) {
         this.syncRequestRollupInMemory(req, false)
       }
-      if (this.usageRollupMap.size > 0) this.dirtyUsageRollup = true
+      if (this.usageRollupMap.size > 0) {
+        for (const m of this.rollupBucketsByMonth.keys()) this.dirtyRollupMonths.add(m)
+        for (const m of this.ledgerRequestsByMonth.keys()) this.dirtyLedgerMonths.add(m)
+        this.dirtyRollupRoot = true
+        this.dirtyLedgerRoot = true
+      }
     }
   }
 
@@ -555,20 +703,66 @@ export class BridgeStore {
       }
     }
 
-    if (this.dirtyUsageRollup) {
-      const rollupItems = Array.from(this.usageRollupMap.values())
-      const ledgerItems: RollupLedgerRow[] = Array.from(this.usageLedgerMap.entries()).map(([requestId, entries]) => ({
-        requestId,
-        entries
-      }))
-      ops.push(
-        settleWrites([this.usageRollupCol.save(rollupItems), this.usageLedgerCol.save(ledgerItems)]).then(() => {
-          this.dirtyUsageRollup = false
-        })
-      )
+    const emptyRollupMonths = new Set<string>()
+    if (this.dirtyRollupMonths.size) {
+      for (const m of Array.from(this.dirtyRollupMonths)) {
+        const keys = this.rollupBucketsByMonth.get(m)
+        const items: DailyUsageBucket[] = []
+        if (keys) {
+          for (const k of keys) {
+            const b = this.usageRollupMap.get(k)
+            if (b) items.push(b)
+          }
+        }
+        if (items.length === 0) {
+          if (this.persistedRollupMonths.has(m)) {
+            emptyRollupMonths.add(m)
+          } else {
+            this.dirtyRollupMonths.delete(m)
+          }
+          continue
+        }
+        ops.push(
+          this.usageRollupMonthCol(m).save(items).then(() => {
+            this.dirtyRollupMonths.delete(m)
+            if (!this.persistedRollupMonths.has(m)) this.dirtyRollupRoot = true
+          })
+        )
+      }
+    }
+
+    const emptyLedgerMonths = new Set<string>()
+    if (this.dirtyLedgerMonths.size) {
+      for (const m of Array.from(this.dirtyLedgerMonths)) {
+        const reqIds = this.ledgerRequestsByMonth.get(m)
+        const items: RollupLedgerRow[] = []
+        if (reqIds) {
+          for (const requestId of reqIds) {
+            const entries = this.usageLedgerMap.get(requestId)
+            if (entries && entries.length > 0) items.push({ requestId, entries })
+          }
+        }
+        if (items.length === 0) {
+          if (this.persistedLedgerMonths.has(m)) {
+            emptyLedgerMonths.add(m)
+          } else {
+            this.dirtyLedgerMonths.delete(m)
+          }
+          continue
+        }
+        ops.push(
+          this.usageLedgerMonthCol(m).save(items).then(() => {
+            this.dirtyLedgerMonths.delete(m)
+            if (!this.persistedLedgerMonths.has(m)) this.dirtyLedgerRoot = true
+          })
+        )
+      }
     }
 
     if (ops.length) await settleWrites(ops)
+
+    if (emptyRollupMonths.size > 0) this.dirtyRollupRoot = true
+    if (emptyLedgerMonths.size > 0) this.dirtyLedgerRoot = true
 
     const rootOps: Promise<void>[] = []
     if (this.dirtyDedupeRoot && this.dirtyDedupeBots.size === 0) {
@@ -592,6 +786,40 @@ export class BridgeStore {
         this.dirtyRequestsRoot = false
         this.requestsRootIsV2 = true
       }))
+    }
+    const rollupOnlyEmptyDirty = Array.from(this.dirtyRollupMonths).every((m) => emptyRollupMonths.has(m))
+    if (this.dirtyRollupRoot && rollupOnlyEmptyDirty) {
+      const nextMonths = Array.from(this.rollupBucketsByMonth.keys())
+        .filter((m) => (this.rollupBucketsByMonth.get(m)?.size ?? 0) > 0)
+        .sort()
+      rootOps.push(
+        writeBoundedValue(this.storage, STORAGE_KEYS.usageRollup, { v: 2, months: nextMonths }).then(async () => {
+          this.persistedRollupMonths = new Set(nextMonths)
+          for (const m of emptyRollupMonths) this.dirtyRollupMonths.delete(m)
+          this.dirtyRollupRoot = false
+          this.rollupRootIsV2 = true
+          if (emptyRollupMonths.size > 0) {
+            await Promise.allSettled(Array.from(emptyRollupMonths, (m) => this.storage.delete(`${STORAGE_KEYS.usageRollup}:m:${m}`)))
+          }
+        })
+      )
+    }
+    const ledgerOnlyEmptyDirty = Array.from(this.dirtyLedgerMonths).every((m) => emptyLedgerMonths.has(m))
+    if (this.dirtyLedgerRoot && ledgerOnlyEmptyDirty) {
+      const nextMonths = Array.from(this.ledgerRequestsByMonth.keys())
+        .filter((m) => (this.ledgerRequestsByMonth.get(m)?.size ?? 0) > 0)
+        .sort()
+      rootOps.push(
+        writeBoundedValue(this.storage, STORAGE_KEYS.usageLedger, { v: 2, months: nextMonths }).then(async () => {
+          this.persistedLedgerMonths = new Set(nextMonths)
+          for (const m of emptyLedgerMonths) this.dirtyLedgerMonths.delete(m)
+          this.dirtyLedgerRoot = false
+          this.ledgerRootIsV2 = true
+          if (emptyLedgerMonths.size > 0) {
+            await Promise.allSettled(Array.from(emptyLedgerMonths, (m) => this.storage.delete(`${STORAGE_KEYS.usageLedger}:m:${m}`)))
+          }
+        })
+      )
     }
     if (rootOps.length) await settleWrites(rootOps)
   }
@@ -856,6 +1084,10 @@ export class BridgeStore {
     return rec ? cloneRequest(rec) : undefined
   }
 
+  peekRequest(requestId: string): Readonly<BridgeRequestRecord> | undefined {
+    return this.requestsMap.get(requestId)
+  }
+
   hasRequestForMessage = (botId: string, messageId: string): boolean => this.messageRequestKeys.has(dedupeKey(botId, messageId))
 
   getAttachmentCursor(scope: string): number {
@@ -877,6 +1109,20 @@ export class BridgeStore {
 
   listAllRequests(): BridgeRequestRecord[] {
     return Array.from(this.requestsMap.values()).sort((a, b) => a.createdAt - b.createdAt).map(cloneRequest)
+  }
+
+  peekAllRequests(): readonly BridgeRequestRecord[] {
+    return Array.from(this.requestsMap.values())
+  }
+
+  peekActiveRequests(): readonly BridgeRequestRecord[] {
+    if (this.activeRequestIds.size === 0) return []
+    const out: BridgeRequestRecord[] = []
+    for (const id of this.activeRequestIds) {
+      const r = this.requestsMap.get(id)
+      if (r) out.push(r)
+    }
+    return out
   }
 
   listRequests(limit = MAX_REQUEST_RECORDS): BridgeRequestRecord[] {
@@ -948,17 +1194,104 @@ export class BridgeStore {
         if (markDirty) this.dirtyHistoryShards.add(oldShard)
         if (old?.botId && old.messageId) this.messageRequestKeys.delete(dedupeKey(old.botId, old.messageId))
         // Evicting an old request detail drops its ledger entry while preserving its accumulated totals in usageRollupMap!
-        if (this.usageLedgerMap.delete(oldestId) && markDirty) this.dirtyUsageRollup = true
+        this.deleteUsageLedgerEntry(oldestId, markDirty)
       }
     }
+  }
+
+  private deleteUsageLedgerEntry(requestId: string, markDirty: boolean): void {
+    const prev = this.usageLedgerMap.get(requestId)
+    if (!prev) return
+    this.usageLedgerMap.delete(requestId)
+    if (prev.length > 0) {
+      const m = bucketMonth(prev[0].date)
+      const set = this.ledgerRequestsByMonth.get(m)
+      if (set) {
+        set.delete(requestId)
+        if (set.size === 0) this.ledgerRequestsByMonth.delete(m)
+      }
+      if (markDirty) this.dirtyLedgerMonths.add(m)
+    }
+  }
+
+  private rebuildRollupMonthIndexes(): void {
+    this.rollupBucketsByMonth.clear()
+    for (const bucket of this.usageRollupMap.values()) {
+      const m = bucketMonth(bucket.date)
+      let set = this.rollupBucketsByMonth.get(m)
+      if (!set) { set = new Set(); this.rollupBucketsByMonth.set(m, set) }
+      set.add(bucket.key)
+    }
+    this.ledgerRequestsByMonth.clear()
+    for (const [requestId, entries] of this.usageLedgerMap.entries()) {
+      if (entries.length === 0) continue
+      const m = bucketMonth(entries[0].date)
+      let set = this.ledgerRequestsByMonth.get(m)
+      if (!set) { set = new Set(); this.ledgerRequestsByMonth.set(m, set) }
+      set.add(requestId)
+    }
+  }
+
+  private hasPendingRollupFlush(): boolean {
+    return this.dirtyRollupMonths.size > 0 || this.dirtyLedgerMonths.size > 0 || this.dirtyRollupRoot || this.dirtyLedgerRoot
   }
 
   private syncRequestRollupInMemory(record: BridgeRequestRecord, markDirty = true): void {
     const prevEntries = this.usageLedgerMap.get(record.requestId) ?? []
     const nextEntries = buildRequestRollupEntries(record)
+    if (rollupEntriesEqual(prevEntries, nextEntries)) return
+
     applyRollupDelta(this.usageRollupMap, prevEntries, nextEntries)
-    this.usageLedgerMap.set(record.requestId, nextEntries)
-    if (markDirty) this.dirtyUsageRollup = true
+    if (nextEntries.length > 0) {
+      this.usageLedgerMap.set(record.requestId, nextEntries)
+    } else {
+      this.usageLedgerMap.delete(record.requestId)
+    }
+
+    for (const e of prevEntries) {
+      const m = bucketMonth(e.date)
+      const set = this.rollupBucketsByMonth.get(m)
+      if (set) {
+        if (this.usageRollupMap.has(e.key)) set.add(e.key)
+        else {
+          set.delete(e.key)
+          if (set.size === 0) this.rollupBucketsByMonth.delete(m)
+        }
+      }
+      if (markDirty) this.dirtyRollupMonths.add(m)
+    }
+    for (const e of nextEntries) {
+      const m = bucketMonth(e.date)
+      if (this.usageRollupMap.has(e.key)) {
+        let set = this.rollupBucketsByMonth.get(m)
+        if (!set) { set = new Set(); this.rollupBucketsByMonth.set(m, set) }
+        set.add(e.key)
+      } else {
+        const set = this.rollupBucketsByMonth.get(m)
+        if (set) {
+          set.delete(e.key)
+          if (set.size === 0) this.rollupBucketsByMonth.delete(m)
+        }
+      }
+      if (markDirty) this.dirtyRollupMonths.add(m)
+    }
+
+    const prevMonth = prevEntries.length > 0 ? bucketMonth(prevEntries[0].date) : null
+    const nextMonth = nextEntries.length > 0 ? bucketMonth(nextEntries[0].date) : null
+    if (prevMonth && prevMonth !== nextMonth) {
+      const set = this.ledgerRequestsByMonth.get(prevMonth)
+      if (set) {
+        set.delete(record.requestId)
+        if (set.size === 0) this.ledgerRequestsByMonth.delete(prevMonth)
+      }
+      if (markDirty) this.dirtyLedgerMonths.add(prevMonth)
+    }
+    if (nextMonth) {
+      let set = this.ledgerRequestsByMonth.get(nextMonth)
+      if (!set) { set = new Set(); this.ledgerRequestsByMonth.set(nextMonth, set) }
+      set.add(record.requestId)
+      if (markDirty) this.dirtyLedgerMonths.add(nextMonth)
+    }
   }
 
   private snapshotRequestState() {
@@ -976,7 +1309,10 @@ export class BridgeStore {
       dirtyRequestsRoot: this.dirtyRequestsRoot,
       usageRollupMap: new Map(Array.from(this.usageRollupMap.entries()).map(([k, v]) => [k, cloneBucket(v)])),
       usageLedgerMap: new Map(Array.from(this.usageLedgerMap.entries()).map(([k, v]) => [k, v.map(cloneBucket)])),
-      dirtyUsageRollup: this.dirtyUsageRollup
+      dirtyRollupMonths: new Set(this.dirtyRollupMonths),
+      dirtyLedgerMonths: new Set(this.dirtyLedgerMonths),
+      dirtyRollupRoot: this.dirtyRollupRoot,
+      dirtyLedgerRoot: this.dirtyLedgerRoot
     }
   }
 
@@ -994,11 +1330,20 @@ export class BridgeStore {
     this.dirtyRequestsRoot = snap.dirtyRequestsRoot
     this.usageRollupMap = snap.usageRollupMap
     this.usageLedgerMap = snap.usageLedgerMap
-    this.dirtyUsageRollup = snap.dirtyUsageRollup
+    this.dirtyRollupMonths = snap.dirtyRollupMonths
+    this.dirtyLedgerMonths = snap.dirtyLedgerMonths
+    this.dirtyRollupRoot = snap.dirtyRollupRoot
+    this.dirtyLedgerRoot = snap.dirtyLedgerRoot
+    this.rebuildRollupMonthIndexes()
   }
 
   private captureDirtyMarks() {
-    return { active: this.dirtyActive, history: new Set(this.dirtyHistoryShards), rollup: this.dirtyUsageRollup }
+    return {
+      active: this.dirtyActive,
+      history: new Set(this.dirtyHistoryShards),
+      rollupMonths: new Set(this.dirtyRollupMonths),
+      ledgerMonths: new Set(this.dirtyLedgerMonths)
+    }
   }
 
   /**
@@ -1007,12 +1352,17 @@ export class BridgeStore {
    */
   private rollbackFailedFlush(snap: ReturnType<BridgeStore['snapshotRequestState']>, pending: ReturnType<BridgeStore['captureDirtyMarks']>): void {
     // The root may be missing because only its own write failed; the next flush writes the rolled-back payload first, then the root.
-    const pendingRoot = this.dirtyRequestsRoot && !this.requestsRootIsV2
+    const pendingRequestsRoot = this.dirtyRequestsRoot && !this.requestsRootIsV2
+    const pendingRollupRoot = this.dirtyRollupRoot && !this.rollupRootIsV2
+    const pendingLedgerRoot = this.dirtyLedgerRoot && !this.ledgerRootIsV2
     this.restoreRequestState(snap)
-    if (pendingRoot) this.dirtyRequestsRoot = true
+    if (pendingRequestsRoot) this.dirtyRequestsRoot = true
+    if (pendingRollupRoot) this.dirtyRollupRoot = true
+    if (pendingLedgerRoot) this.dirtyLedgerRoot = true
     if (pending.active) this.dirtyActive = true
     for (const shard of pending.history) this.dirtyHistoryShards.add(shard)
-    if (pending.rollup) this.dirtyUsageRollup = true
+    for (const m of pending.rollupMonths) this.dirtyRollupMonths.add(m)
+    for (const m of pending.ledgerMonths) this.dirtyLedgerMonths.add(m)
     this.scheduleFlush()
   }
 
@@ -1030,7 +1380,7 @@ export class BridgeStore {
         if (compacted.status === 'posted' || this.dirtyHistoryShards.size > 0) await this.flushLocked()
         else {
           await this.flushActiveOnly()
-          if (this.dirtyUsageRollup) this.scheduleFlush()
+          if (this.hasPendingRollupFlush()) this.scheduleFlush()
         }
       } catch (err) {
         this.rollbackFailedFlush(snap, pendingDirty)
@@ -1070,7 +1420,7 @@ export class BridgeStore {
           await this.flushLocked()
         } else if (updated.outcome || updated.deliveryError) {
           await this.flushActiveOnly()
-          if (this.dirtyUsageRollup) this.scheduleFlush()
+          if (this.hasPendingRollupFlush()) this.scheduleFlush()
         } else {
           this.scheduleFlush()
         }
@@ -1203,7 +1553,7 @@ export class BridgeStore {
         if (this.historyShards[shard].delete(id)) this.dirtyHistoryShards.add(shard)
         if (rec.botId && rec.messageId) this.messageRequestKeys.delete(dedupeKey(rec.botId, rec.messageId))
         // Drop ledger entry for pruned request while KEEPING usageRollupMap totals permanently!
-        if (this.usageLedgerMap.delete(id)) this.dirtyUsageRollup = true
+        this.deleteUsageLedgerEntry(id, true)
       }
 
       if (affectedCount > 0) {
@@ -1250,9 +1600,18 @@ export class BridgeStore {
       this.dirtyActive = true
       this.dirtyRequestsRoot = true
 
+      const rollupMonthsToDelete = Array.from(new Set([...this.rollupBucketsByMonth.keys(), ...this.persistedRollupMonths]))
+      const ledgerMonthsToDelete = Array.from(new Set([...this.ledgerRequestsByMonth.keys(), ...this.persistedLedgerMonths]))
       this.usageRollupMap.clear()
       this.usageLedgerMap.clear()
-      this.dirtyUsageRollup = true
+      this.rollupBucketsByMonth.clear()
+      this.ledgerRequestsByMonth.clear()
+      this.dirtyRollupMonths.clear()
+      this.dirtyLedgerMonths.clear()
+      this.persistedRollupMonths.clear()
+      this.persistedLedgerMonths.clear()
+      this.dirtyRollupRoot = true
+      this.dirtyLedgerRoot = true
 
       if (this.memberRejections.length > 0) {
         await this.memberRejectionsCol.save([])
@@ -1268,7 +1627,11 @@ export class BridgeStore {
       this.dirtyDedupeRoot = true
 
       this.cancelFlushTimer()
-      await Promise.allSettled(dedupeBotsToDelete.map((id) => this.storage.delete(this.dedupeBotKey(id))))
+      await Promise.allSettled([
+        ...dedupeBotsToDelete.map((id) => this.storage.delete(this.dedupeBotKey(id))),
+        ...rollupMonthsToDelete.map((m) => this.storage.delete(`${STORAGE_KEYS.usageRollup}:m:${m}`)),
+        ...ledgerMonthsToDelete.map((m) => this.storage.delete(`${STORAGE_KEYS.usageLedger}:m:${m}`))
+      ])
       await this.flushLocked()
       const afterStats = this.getStorageStats()
       return {

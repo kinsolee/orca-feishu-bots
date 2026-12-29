@@ -11,7 +11,7 @@ import {
 import { BotManager } from './bot-manager'
 import { normalizePanelDraft } from './draft-store'
 import { emptyTokenCounts, makeTokenCounts, PRICING_TABLE_VERSION } from './pricing'
-import { BridgeStore, type KeyValueStorage } from './store'
+import { BoundedCollection, BridgeStore, STORAGE_KEYS, type KeyValueStorage } from './store'
 import { buildUsageReport, queryRequests } from './usage-rollup'
 import type { UsageTracker } from './usage-tracker'
 
@@ -662,6 +662,142 @@ describe('Daily usage rollup, delta updates, and history maintenance', () => {
     const res = await refreshPromise
     assert.equal(res.updated, 0)
     assert.equal(store.getRequest('req_inflight_cancel')?.usage, undefined)
+    await manager.dispose()
+  })
+
+  test('shards usageRollup & usageLedger by month, migrates legacy v1 without data loss, and only rewrites dirty months', async () => {
+    const storage = new MemoryStorage()
+    const bot = makeBot('bot_1', 'Coder', 'CoderBot')
+
+    // Seed legacy v1 usageRollup across 3 historical months (2025-10, 2025-11, 2025-12)
+    const legacyBuckets = ['2025-10-15', '2025-11-15', '2025-12-15'].map((date) => ({
+      key: `${date}|bot_1|CoderBot|p2p|0|claude-sonnet-4-5`,
+      date,
+      botId: 'bot_1',
+      targetBot: 'CoderBot',
+      chatType: 'p2p' as const,
+      repliedToOwnerDm: false,
+      model: 'claude-sonnet-4-5',
+      requests: 2,
+      completed: 2,
+      failedOrTimeout: 0,
+      notifications: 0,
+      primaryTokens: makeTokenCounts({ input: 1000, output: 200 }),
+      downstreamTokens: emptyTokenCounts(),
+      costUsd: 0.05,
+      unpricedTokens: 0
+    }))
+    await new BoundedCollection(storage, STORAGE_KEYS.usageRollup).save(legacyBuckets as unknown as JsonValue[])
+    await new BoundedCollection(storage, STORAGE_KEYS.usageLedger).save([])
+
+    const store = new BridgeStore(storage)
+    await store.saveBot(bot)
+
+    // Save a new posted request in 2026-12: triggers one-time v1 -> v2 sharded migration.
+    await store.saveRequest(
+      makeRequest({
+        requestId: 'req_m_1',
+        createdAt: NOW - 10_000,
+        completedAt: NOW - 5_000,
+        postedAt: NOW - 4_000,
+        usage: makeUsage({ primaryIn: 500, primaryOut: 100, costUsd: 0.02 })
+      })
+    )
+    await store.flush()
+
+    // Reload from sharded storage and verify zero historical data loss.
+    const reloaded = new BridgeStore(storage)
+    await reloaded.load()
+    assert.equal(reloaded.listUsageRollup().length, 4)
+    const report1 = buildUsageReport(reloaded.listUsageRollup(), [bot], reloaded.getStorageStats(), { timeRange: 'all' }, NOW)
+    assert.equal(report1.totals.requests, 7)
+
+    // Spy on writes for a second request in 2026-12: ONLY 2026-12 month shards should be written!
+    const writtenKeys: string[] = []
+    const origSet = storage.set.bind(storage)
+    storage.set = async (k, v) => { writtenKeys.push(k); return origSet(k, v) }
+
+    await reloaded.saveRequest(
+      makeRequest({
+        requestId: 'req_m_2',
+        messageId: 'om_m_2',
+        createdAt: NOW - 2_000,
+        completedAt: NOW - 1_000,
+        postedAt: NOW - 500,
+        usage: makeUsage({ primaryIn: 300, primaryOut: 50, costUsd: 0.01 })
+      })
+    )
+    await reloaded.flush()
+
+    assert.ok(writtenKeys.some((k) => k === `${STORAGE_KEYS.usageRollup}:m:2026-12`))
+    assert.ok(writtenKeys.some((k) => k === `${STORAGE_KEYS.usageLedger}:m:2026-12`))
+    assert.equal(writtenKeys.some((k) => k.includes(':m:2025-10') || k.includes(':m:2025-11') || k.includes(':m:2025-12')), false)
+
+    const reloaded2 = new BridgeStore(storage)
+    await reloaded2.load()
+    const report2 = buildUsageReport(reloaded2.listUsageRollup(), [bot], reloaded2.getStorageStats(), { timeRange: 'all' }, NOW)
+    assert.equal(report2.totals.requests, 8)
+    assert.equal(report2.totals.costUsd, 0.18)
+  })
+
+  test('startup refreshUsageInternal skips already-final multi-node requests while manual refreshUsage still re-scans them', async () => {
+    const store = new BridgeStore(new MemoryStorage())
+    await store.load()
+    await store.saveBot(makeBot('bot_1', 'Coder', 'CoderBot'))
+    await store.saveRequest(
+      makeRequest({
+        requestId: 'req_final_multi',
+        createdAt: NOW - 60_000,
+        completedAt: NOW - 50_000,
+        postedAt: NOW - 49_000,
+        usage: makeUsage({ primaryIn: 1000, primaryOut: 200, downstreamIn: 500, downstreamOut: 100, costUsd: 0.05 })
+      })
+    )
+    await store.saveRequest(
+      makeRequest({
+        requestId: 'req_partial_1',
+        messageId: 'om_partial',
+        createdAt: NOW - 30_000,
+        completedAt: NOW - 20_000,
+        postedAt: NOW - 19_000,
+        usage: { ...makeUsage({ primaryIn: 400, primaryOut: 100, costUsd: 0.02 }), status: 'partial' }
+      })
+    )
+    await store.flush()
+
+    const scannedIds: string[] = []
+    let startupDone!: () => void
+    const startupDoneP = new Promise<void>((r) => { startupDone = r })
+    const tracker = {
+      clearCache: () => undefined,
+      attributeRequest: async (target: { requestId: string }) => {
+        scannedIds.push(target.requestId)
+        if (target.requestId === 'req_partial_1') startupDone()
+        return makeUsage({ primaryIn: 400, primaryOut: 100, downstreamIn: 200, downstreamOut: 50, costUsd: 0.03 })
+      }
+    } as unknown as UsageTracker
+
+    const manager = new BotManager({
+      store,
+      secrets: { get: async () => null, set: async () => undefined, delete: async () => undefined },
+      dispatcher: { dispatch: async () => ({ accepted: true }) },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, autoConnect: false }),
+      usageTracker: tracker,
+      startupUsageRefreshDelayMs: 5,
+      now: () => NOW
+    })
+
+    await manager.initialize()
+    await startupDoneP
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Startup scan MUST have processed req_partial_1 and skipped already-final req_final_multi.
+    assert.deepEqual(scannedIds, ['req_partial_1'])
+
+    // Manual refreshUsage() still re-scans multi-node final requests when explicitly requested.
+    scannedIds.length = 0
+    await manager.refreshUsage({ windowHours: 24 })
+    assert.ok(scannedIds.includes('req_final_multi'))
     await manager.dispose()
   })
 })
