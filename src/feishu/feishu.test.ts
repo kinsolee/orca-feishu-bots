@@ -195,7 +195,7 @@ function encodeWsBinary(payload: Uint8Array): Uint8Array {
   return out
 }
 
-function decodeClientWsFrame(buf: Uint8Array): { opcode: number; payload: Uint8Array } | null {
+function decodeClientWsFrame(buf: Uint8Array): { opcode: number; payload: Uint8Array; totalBytes: number } | null {
   if (buf.length < 2) return null
   const opcode = buf[0] & 0x0f
   const masked = (buf[1] & 0x80) !== 0
@@ -217,7 +217,7 @@ function decodeClientWsFrame(buf: Uint8Array): { opcode: number; payload: Uint8A
   for (let i = 0; i < len; i++) {
     payload[i] = maskKey ? buf[offset + i] ^ maskKey[i % 4] : buf[offset + i]
   }
-  return { opcode, payload }
+  return { opcode, payload, totalBytes: offset + len }
 }
 
 describe('pbbp2 frame codec & fragment reassembly', () => {
@@ -302,6 +302,26 @@ describe('FeishuWsClient long connection, ACK & reconnect', () => {
     const receivedAcks: number[] = []
     let connections = 0
     const sockets: HttpUpgradeSocket[] = []
+    let wakeWaiter = () => {}
+    const signalWaiter = () => {
+      const fn = wakeWaiter
+      wakeWaiter = () => {}
+      fn()
+    }
+    const waitUntil = async (ready: () => boolean, timeoutMs = 5000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs
+      while (!ready()) {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, Math.min(20, remaining))
+          wakeWaiter = () => {
+            clearTimeout(timer)
+            resolve()
+          }
+        })
+      }
+    }
 
     const server = createServer((_req, res) => {
       res.statusCode = 404
@@ -309,20 +329,31 @@ describe('FeishuWsClient long connection, ACK & reconnect', () => {
     })
     server.on('upgrade', (req, socket) => {
       connections++
+      signalWaiter()
       sockets.push(socket)
       const key = String(req.headers['sec-websocket-key'] ?? '')
       const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
       socket.write(
         `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
       )
+      let rxBuf = new Uint8Array(0)
       socket.on('data', (chunk) => {
-        const parsed = decodeClientWsFrame(chunk)
-        if (!parsed || parsed.opcode !== 2) return
-        const frame = unmarshalPbbp2Frame(parsed.payload)
-        if (!frame) return
-        if (frame.method === FRAME_METHOD_DATA && frame.payload) {
-          const ack = JSON.parse(new TextDecoder().decode(frame.payload)) as { code: number }
-          receivedAcks.push(ack.code)
+        const merged = new Uint8Array(rxBuf.length + chunk.length)
+        merged.set(rxBuf, 0)
+        merged.set(chunk, rxBuf.length)
+        rxBuf = merged
+        while (true) {
+          const parsed = decodeClientWsFrame(rxBuf)
+          if (!parsed) break
+          rxBuf = rxBuf.subarray(parsed.totalBytes)
+          if (parsed.opcode !== 2) continue
+          const frame = unmarshalPbbp2Frame(parsed.payload)
+          if (!frame) continue
+          if (frame.method === FRAME_METHOD_DATA && frame.payload) {
+            const ack = JSON.parse(new TextDecoder().decode(frame.payload)) as { code: number }
+            receivedAcks.push(ack.code)
+            signalWaiter()
+          }
         }
       })
       if (connections === 1) {
@@ -394,10 +425,9 @@ describe('FeishuWsClient long connection, ACK & reconnect', () => {
     try {
       await client.start(async (msg) => {
         received.push(msg)
+        signalWaiter()
       })
-      for (let i = 0; i < 40 && (received.length === 0 || receivedAcks.length === 0); i++) {
-        await new Promise((r) => setTimeout(r, 25))
-      }
+      await waitUntil(() => received.length > 0 && receivedAcks.length > 0, 5000)
       assert.equal(received.length, 1)
       assert.equal(received[0].text, 'hello ws')
       assert.equal(receivedAcks[0], 200)
@@ -405,9 +435,7 @@ describe('FeishuWsClient long connection, ACK & reconnect', () => {
 
       // Drop first socket and verify automatic reconnect.
       sockets[0].destroy()
-      for (let i = 0; i < 40 && connections < 2; i++) {
-        await new Promise((r) => setTimeout(r, 25))
-      }
+      await waitUntil(() => connections >= 2, 5000)
       assert.ok(connections >= 2, `expected reconnect (>=2 connections), got ${connections}`)
     } finally {
       await client.stop()

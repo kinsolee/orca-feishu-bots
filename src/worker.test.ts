@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import { findUndefined } from '../tests/helpers'
 import { UsageTracker } from './core/usage-tracker'
 import { AppRegistrationClient } from './feishu/registration'
 import type { FeishuClient, FeishuMessageHandler, FeishuStatusHandler } from './feishu/types'
@@ -612,21 +613,6 @@ describe('worker activation, RPCs, commands, and registration', () => {
         assert.equal((res as { reason?: string }).reason, 'dispatched')
       }
 
-      const findUndefined = (v: unknown, path = '$'): string | null => {
-        if (v === undefined) return path
-        if (typeof v === 'number') return Number.isFinite(v) ? null : path
-        if (Array.isArray(v)) {
-          for (let i = 0; i < v.length; i++) { const b = findUndefined(v[i], `${path}[${i}]`); if (b) return b }
-          return null
-        }
-        if (v && typeof v === 'object') {
-          for (const k of Object.keys(v as Record<string, unknown>)) {
-            const b = findUndefined((v as Record<string, unknown>)[k], `${path}.${k}`)
-            if (b) return b
-          }
-        }
-        return null
-      }
       assert.equal(findUndefined(host.data().storage), null)
       assert.deepEqual(worker.refusals, [])
     } finally {

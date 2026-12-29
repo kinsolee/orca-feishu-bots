@@ -1,5 +1,6 @@
 import type { JsonValue } from 'orca/host'
 import { assert, describe, test } from 'orca/testing'
+import { MemoryStorage } from '../../tests/helpers'
 import {
   DEFAULT_GLOBAL_SETTINGS,
   FEISHU_OPEN_DOMAIN,
@@ -14,23 +15,6 @@ import { emptyTokenCounts, makeTokenCounts, PRICING_TABLE_VERSION } from './pric
 import { BoundedCollection, BridgeStore, STORAGE_KEYS, type KeyValueStorage } from './store'
 import { buildUsageReport, queryRequests } from './usage-rollup'
 import type { UsageTracker } from './usage-tracker'
-
-class MemoryStorage implements KeyValueStorage {
-  readonly data = new Map<string, JsonValue>()
-  async get(key: string): Promise<JsonValue | null> {
-    const v = this.data.get(key)
-    return v === undefined ? null : structuredClone(v)
-  }
-  async set(key: string, value: JsonValue): Promise<void> {
-    this.data.set(key, structuredClone(value))
-  }
-  async delete(key: string): Promise<void> {
-    this.data.delete(key)
-  }
-  async keys(): Promise<string[]> {
-    return Array.from(this.data.keys())
-  }
-}
 
 const DAY_MS = 86_400_000
 const NOW = Date.parse('2026-12-09T08:00:00Z')

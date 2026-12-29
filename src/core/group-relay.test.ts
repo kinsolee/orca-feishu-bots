@@ -1,5 +1,5 @@
-import type { JsonValue } from 'orca/host'
 import { assert, describe, test } from 'orca/testing'
+import { MemorySecrets, MemoryStorage } from '../../tests/helpers'
 import type { FeishuClient, FeishuIncomingMessage, FeishuMessageHandler, FeishuStatusHandler } from '../feishu/types'
 import {
   DEFAULT_GLOBAL_SETTINGS,
@@ -8,39 +8,10 @@ import {
   type BotConnectionSnapshot,
   type GlobalSettings
 } from '../types'
-import { BotManager, type SecretStore } from './bot-manager'
+import { BotManager } from './bot-manager'
 import { isGroupRelayEnabled, resolveGroupRelayMaxRounds } from './group-relay'
-import { BridgeStore, type KeyValueStorage } from './store'
+import { BridgeStore } from './store'
 import { buildCacheFriendlyPayload, type BotDispatchOptions, type BotDispatchPayload } from './webhook'
-
-class MemoryStorage implements KeyValueStorage {
-  readonly data = new Map<string, JsonValue>()
-  async get(key: string): Promise<JsonValue | null> {
-    return this.data.has(key) ? structuredClone(this.data.get(key)!) : null
-  }
-  async set(key: string, value: JsonValue): Promise<void> {
-    this.data.set(key, structuredClone(value))
-  }
-  async delete(key: string): Promise<void> {
-    this.data.delete(key)
-  }
-  async keys(): Promise<string[]> {
-    return Array.from(this.data.keys())
-  }
-}
-
-class MemorySecrets implements SecretStore {
-  readonly data = new Map<string, string>()
-  async get(key: string): Promise<string | null> {
-    return this.data.get(key) ?? null
-  }
-  async set(key: string, value: string): Promise<void> {
-    this.data.set(key, value)
-  }
-  async delete(key: string): Promise<void> {
-    this.data.delete(key)
-  }
-}
 
 class RelayMockFeishuClient implements FeishuClient {
   status: BotConnectionSnapshot

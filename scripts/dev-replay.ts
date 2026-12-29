@@ -5,27 +5,12 @@
  * through 11 critical end-to-end scenarios in < 2s without touching live Feishu servers.
  */
 import assert from 'node:assert/strict'
-import type { JsonValue } from 'orca/host'
-import { BotManager, type SecretStore } from '../src/core/bot-manager'
-import { BridgeStore, type KeyValueStorage } from '../src/core/store'
+import { MemorySecrets, MemoryStorage } from '../tests/helpers'
+import { BotManager } from '../src/core/bot-manager'
+import { BridgeStore } from '../src/core/store'
 import type { BotDispatchPayload } from '../src/core/webhook'
 import type { FeishuClient, FeishuIncomingMessage, FeishuMessageItem, FeishuStatusHandler } from '../src/feishu/types'
 import { DEFAULT_GLOBAL_SETTINGS, type BotConnectionSnapshot } from '../src/types'
-
-class MemStorage implements KeyValueStorage {
-  readonly data = new Map<string, JsonValue>()
-  async get(k: string) { return this.data.has(k) ? structuredClone(this.data.get(k)!) : null }
-  async set(k: string, v: JsonValue) { this.data.set(k, structuredClone(v)) }
-  async delete(k: string) { this.data.delete(k) }
-  async keys() { return Array.from(this.data.keys()) }
-}
-
-class MemSecrets implements SecretStore {
-  private readonly map = new Map<string, string>()
-  async get(k: string) { return this.map.get(k) ?? null }
-  async set(k: string, v: string) { this.map.set(k, v) }
-  async delete(k: string) { this.map.delete(k) }
-}
 
 class ReplayClient implements FeishuClient {
   status: BotConnectionSnapshot
@@ -76,8 +61,8 @@ const jsonMode = process.argv.includes('--json')
 const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string }> = []
 const clients = new Map<string, ReplayClient>()
 const manager = new BotManager({
-  store: new BridgeStore(new MemStorage()),
-  secrets: new MemSecrets(),
+  store: new BridgeStore(new MemoryStorage()),
+  secrets: new MemorySecrets(),
   dispatcher: { dispatch: async (p, opts) => { dispatched.push({ payload: p, webhookUrl: opts?.webhookUrl }); return { accepted: true, statusCode: 200 } } },
   getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, requestTimeoutSec: 20, enableGroupRelay: true, groupRelayMaxRounds: relayMaxRounds }),
   clientFactory: (b) => { const c = new ReplayClient(`ou_bot_${b.appId}`); clients.set(b.id, c); return c },

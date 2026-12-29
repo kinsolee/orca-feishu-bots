@@ -36,7 +36,7 @@ export interface WsEndpointResult {
   config?: { ReconnectCount?: number; ReconnectInterval?: number; ReconnectNonce?: number; PingInterval?: number }
 }
 export interface FeishuOpenApiOptions {
-  appId: string; appSecret: string; domain: string; fetchImpl?: typeof fetch; log?: (msg: string) => void
+  appId: string; appSecret: string; domain: string; fetchImpl?: typeof fetch; log?: (msg: string) => void; sleep?: (ms: number) => Promise<void>
   memberNameCacheTtlMs?: number; memberNameCacheMaxEntries?: number; now?: () => number
 }
 
@@ -63,6 +63,7 @@ export class FeishuOpenApiClient {
   private readonly domain: string
   private readonly fetchImpl: typeof fetch
   protected readonly log: (msg: string) => void
+  private readonly sleep?: (ms: number) => Promise<void>
   private tokenCache: { token: string; expiresAt: number } | null = null
   private tokenInFlight: Promise<string> | null = null
   private readonly memberNameCacheTtlMs: number
@@ -76,6 +77,7 @@ export class FeishuOpenApiClient {
     this.appId = opts.appId; this.appSecret = opts.appSecret
     this.domain = opts.domain.replace(/\/+$/, '')
     this.fetchImpl = opts.fetchImpl ?? fetch; this.log = opts.log ?? (() => undefined)
+    this.sleep = opts.sleep
     this.memberNameCacheTtlMs = opts.memberNameCacheTtlMs ?? DEFAULT_MEMBER_NAME_TTL_MS
     this.memberNameCacheMaxEntries = opts.memberNameCacheMaxEntries ?? DEFAULT_MEMBER_NAME_MAX_ENTRIES
     this.now = opts.now ?? Date.now
@@ -346,7 +348,7 @@ export class FeishuOpenApiClient {
   async sendMessage(p: { target: FeishuReceiveTarget; msgType: string; content: string; uuid: string }): Promise<FeishuReplyResult> {
     const data = await retryOutboundRequest(() => this.apiRequest<{ message_id?: string }>('POST', `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(p.target.receiveIdType)}`, {
       receive_id: p.target.receiveId, msg_type: p.msgType, content: p.content, uuid: p.uuid
-    }))
+    }), this.sleep)
     if (!data.message_id) throw new Error('Feishu message create returned no message_id')
     return { messageId: data.message_id, repliedInThread: false }
   }
@@ -354,7 +356,7 @@ export class FeishuOpenApiClient {
   async replyMessage(p: { messageId: string; msgType: string; content: string; replyInThread: boolean; uuid: string }): Promise<FeishuReplyResult> {
     const data = await retryOutboundRequest(() => this.apiRequest<{ message_id?: string; thread_id?: string }>('POST', `/open-apis/im/v1/messages/${encodeURIComponent(p.messageId)}/reply`, {
       msg_type: p.msgType, content: p.content, reply_in_thread: p.replyInThread, uuid: p.uuid
-    }))
+    }), this.sleep)
     if (!data.message_id) throw new Error('Feishu reply returned no message_id')
     return { messageId: data.message_id, threadId: data.thread_id, repliedInThread: p.replyInThread }
   }
