@@ -1,6 +1,6 @@
 // Controlled internal group multi-bot relay: eligibility, security & anti-loop validation,
 // and cache-friendly relay context/handoff prompt builders. Pure module (zero Node built-ins).
-import { truncateRunes } from '../feishu/cards'
+import { runeLength, truncateRunes } from '../feishu/cards'
 import {
   DEFAULT_GROUP_RELAY_MAX_ROUNDS,
   HARD_MAX_GROUP_RELAY_ROUNDS,
@@ -284,12 +284,16 @@ export function validateGroupRelayRequest(params: {
   }
 }
 
-export const neutralizeRelayText = (text: string): string =>
-  text
+const RELAY_NEUTRALIZE_ANY_RE = /\r\n|[\r\u0085\u000b\u000c\u2028\u2029]|<<<|>>>|\[\s*owner\s+request\s*\]/i
+
+export const neutralizeRelayText = (text: string): string => {
+  if (!RELAY_NEUTRALIZE_ANY_RE.test(text)) return text
+  return text
     .replace(LINE_BREAKS_RE, '\n')
     .replace(/<<</g, '‹‹‹')
     .replace(/>>>/g, '›››')
     .replace(/\[(\s*owner\s+request\s*)\]/gi, '($1)')
+}
 
 export function buildRelayHandoffPrompt(params: {
   rootPrompt?: string
@@ -305,7 +309,7 @@ export function buildRelayHandoffPrompt(params: {
     sections.push(`[Original Owner request]\n${cleanRoot}`)
   }
   const prev = neutralizeRelayText(params.previousAnswer.trim())
-  const prevRunes = Array.from(prev).length
+  const prevRunes = runeLength(prev)
   const cleanPrev = !prev
     ? '（上一位机器人已完成回复）'
     : prevRunes <= PREV_ANSWER_INLINE_MAX_RUNES

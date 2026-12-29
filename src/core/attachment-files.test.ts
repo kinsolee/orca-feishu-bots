@@ -61,7 +61,7 @@ describe('Private attachment files', () => {
       const first = await downloadAttachments(input)
       assert.equal(first.attachments.length, 2)
       assert.deepEqual(first.failed.map((entry) => entry.code), ['too_large', 'unavailable'])
-      assert.deepEqual(calls, ['key', 'offline', 'last'])
+      assert.deepEqual([...calls].sort(), ['key', 'last', 'offline'])
       assert.equal(logs.length, 2)
       assert.ok(!logs.join('').includes('secret-token'))
       assert.equal((await readdir(join(root, 'req_failed'))).length, 2)
@@ -70,7 +70,7 @@ describe('Private attachment files', () => {
       assert.equal(second.attachments.length, 3)
       assert.equal(second.attachments[0].path, first.attachments[0].path)
       assert.equal(second.attachments[2].path, first.attachments[1].path)
-      assert.deepEqual(calls, ['key', 'offline', 'last', 'offline'])
+      assert.deepEqual(calls.slice(3), ['offline'])
       assert.deepEqual(second.failed.map((entry) => entry.code), ['too_large'])
       assert.equal((await readdir(join(root, 'req_failed'))).length, 3)
       const oversized = await downloadAttachments({ root, requestId: 'req_large', refs: [ref], client: client(async () => new Uint8Array(MAX_ATTACHMENT_BYTES + 1)) })
@@ -87,11 +87,11 @@ describe('Private attachment files', () => {
     let calls = 0
     const controller = new AbortController()
     try {
-      const pending = downloadAttachments({ root, requestId: 'req_timeout', refs: [ref, { ...ref, key: 'second' }], signal: controller.signal,
+      const pending = downloadAttachments({ root, requestId: 'req_timeout', refs: [ref, { ...ref, key: 'second' }, { ...ref, key: 'third' }, { ...ref, key: 'fourth' }, { ...ref, key: 'fifth' }, { ...ref, key: 'sixth' }], signal: controller.signal,
         client: client(() => { calls++; queueMicrotask(() => controller.abort()); return new Promise((resolve) => { finish = resolve }) }) })
       const result = await pending
-      assert.equal(calls, 1)
-      assert.deepEqual(result.failed.map((entry) => entry.code), ['timeout', 'timeout'])
+      assert.ok(calls >= 1 && calls <= 4, `expected bounded initial wave (1..4), got ${calls}`)
+      assert.deepEqual(result.failed.map((entry) => entry.code), Array(6).fill('timeout'))
       finish(new Uint8Array(2))
       await new Promise((resolve) => setTimeout(resolve, 10))
       assert.deepEqual(await readdir(join(root, 'req_timeout')), [])
@@ -120,6 +120,41 @@ describe('Private attachment files', () => {
       await cleanupAttachments(root, now)
       assert.deepEqual((await readdir(root)).sort(), ['req_link', 'req_recent', 'unrelated'])
       await cleanupAttachments(join(root, 'absent'), now)
+    } finally { await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('bounds concurrency to 4 and preserves deterministic attachment and failure order under out-of-order completion', async () => {
+    const root = await sandbox()
+    try {
+      let active = 0
+      let maxActive = 0
+      const refs: AttachmentRef[] = Array.from({ length: 12 }, (_, i) => ({
+        messageId: 'om_concurrent',
+        key: `k_${i}`,
+        resourceType: 'file',
+        type: 'file',
+        name: `doc_${String(i).padStart(2, '0')}.txt`
+      }))
+      const clientMock = {
+        downloadAttachment: async (entry: AttachmentRef) => {
+          active++
+          if (active > maxActive) maxActive = active
+          const idx = Number(entry.key.slice(2))
+          // Earlier items finish slower than later items to stress deterministic ordering.
+          await new Promise((r) => setTimeout(r, (12 - idx) * 3))
+          active--
+          if (idx === 2 || idx === 9) throw new Error('transient error')
+          return new Uint8Array([idx + 1])
+        }
+      } as unknown as FeishuClient
+
+      const result = await downloadAttachments({ root, requestId: 'req_concurrent_order', refs, client: clientMock })
+      assert.equal(maxActive, 4)
+      assert.deepEqual(
+        result.attachments.map((a) => a.name),
+        ['doc_00.txt', 'doc_01.txt', 'doc_03.txt', 'doc_04.txt', 'doc_05.txt', 'doc_06.txt', 'doc_07.txt', 'doc_08.txt', 'doc_10.txt', 'doc_11.txt']
+      )
+      assert.deepEqual(result.failed.map((f) => f.name), ['doc_02.txt', 'doc_09.txt'])
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 })

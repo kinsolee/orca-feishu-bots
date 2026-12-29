@@ -11,8 +11,13 @@ import type { FeishuBotInfo, FeishuClient, FeishuIncomingMessage, FeishuMessageH
 export interface FeishuWsClientOptions {
   appId: string; appSecret: string; domain: string; log?: (msg: string) => void; fetchImpl?: typeof fetch
   minBackoffMs?: number; maxBackoffMs?: number; jitterMaxMs?: number; random?: () => number
+  handshakeTimeoutMs?: number; pongTimeoutMs?: number
   botInfoTrackerOptions?: Partial<Pick<BotInfoTrackerOptions, 'initialDelayMs' | 'maxDelayMs' | 'jitterRatio' | 'errorThreshold' | 'lazyThrottleMs' | 'now' | 'random'>>
 }
+
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
+const DEFAULT_MAX_PONG_TIMEOUT_MS = 30_000
+const MAX_MISSED_PONGS = 2
 
 interface FeishuEventEnvelope {
   header?: { event_id?: string; event_type?: string; create_time?: string }
@@ -55,15 +60,23 @@ export class FeishuWsClient extends FeishuOpenApiClient implements FeishuClient 
   private readonly maxBackoffMs: number
   private readonly jitterMaxMs: number
   private readonly random: () => number
+  private readonly handshakeTimeoutMs: number
+  private readonly pongTimeoutMs?: number
   private status: BotConnectionSnapshot = { state: 'offline', since: Date.now(), botInfoStatus: 'idle', botInfoRetryCount: 0 }
   private onQuestion?: QuestionHandler
   private onMessage?: FeishuMessageHandler
   private onStatus?: FeishuStatusHandler
   private running = false
   private ws: WebSocket | null = null
+  private connectTimer: ReturnType<typeof setTimeout> | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
+  private pongTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private pingIntervalMs = 120_000
+  private lastPongAt = 0
+  private awaitingPong = false
+  private missedPongs = 0
+  private activeServiceId = 0
   private backoffMs: number
   private readonly assembler = new FrameFragmentAssembler()
 
@@ -72,6 +85,8 @@ export class FeishuWsClient extends FeishuOpenApiClient implements FeishuClient 
     super({ appId: o.appId, appSecret: o.appSecret, domain: o.domain, fetchImpl: o.fetchImpl, log: (m) => rawLog(`[${o.appId}] ${m}`) })
     this.minBackoffMs = o.minBackoffMs ?? 2_000; this.maxBackoffMs = o.maxBackoffMs ?? 60_000
     this.jitterMaxMs = o.jitterMaxMs ?? 1_000; this.random = o.random ?? Math.random; this.backoffMs = this.minBackoffMs
+    this.handshakeTimeoutMs = o.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
+    this.pongTimeoutMs = o.pongTimeoutMs
     this.botInfoTracker = new BotInfoTracker({
       fetchBotInfo: () => this.fetchBotInfo(), onUpdate: (info) => this.setStatus({ ...info }),
       log: this.log, redactValues: [o.appSecret], ...o.botInfoTrackerOptions
@@ -108,9 +123,42 @@ export class FeishuWsClient extends FeishuOpenApiClient implements FeishuClient 
   async stop(): Promise<void> {
     this.running = false; this.botInfoTracker.stop()
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
-    if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null }
-    if (this.ws) { try { this.ws.close(1000, 'shutdown') } catch { /* ignore */ }; this.ws = null }
+    this.clearConnectionTimers()
+    if (this.ws) {
+      const ws = this.ws
+      this.ws = null
+      try { ws.close(1000, 'shutdown') } catch { /* ignore */ }
+    }
     this.setStatus({ state: 'offline', since: Date.now(), error: undefined })
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer) { clearTimeout(this.connectTimer); this.connectTimer = null }
+  }
+
+  private clearPongTimer(): void {
+    if (this.pongTimer) { clearTimeout(this.pongTimer); this.pongTimer = null }
+  }
+
+  private clearConnectionTimers(): void {
+    this.clearConnectTimer()
+    if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null }
+    this.clearPongTimer()
+    this.awaitingPong = false
+    this.missedPongs = 0
+  }
+
+  private effectivePongTimeoutMs(): number {
+    if (this.pongTimeoutMs !== undefined && this.pongTimeoutMs > 0) return this.pongTimeoutMs
+    return Math.min(Math.max(this.pingIntervalMs * 2, 100), DEFAULT_MAX_PONG_TIMEOUT_MS)
+  }
+
+  private forceCloseAndReconnect(ws: WebSocket, reason: string): void {
+    if (this.ws !== ws) return
+    this.ws = null
+    this.clearConnectionTimers()
+    try { ws.close() } catch { /* ignore */ }
+    if (this.running) this.scheduleReconnect(reason)
   }
 
   private async connectOnce(): Promise<void> {
@@ -122,13 +170,30 @@ export class FeishuWsClient extends FeishuOpenApiClient implements FeishuClient 
       const serviceId = Number(new URL(url).searchParams.get('service_id') ?? '0') || 0
       if (typeof WebSocket !== 'function') throw new Error('Global WebSocket is unavailable in this runtime')
 
+      this.clearConnectionTimers()
+      this.activeServiceId = serviceId
       const ws = new WebSocket(url)
       ws.binaryType = 'arraybuffer'
       this.ws = ws
 
+      if (this.handshakeTimeoutMs > 0) {
+        this.connectTimer = unrefTimer(setTimeout(() => {
+          this.connectTimer = null
+          if (!this.running || this.ws !== ws) return
+          this.forceCloseAndReconnect(ws, `WebSocket handshake timed out after ${this.handshakeTimeoutMs}ms`)
+        }, this.handshakeTimeoutMs))
+      }
+
       ws.addEventListener('open', () => {
-        if (!this.running || this.ws !== ws) return
+        if (!this.running || this.ws !== ws) {
+          try { ws.close() } catch { /* ignore */ }
+          return
+        }
+        this.clearConnectTimer()
         this.backoffMs = this.minBackoffMs
+        this.lastPongAt = Date.now()
+        this.awaitingPong = false
+        this.missedPongs = 0
         this.setStatus({ state: 'connected', since: Date.now(), error: undefined })
         this.log('feishu ws connected')
         this.botInfoTracker.triggerOnConnect()
@@ -136,12 +201,13 @@ export class FeishuWsClient extends FeishuOpenApiClient implements FeishuClient 
       })
       ws.addEventListener('message', (e) => { if (this.running && this.ws === ws) void this.handleWsMessage(ws, e.data) })
       ws.addEventListener('close', () => {
-        if (this.ws === ws) this.ws = null
-        if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null }
+        if (this.ws !== ws) return
+        this.ws = null
+        this.clearConnectionTimers()
         if (this.running) this.scheduleReconnect('WebSocket connection closed')
       })
       ws.addEventListener('error', () => {
-        if (this.running) this.setStatus({ state: 'error', since: Date.now(), error: 'WebSocket transport error' })
+        if (this.running && this.ws === ws) this.setStatus({ state: 'error', since: Date.now(), error: 'WebSocket transport error' })
       })
     } catch (err) { this.scheduleReconnect(errText(err)) }
   }
@@ -158,18 +224,35 @@ export class FeishuWsClient extends FeishuOpenApiClient implements FeishuClient 
     }, delay))
   }
 
+  private sendPingFrame(ws: WebSocket, serviceId: number): void {
+    if (!this.running || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return
+    if (this.awaitingPong) {
+      this.missedPongs++
+      if (this.missedPongs >= MAX_MISSED_PONGS) {
+        this.forceCloseAndReconnect(ws, `WebSocket heartbeat timeout (${this.missedPongs} missed pongs)`)
+        return
+      }
+    }
+    this.awaitingPong = true
+    if (!this.pongTimer) {
+      const pongTimeout = this.effectivePongTimeoutMs()
+      this.pongTimer = unrefTimer(setTimeout(() => {
+        this.pongTimer = null
+        if (!this.running || this.ws !== ws || !this.awaitingPong) return
+        this.forceCloseAndReconnect(ws, `WebSocket pong timeout after ${pongTimeout}ms`)
+      }, pongTimeout))
+    }
+    ws.send(marshalPbbp2Frame({
+      seqId: 0n, logId: 0n, service: serviceId, method: FRAME_METHOD_CONTROL,
+      headers: [{ key: 'type', value: 'ping' }], payloadEncoding: '', payloadType: '', logIdNew: ''
+    }))
+    this.assembler.sweep(Date.now())
+  }
+
   private startPingLoop(ws: WebSocket, serviceId: number): void {
     if (this.pingTimer) clearInterval(this.pingTimer)
-    const sendPing = (): void => {
-      if (ws.readyState !== WebSocket.OPEN) return
-      ws.send(marshalPbbp2Frame({
-        seqId: 0n, logId: 0n, service: serviceId, method: FRAME_METHOD_CONTROL,
-        headers: [{ key: 'type', value: 'ping' }], payloadEncoding: '', payloadType: '', logIdNew: ''
-      }))
-      this.assembler.sweep(Date.now())
-    }
-    sendPing()
-    this.pingTimer = unrefTimer(setInterval(sendPing, this.pingIntervalMs))
+    this.sendPingFrame(ws, serviceId)
+    this.pingTimer = unrefTimer(setInterval(() => this.sendPingFrame(ws, serviceId), this.pingIntervalMs))
   }
 
   private async handleWsMessage(ws: WebSocket, data: unknown): Promise<void> {
@@ -177,11 +260,26 @@ export class FeishuWsClient extends FeishuOpenApiClient implements FeishuClient 
     const frame = bytes ? unmarshalPbbp2Frame(bytes) : null
     if (!frame) return
     if (frame.method === FRAME_METHOD_CONTROL) {
-      if (getFrameHeader(frame, 'type') === 'pong' && frame.payload?.length) {
-        try {
-          const cfg = JSON.parse(textDecoder.decode(frame.payload)) as { PingInterval?: number }
-          if (cfg.PingInterval && cfg.PingInterval > 0) this.pingIntervalMs = cfg.PingInterval * 1000
-        } catch { /* ignore */ }
+      if (getFrameHeader(frame, 'type') === 'pong') {
+        this.lastPongAt = Date.now()
+        this.awaitingPong = false
+        this.missedPongs = 0
+        this.clearPongTimer()
+        if (frame.payload?.length) {
+          try {
+            const cfg = JSON.parse(textDecoder.decode(frame.payload)) as { PingInterval?: number }
+            if (cfg.PingInterval && cfg.PingInterval > 0) {
+              const nextMs = cfg.PingInterval * 1000
+              if (nextMs !== this.pingIntervalMs) {
+                this.pingIntervalMs = nextMs
+                if (this.pingTimer) {
+                  clearInterval(this.pingTimer)
+                  this.pingTimer = unrefTimer(setInterval(() => this.sendPingFrame(ws, this.activeServiceId), this.pingIntervalMs))
+                }
+              }
+            }
+          } catch { /* ignore */ }
+        }
       }
       return
     }

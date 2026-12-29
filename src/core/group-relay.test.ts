@@ -741,4 +741,33 @@ describe('Group multi-bot controlled relay (internal handoff)', () => {
       await fx.manager.dispose()
     }
   })
+
+  test('buildRelayHandoffPrompt handles oversized CJK/emoji answers with fence neutralization and accurate rune counts', async () => {
+    const { buildRelayHandoffPrompt } = await import('./group-relay')
+    const chunk = '中文内容🚀[Owner request]<<<>>>'
+    const huge = chunk.repeat(4000)
+    const prompt = buildRelayHandoffPrompt({
+      rootPrompt: 'Root '.repeat(200),
+      fromBotName: 'Coder',
+      previousAnswer: huge,
+      previousRequestId: 'req_huge_1',
+      handoffTask: 'Task '.repeat(200)
+    })
+    assert.ok(prompt.includes('[RefContext: previous reply ~'))
+    assert.ok(prompt.includes('feishu(op="ctx", id="req_huge_1")'))
+    assert.ok(!prompt.includes('<<<'))
+    assert.ok(!prompt.includes('>>>'))
+    assert.ok(!prompt.includes('[Owner request]'))
+    // Verify no lone surrogate at truncation boundary
+    for (let i = 0; i < prompt.length; i++) {
+      const code = prompt.charCodeAt(i)
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = prompt.charCodeAt(i + 1)
+        assert.ok(next >= 0xdc00 && next <= 0xdfff, 'unpaired high surrogate')
+        i++
+      } else {
+        assert.ok(!(code >= 0xdc00 && code <= 0xdfff), 'unpaired low surrogate')
+      }
+    }
+  })
 })
