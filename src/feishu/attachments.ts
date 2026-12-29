@@ -1,4 +1,4 @@
-import type { FeishuClient, FeishuIncomingMessage } from './types'
+import type { FeishuClient, FeishuIncomingMessage, FeishuMessageItem } from './types'
 
 export const MAX_ATTACHMENTS = 20
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
@@ -96,6 +96,157 @@ export function asksAboutAttachments(text: string): boolean {
   return /文件|附件|材料|合同|文档|图片|照片|语音|视频|\b(?:pdf|document|attachment|file|image|audio|video)\b/i.test(text)
 }
 
+export interface CoalescedEntry<T> {
+  promise: Promise<T>
+  controller: AbortController
+  subscribers: number
+}
+
+const abortReason = (signal?: AbortSignal): unknown =>
+  signal?.reason ?? new DOMException('Aborted', 'AbortError')
+
+export function joinCoalescedEntry<T, E extends CoalescedEntry<T>>(
+  inFlight: Map<string, E>,
+  key: string,
+  entry: E,
+  signal: AbortSignal | undefined,
+  onCallerAbort?: () => void
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal))
+  entry.subscribers++
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      onCallerAbort?.()
+      entry.subscribers--
+      if (entry.subscribers === 0) {
+        if (inFlight.get(key) === entry) inFlight.delete(key)
+        entry.controller.abort(signal?.reason)
+      }
+      reject(abortReason(signal))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    entry.promise.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        entry.subscribers--
+        resolve(value)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        entry.subscribers--
+        reject(err)
+      }
+    )
+  })
+}
+
+export function coalesceWithSignal<T>(
+  inFlight: Map<string, CoalescedEntry<T>>,
+  key: string,
+  signal: AbortSignal | undefined,
+  run: (upstreamSignal: AbortSignal) => Promise<T>
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal))
+  let entry = inFlight.get(key)
+  if (!entry) {
+    const controller = new AbortController()
+    const created: CoalescedEntry<T> = { controller, subscribers: 0, promise: undefined! }
+    created.promise = (async () => {
+      try {
+        return await run(controller.signal)
+      } finally {
+        if (inFlight.get(key) === created) inFlight.delete(key)
+      }
+    })()
+    inFlight.set(key, created)
+    entry = created
+  }
+  return joinCoalescedEntry(inFlight, key, entry, signal)
+}
+
+type TurnConsumer = 'context' | 'attachments'
+interface TurnCachedMessage { items: FeishuMessageItem[]; usedBy: Set<TurnConsumer> }
+interface TurnWaiter { msg: FeishuIncomingMessage; consumer: TurnConsumer; cacheForTurn: boolean; aborted: boolean }
+interface TurnInFlightEntry extends CoalescedEntry<FeishuMessageItem[]> { waiters: TurnWaiter[] }
+
+const clientMessageInFlight = new WeakMap<Pick<FeishuClient, 'getMessage'>, Map<string, TurnInFlightEntry>>()
+const turnParentMessages = new WeakMap<FeishuIncomingMessage, WeakMap<Pick<FeishuClient, 'getMessage'>, Map<string, TurnCachedMessage>>>()
+
+export async function fetchTurnMessage(
+  client: Pick<FeishuClient, 'getMessage'>,
+  msg: FeishuIncomingMessage,
+  messageId: string,
+  signal: AbortSignal | undefined,
+  consumer: TurnConsumer,
+  cacheForTurn = false
+): Promise<FeishuMessageItem[]> {
+  if (signal?.aborted) throw abortReason(signal)
+  if (cacheForTurn) {
+    const byClient = turnParentMessages.get(msg)?.get(client)
+    const cached = byClient?.get(messageId)
+    if (cached && !cached.usedBy.has(consumer)) {
+      cached.usedBy.add(consumer)
+      if (cached.usedBy.size >= 2) byClient!.delete(messageId)
+      return cached.items
+    }
+  }
+
+  let inFlight = clientMessageInFlight.get(client)
+  if (!inFlight) {
+    inFlight = new Map()
+    clientMessageInFlight.set(client, inFlight)
+  }
+
+  const waiter: TurnWaiter = { msg, consumer, cacheForTurn, aborted: false }
+  let entry = inFlight.get(messageId)
+  if (!entry) {
+    const controller = new AbortController()
+    const created: TurnInFlightEntry = { controller, subscribers: 0, waiters: [waiter], promise: undefined! }
+    created.promise = (async () => {
+      try {
+        const items = await client.getMessage(messageId, controller.signal)
+        const byMsg = new Map<FeishuIncomingMessage, Set<TurnConsumer>>()
+        for (const w of created.waiters) {
+          if (!w.cacheForTurn || w.aborted) continue
+          let set = byMsg.get(w.msg)
+          if (!set) { set = new Set(); byMsg.set(w.msg, set) }
+          set.add(w.consumer)
+        }
+        for (const [waiterMsg, consumers] of byMsg) {
+          if (consumers.size !== 1) continue
+          let byClient = turnParentMessages.get(waiterMsg)
+          if (!byClient) { byClient = new WeakMap(); turnParentMessages.set(waiterMsg, byClient) }
+          let byMsgId = byClient.get(client)
+          if (!byMsgId) { byMsgId = new Map(); byClient.set(client, byMsgId) }
+          byMsgId.set(messageId, { items, usedBy: consumers })
+        }
+        return items
+      } finally {
+        if (inFlight.get(messageId) === created) inFlight.delete(messageId)
+      }
+    })()
+    inFlight.set(messageId, created)
+    entry = created
+  } else {
+    entry.waiters.push(waiter)
+  }
+
+  return joinCoalescedEntry(inFlight, messageId, entry, signal, () => {
+    waiter.aborted = true
+  })
+}
+
 const historyUnavailableClients = new WeakMap<FeishuClient, number>()
 const permissionDenied = (error: unknown): boolean => {
   const details = error as { feishuCode?: number; feishuStatus?: number } | null
@@ -130,7 +281,7 @@ export async function collectAttachments(input: {
   const signal = AbortSignal.timeout(8_000)
   if (msg.parentId) {
     try {
-      const parents = await client.getMessage(msg.parentId, signal)
+      const parents = await fetchTurnMessage(client, msg, msg.parentId, signal, 'attachments', true)
       const parent = parents.find((item) => item.messageId === msg.parentId && !item.deleted)
       if (parent) add(extractAttachments(parent.messageId, parent.msgType, parent.content))
       else incomplete = true

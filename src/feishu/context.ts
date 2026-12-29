@@ -4,7 +4,7 @@ import { errText, isPlainObject, unrefTimer } from '../core/utils'
 import { neutralizeMemberText } from '../core/member-access'
 import type { MemberIdentity } from '../types'
 import { truncateRunes } from './cards'
-import { attachmentLabel, extractAttachments } from './attachments'
+import { attachmentLabel, extractAttachments, fetchTurnMessage } from './attachments'
 import type { FeishuClient, FeishuIncomingMessage, FeishuMention, FeishuMessageItem } from './types'
 
 export const CONTEXT_LIMITS = { maxDepth: 3, maxMessages: 50, maxRunesPerMessage: 500, maxRunesQuoted: 2000, maxRunesTotal: 6000, timeoutMs: 8000 } as const
@@ -224,14 +224,18 @@ export async function buildMessageContext(params: {
 
   const controller = new AbortController()
   const shared: SharedBudget = { rendered: 0, truncated: false, labeler: new SenderLabeler(params.ownerOpenId, params.roster), signal: controller.signal }
+  const sharedClient: Pick<FeishuClient, 'getMessage'> = {
+    getMessage: (messageId, signal) =>
+      fetchTurnMessage(client, msg, messageId, signal, 'context', messageId === msg.parentId)
+  }
   const result: MessageContext = {}
   const work = (async () => {
     if (wantQuoted) {
-      try { result.quoted = await renderQuotedTranscript(client, msg.parentId!, shared) }
+      try { result.quoted = await renderQuotedTranscript(sharedClient, msg.parentId!, shared) }
       catch (err) { if (!controller.signal.aborted) { log?.(`quoted message lookup failed for ${msg.messageId}: ${errText(err)}`); result.quoted = `${QUOTED_HEADER}\n(无法获取引用消息内容)` } }
     }
     if (wantForwarded && !controller.signal.aborted) {
-      try { result.forwarded = await renderForwardTranscript(client, msg.messageId, shared) }
+      try { result.forwarded = await renderForwardTranscript(sharedClient, msg.messageId, shared) }
       catch (err) { if (!controller.signal.aborted) { log?.(`merge_forward expansion failed for ${msg.messageId}: ${errText(err)}`); result.forwarded = `${FORWARDED_HEADER}\n(无法展开合并转发内容)` } }
     }
   })()
