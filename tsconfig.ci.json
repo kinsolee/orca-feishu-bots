@@ -13,7 +13,9 @@
       "ES2022",
       "DOM"
     ],
-    "types": []
+    "types": [],
+    "incremental": true,
+    "tsBuildInfoFile": ".ci-cache/tsconfig.ci.tsbuildinfo"
   },
   "include": [
     "ci",
