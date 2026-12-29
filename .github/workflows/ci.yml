@@ -17,14 +17,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache Bun & node_modules
-        id: env-cache
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.5.0'
+
+      - name: Cache node_modules
+        id: deps-cache
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.bun/bin
-            node_modules
-          key: bun-1.5.0-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          path: node_modules
+          key: deps-${{ runner.os }}-${{ hashFiles('bun.lock') }}
 
       - name: Cache TypeScript incremental build info
         uses: actions/cache@v4
@@ -33,21 +35,12 @@ jobs:
           key: tsc-${{ runner.os }}-${{ hashFiles('bun.lock', 'tsconfig*.json', 'src/**', 'tests/**', 'scripts/**') }}
           restore-keys: tsc-${{ runner.os }}-
 
-      - name: Setup Bun (on cache miss)
-        if: steps.env-cache.outputs.cache-hit != 'true'
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.5.0'
-          no-cache: true
-
       - name: Install dependencies (on cache miss)
-        if: steps.env-cache.outputs.cache-hit != 'true'
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         run: bun install --frozen-lockfile
 
       - name: Verify (manifest, typecheck, fast tests, E2E, replay)
-        run: |
-          export PATH="$HOME/.bun/bin:$PATH"
-          bun scripts/ci-verify.ts
+        run: bun scripts/ci-verify.ts
 
   release:
     name: Create GitHub Release
