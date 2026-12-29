@@ -1060,6 +1060,13 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
         if (m.editingBotId) {
           assert.equal(restoredDrafts.edit.name, m.editName)
         }
+        // Sync model selection & edit state with the remounted UI (hydrates persisted draft or falls back to bot_1).
+        m.selectedBotId = orcaRuntime.read(panelState.selectedBotIdAtom) ?? 'bot_1'
+        m.editingBotId = restoredDrafts.editingBotId
+        if (!m.editingBotId) {
+          m.editName = ''
+          m.editClearRoutes = false
+        }
       },
       toString: () => 'DisposeAndRemount'
     })
@@ -1078,9 +1085,8 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
       fc.constant(disposeRemountCmd())
     )
 
-    await fc.assert(
-      fc.asyncProperty(fc.commands([arbCmd], { maxCommands: 10 }), async (cmds) => {
-        const storage = new MemoryStorage()
+    const runP8Commands = async (cmds: Iterable<P8Cmd>): Promise<void> => {
+      const storage = new MemoryStorage()
         const draftStore = new PanelDraftStore(storage)
         const bot1 = makeSnapBot('bot_1', 'Alpha', true, false)
         const bot2 = makeSnapBot('bot_2', 'Beta', false, true)
@@ -1176,9 +1182,20 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
         } finally {
           await real.disposePanel()
         }
-      }),
-      { numRuns: STATEFUL_RUNS }
-    )
+    }
+
+    await fc.assert(fc.asyncProperty(fc.commands([arbCmd], { maxCommands: 10 }), runP8Commands), {
+      numRuns: STATEFUL_RUNS
+    })
+
+    // Deterministic regression for seed 606069041: [TypeOwner(a), SelectBot(bot_2), DisposeAndRemount, TypeOwner(a), SelectBot(bot_1)]
+    await runP8Commands([
+      typeOwnerCmd('a', ''),
+      selectBotCmd('bot_2'),
+      disposeRemountCmd(),
+      typeOwnerCmd('a', ''),
+      selectBotCmd('bot_1')
+    ])
   })
 
   // P9: Card 28 KiB ceiling & Markdown fence integrity (CE-8)
