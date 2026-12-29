@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { jsonByteLength, MAX_CARD_BYTES } from '../feishu/cards'
 import { questionCard, readAnswers, statusCard, type Question, type QuestionAction, type QuestionHandler } from '../feishu/needs-you'
 import type { FeishuClient } from '../feishu/types'
-import { decisionRequest, digest, outcome, questionOf, validId, type Detail, type Item, type ItemReader } from './needs-you-items'
+import { decisionRequest, digest, questionOf, resolveOutcome, validId, type Detail, type Item, type ItemReader } from './needs-you-items'
 import { resolveBotRoutes } from './routes'
 import { BoundedCollection, type BridgeStore, type KeyValueStorage } from './store'
 import { createSerialQueue, unrefTimer } from './utils'
@@ -35,16 +35,20 @@ interface Entry {
   createdAt?: number; submittedAt?: number; patchFailures?: number; nextPatchAt?: number; restore?: boolean
   nonce: string; messageId?: string; commentHash?: string; waiting?: boolean; oversizeNotice?: boolean
 }
+interface DoneRecord { at: number; commentHash?: string; messageId?: string }
+interface PersistedDoneEntry extends DoneRecord { done: string }
 const key = (e: Entry) => digest([e.uid, e.event])
 const nonceFor = (e: Entry) => (choice?: number) => digest([e.nonce, choice ?? 'form'])
 const positive = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0
+const sha256Hex = (s: unknown): s is string => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s)
+const nonEmpty = (s: unknown): s is string => typeof s === 'string' && s.trim().length > 0
 const refused = { type: 'error', content: '无法使用这张卡片，请在 Orca 核对。' } as const
 
 export class NeedsYou {
   private readonly serial = createSerialQueue()
   private readonly cards: BoundedCollection
   private readonly pending = new Map<string, Entry>()
-  private readonly done = new Map<string, number>()
+  private readonly done = new Map<string, DoneRecord>()
   private readonly now: () => number
   private readonly busy = new Map<string, symbol>()
   private timer?: ReturnType<typeof setInterval>
@@ -102,15 +106,23 @@ export class NeedsYou {
 
   private async load() {
     if (this.loaded) return
-    const entries = await this.cards.load() as unknown as (Entry | { done: string; at: number })[]
+    const entries = await this.cards.load() as unknown as (Entry | PersistedDoneEntry)[]
     for (const e of entries) {
-      if (e && 'done' in e && typeof e.done === 'string' && positive(e.at)) continue
+      if (e && 'done' in e) {
+        const bare = e.commentHash === undefined && e.messageId === undefined
+        const verified = sha256Hex(e.commentHash) && nonEmpty(e.messageId)
+        if (nonEmpty(e.done) && positive(e.at) && (bare || verified)) continue
+        throw new Error('Invalid decision store')
+      }
       if (!e || 'done' in e || !e.scope || !positive(e.since) || !e.uid || !positive(e.number) || !e.bot ||
           !validId(e.event) || !positive(e.version) || !e.nonce) throw new Error('Invalid decision store')
     }
     for (const e of entries) {
-      if ('done' in e) this.done.set(e.done, e.at)
-      else {
+      if ('done' in e) {
+        this.done.set(e.done, e.commentHash !== undefined && e.messageId !== undefined
+          ? { at: e.at, commentHash: e.commentHash, messageId: e.messageId.trim() }
+          : { at: e.at })
+      } else {
         if (!e.createdAt) { e.createdAt = this.now(); this.receiptDirty = true }
         this.pending.set(key(e), e)
       }
@@ -119,15 +131,18 @@ export class NeedsYou {
   }
 
   private async persist(pending = this.pending, done = this.done) {
-    await this.cards.save([...pending.values(), ...Array.from(done, ([done, at]) => ({ done, at }))])
+    await this.cards.save([...pending.values(), ...Array.from(done, ([id, rec]) =>
+      rec.commentHash && rec.messageId
+        ? { done: id, at: rec.at, commentHash: rec.commentHash, messageId: rec.messageId }
+        : { done: id, at: rec.at })])
     this.receiptDirty = false
   }
 
   // Prune only beyond the same age gate enforced against the original ask in post().
   private async prune() {
     const cutoff = this.now() - RETENTION
-    for (const [id, at] of this.done) {
-      if (at <= cutoff) { this.done.delete(id); this.receiptDirty = true }
+    for (const [id, rec] of this.done) {
+      if (rec.at <= cutoff) { this.done.delete(id); this.receiptDirty = true }
     }
     for (const [id, e] of this.pending) {
       if (e.createdAt! <= cutoff) { this.pending.delete(id); this.receiptDirty = true }
@@ -136,13 +151,18 @@ export class NeedsYou {
   }
 
   // Only a proven pre-POST cancellation can release the send reservation.
-  private async save(e: Entry, mode: 'keep' | 'release' | 'done' = 'keep') {
+  private async save(e: Entry, mode: 'keep' | 'release' | 'done' = 'keep', feishuConfirmed = false) {
     const next = new Map(this.pending)
     const id = key(e)
     if (mode === 'keep') next.set(id, e)
     else next.delete(id)
     const done = new Map(this.done)
-    if (mode === 'done') done.set(id, this.now())
+    if (mode === 'done') {
+      const rec: DoneRecord = feishuConfirmed && sha256Hex(e.commentHash) && nonEmpty(e.messageId)
+        ? { at: this.now(), commentHash: e.commentHash, messageId: e.messageId.trim() }
+        : { at: this.now() }
+      done.set(id, rec)
+    }
     await this.persist(next, done)
     if (mode === 'keep') this.pending.set(id, e)
     else this.pending.delete(id)
@@ -334,10 +354,12 @@ export class NeedsYou {
       throw error
     })
     const { item } = detail
-    const answer = !item.people?.length && item.owner.botId === e.bot && item.owner.name === b.target ? outcome(detail, e.event, e.commentHash) : undefined
+    const matched = !item.people?.length && item.owner.botId === e.bot && item.owner.name === b.target
+      ? resolveOutcome(detail, e.event, e.commentHash) : undefined
+    const answer = matched?.answer
     if (answer || e.since !== b.since || !this.current(b, e, item)) {
       if (!await this.patch(b, e, statusCard(e.number, answer ? '已选 ✓\n' + answer : '卡片已失效'))) return
-      await this.save(e, 'done')
+      await this.save(e, 'done', matched?.feishuConfirmed === true)
       return
     }
     if (item.version !== e.version || e.restore) {

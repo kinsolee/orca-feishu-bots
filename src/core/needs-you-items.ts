@@ -129,19 +129,27 @@ export function decisionRequest(target: string, item: Item, answers: string[], r
   return { payload, commentHash: digest(comment) }
 }
 
+export interface SettledOutcome { answer: string; feishuConfirmed: boolean }
+
 // Only an answer tied to this ask or our exact committed comment followed by
 // its status transition is evidence. Other comments may contain unrelated data.
-export function outcome(detail: Detail, eventId: string, commentHash?: string): string | undefined {
+export function resolveOutcome(detail: Detail, eventId: string, commentHash?: string): SettledOutcome | undefined {
   for (const [i, event] of detail.events.entries()) {
     if (event.kind !== 'commented') continue
     const text = event.data.text
-    if (event.actor.kind === 'owner' && !event.actor.person && event.data.answers === eventId) return text || '已在 Orca 处理'
+    if (event.actor.kind === 'owner' && !event.actor.person && event.data.answers === eventId) {
+      return { answer: text || '已在 Orca 处理', feishuConfirmed: false }
+    }
     const move = detail.events[i + 1]
     if (commentHash && text && digest(normalize(text)) === commentHash && event.actor.kind === 'bot' &&
         event.actor.botId === detail.item.owner.botId && move?.kind === 'status' && move.actor.kind === 'bot' && move.actor.botId === event.actor.botId &&
         move.data.from === 'needs_you' && move.data.to === 'in_progress') {
       const saved = normalize(text)
-      return saved.slice(saved.indexOf('\n') + 1)
+      return { answer: saved.slice(saved.indexOf('\n') + 1), feishuConfirmed: true }
     }
   }
+}
+
+export function outcome(detail: Detail, eventId: string, commentHash?: string): string | undefined {
+  return resolveOutcome(detail, eventId, commentHash)?.answer
 }

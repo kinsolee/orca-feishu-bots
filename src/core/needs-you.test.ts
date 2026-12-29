@@ -982,4 +982,123 @@ esac
       assert.deepEqual([state.calls.length, state.sent.length], [valid ? 1 : 0, 1])
     })
   }
+
+  test('confirmed Feishu click persists receipt metadata across restart and poll', async () => {
+    const { sync, state, detail, click, db, restart } = await fixture()
+    await sync.poll()
+    state.onDispatch = payload => {
+      commit(payload, detail)
+    }
+    assert.equal(click(), 'info')
+    await sync.poll()
+    const expectedHash = digest('主人经飞书选择 [Feishu e41]\n问题：选择颜色\n选择：蓝')
+    const expectedId = digest(['fake-uid', 'e41'])
+    const saved = db.get(CARD_KEY) as { done?: string; at?: number; commentHash?: string; messageId?: string }[]
+    assert.deepEqual(saved, [{ done: expectedId, at: state.now, commentHash: expectedHash, messageId: 'fake-message-1' }])
+    await sync.stop()
+    state.now += 5000
+    const resumed = restart()
+    await resumed.poll()
+    const after = db.get(CARD_KEY) as { done?: string; at?: number; commentHash?: string; messageId?: string }[]
+    assert.deepEqual(after, [{ done: expectedId, at: 1000, commentHash: expectedHash, messageId: 'fake-message-1' }])
+    // Force a persist cycle via a second unrelated item settling, ensuring metadata stays intact.
+    detail.item = { ...detail.item, uid: 'fake-uid-2', number: 8, version: 1, status: 'needs_you',
+      question: { eventId: 'e51', text: '第二题' } }
+    detail.events = [{ ...ask, id: 'e51', at: 102 }]
+    await resumed.poll()
+    detail.item.status = 'done'
+    detail.item.question = null
+    await resumed.poll()
+    const afterSecond = db.get(CARD_KEY) as { done?: string; at?: number; commentHash?: string; messageId?: string }[]
+    assert.equal(afterSecond.length, 2)
+    assert.deepEqual(afterSecond.find(r => r.done === expectedId), {
+      done: expectedId, at: 1000, commentHash: expectedHash, messageId: 'fake-message-1'
+    })
+  })
+
+  test('Orca owner answer persists bare done record even after a Feishu click', async () => {
+    for (const withClick of [false, true]) {
+      const { sync, state, click, answered, db } = await fixture()
+      await sync.poll()
+      if (withClick) {
+        state.onDispatch = answered
+        assert.equal(click(), 'info')
+      } else {
+        answered()
+      }
+      await sync.poll()
+      const saved = db.get(CARD_KEY) as Record<string, unknown>[]
+      assert.equal(saved.length, 1)
+      assert.deepEqual(Object.keys(saved[0]).sort(), ['at', 'done'])
+      assert.equal(saved[0].done, digest(['fake-uid', 'e41']))
+      assert.equal(saved[0].at, state.now)
+    }
+  })
+
+  test('expired item and patch retry-limit exhaustion persist bare done records', async () => {
+    {
+      const { sync, state, detail, db } = await fixture()
+      await sync.poll()
+      detail.item.status = 'canceled'
+      detail.item.question = null
+      await sync.poll()
+      const saved = db.get(CARD_KEY) as Record<string, unknown>[]
+      assert.equal(saved.length, 1)
+      assert.deepEqual(Object.keys(saved[0]).sort(), ['at', 'done'])
+      assert.equal(saved[0].at, state.now)
+    }
+    {
+      const { sync, state, detail, click, db } = await fixture()
+      await sync.poll()
+      click()
+      await sync.poll()
+      commit(state.calls[0], detail)
+      state.failPatch = true
+      for (const delay of [0, 30_000, 120_000, 600_000, 3600_000]) {
+        state.now += delay
+        await sync.poll()
+      }
+      const saved = db.get(CARD_KEY) as Record<string, unknown>[]
+      assert.equal(saved.length, 1)
+      assert.deepEqual(Object.keys(saved[0]).sort(), ['at', 'done'])
+      assert.equal(saved[0].done, digest(['fake-uid', 'e41']))
+    }
+  })
+
+  test('load accepts legacy and verified done entries and rejects malformed ones', async () => {
+    const validHash = digest('verified')
+    const legacy = { done: digest(['legacy-uid', 'e1']), at: 500 }
+    const verified = { done: digest(['verified-uid', 'e2']), at: 600, commentHash: validHash, messageId: '  fake-msg-2  ' }
+    {
+      const { db, restart, state } = await fixture()
+      db.set(CARD_KEY, [legacy, verified])
+      const resumed = restart()
+      await resumed.preload()
+      // Trigger persist by settling a new item; verify both entries round-trip and messageId is trimmed.
+      await resumed.poll()
+      state.now += 1
+      const saved = db.get(CARD_KEY) as Record<string, unknown>[]
+      const loadedLegacy = saved.find(r => r.done === legacy.done)
+      const loadedVerified = saved.find(r => r.done === verified.done)
+      assert.deepEqual(loadedLegacy, legacy)
+      assert.deepEqual(loadedVerified, { ...verified, messageId: 'fake-msg-2' })
+    }
+    const malformed: unknown[] = [
+      { done: 'abc', at: 500, commentHash: validHash },
+      { done: 'abc', at: 500, messageId: 'fake-msg-2' },
+      { done: 'abc', at: 500, commentHash: 'not-hex', messageId: 'fake-msg-2' },
+      { done: 'abc', at: 500, commentHash: validHash.slice(0, 63), messageId: 'fake-msg-2' },
+      { done: 'abc', at: 500, commentHash: validHash.toUpperCase(), messageId: 'fake-msg-2' },
+      { done: 'abc', at: 500, commentHash: validHash, messageId: '   ' },
+      { done: '   ', at: 500 }
+    ]
+    for (const bad of malformed) {
+      const { db, restart, state } = await fixture()
+      db.set(CARD_KEY, [bad] as JsonValue)
+      const resumed = restart()
+      await resumed.preload()
+      assert.ok(state.logs.includes('Needs you: preload deferred'), 'expected reject for ' + JSON.stringify(bad))
+      assert.equal(state.sent.length, 0)
+    }
+  })
 })
