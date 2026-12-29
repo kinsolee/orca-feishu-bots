@@ -1,53 +1,15 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { JsonValue } from 'orca/host'
 import { assert, describe, test } from 'orca/testing'
+import { MemorySecrets, MemoryStorage } from '../../tests/helpers'
 import type { FeishuClient, FeishuMessageHandler, FeishuStatusHandler } from '../feishu/types'
 import { DEFAULT_GLOBAL_SETTINGS, type BotConnectionSnapshot, type LocalOrcaBot } from '../types'
-import { BotManager, type SecretStore } from './bot-manager'
+import { BotManager } from './bot-manager'
 import { extractBotRouteCommand } from './guard'
 import { discoverLocalOrcaBots } from './orca-bots'
 import { buildKnownWebhookBots, findSavedWebhookUrlForOrcaBot, lookupKnownWebhookBot } from './routes'
-import { BridgeStore, type KeyValueStorage } from './store'
-
-function assertStrictJson(value: unknown): void {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return
-  if (typeof value === 'number') { if (!Number.isFinite(value)) throw new Error('value: Invalid input'); return }
-  if (Array.isArray(value)) { for (let i = 0; i < value.length; i++) assertStrictJson(value[i]); return }
-  if (typeof value === 'object') { for (const k of Object.keys(value as Record<string, unknown>)) assertStrictJson((value as Record<string, unknown>)[k]); return }
-  throw new Error('value: Invalid input')
-}
-
-class MemoryStorage implements KeyValueStorage {
-  readonly data = new Map<string, JsonValue>()
-  async get(key: string): Promise<JsonValue | null> {
-    return this.data.has(key) ? structuredClone(this.data.get(key)!) : null
-  }
-  async set(key: string, value: JsonValue): Promise<void> {
-    assertStrictJson(value)
-    this.data.set(key, structuredClone(value))
-  }
-  async delete(key: string): Promise<void> {
-    this.data.delete(key)
-  }
-  async keys(): Promise<string[]> {
-    return Array.from(this.data.keys())
-  }
-}
-
-class MemorySecrets implements SecretStore {
-  readonly map = new Map<string, string>()
-  async get(key: string): Promise<string | null> {
-    return this.map.get(key) ?? null
-  }
-  async set(key: string, value: string): Promise<void> {
-    this.map.set(key, value)
-  }
-  async delete(key: string): Promise<void> {
-    this.map.delete(key)
-  }
-}
+import { BridgeStore } from './store'
 
 class StubClient implements FeishuClient {
   status: BotConnectionSnapshot = {

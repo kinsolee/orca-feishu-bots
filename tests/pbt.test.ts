@@ -4,9 +4,9 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import * as fc from 'fast-check'
-import type { JsonValue } from 'orca/host'
+import { MemorySecrets, MemoryStorage } from './helpers'
 import { COMPACT_MCP_TOOLS, LocalCallbackServer } from '../src/bridge/callback-server'
-import { BotManager, type SecretStore } from '../src/core/bot-manager'
+import { BotManager } from '../src/core/bot-manager'
 import {
   buildConfigBackup,
   parseAndValidateConfigBackup,
@@ -21,7 +21,7 @@ import {
   parseExtraBotRoutes,
   serializeExtraBotRoutes
 } from '../src/core/routes'
-import { BridgeStore, STORAGE_KEYS, type KeyValueStorage } from '../src/core/store'
+import { BridgeStore, STORAGE_KEYS } from '../src/core/store'
 import { buildCacheFriendlyPayload, OrcaWebhookDispatcher, type BotDispatchPayload, type BotDispatchResult } from '../src/core/webhook'
 import { buildRelayHandoffPrompt, PREV_ANSWER_INLINE_MAX_RUNES } from '../src/core/group-relay'
 import { isLightweightTextMessage } from '../src/core/request-engine'
@@ -79,46 +79,6 @@ const STATEFUL_RUNS = Number.isFinite(ENV_RUNS) && ENV_RUNS > 0 ? Math.floor(ENV
 const HTTP_RUNS = Number.isFinite(ENV_RUNS) && ENV_RUNS > 0 ? Math.min(Math.floor(ENV_RUNS), 200) : 12
 
 // --- Shared In-Memory Fakes for Stateful PBTs ---
-
-function assertStrictJson(value: unknown): void {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return
-  if (typeof value === 'number') { if (!Number.isFinite(value)) throw new Error('value: Invalid input'); return }
-  if (Array.isArray(value)) { for (let i = 0; i < value.length; i++) assertStrictJson(value[i]); return }
-  if (typeof value === 'object') { for (const k of Object.keys(value as Record<string, unknown>)) assertStrictJson((value as Record<string, unknown>)[k]); return }
-  throw new Error('value: Invalid input')
-}
-
-class MemoryStorage implements KeyValueStorage {
-  readonly data = new Map<string, JsonValue>()
-  async get(key: string): Promise<JsonValue | null> {
-    return this.data.has(key) ? structuredClone(this.data.get(key)!) : null
-  }
-  async set(key: string, value: JsonValue): Promise<void> {
-    assertStrictJson(value)
-    this.data.set(key, structuredClone(value))
-  }
-  async delete(key: string): Promise<void> {
-    this.data.delete(key)
-  }
-  async keys(): Promise<string[]> {
-    return Array.from(this.data.keys())
-  }
-}
-
-class MemorySecrets implements SecretStore {
-  readonly map = new Map<string, string>()
-  onGet?: () => Promise<void>
-  async get(key: string): Promise<string | null> {
-    if (this.onGet) await this.onGet()
-    return this.map.get(key) ?? null
-  }
-  async set(key: string, value: string): Promise<void> {
-    this.map.set(key, value)
-  }
-  async delete(key: string): Promise<void> {
-    this.map.delete(key)
-  }
-}
 
 class MockFeishuClient implements FeishuClient {
   status: BotConnectionSnapshot

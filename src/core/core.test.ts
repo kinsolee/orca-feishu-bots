@@ -2,8 +2,8 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { JsonValue } from 'orca/host'
 import { assert, describe, test } from 'orca/testing'
+import { MemorySecrets, MemoryStorage } from '../../tests/helpers'
 import type {
   FeishuBotInfo,
   FeishuClient,
@@ -30,60 +30,6 @@ import { buildBridgeSnapshot, offlineStatus } from './snapshot'
 import { BoundedCollection, BridgeStore, STORAGE_KEYS, STORAGE_VALUE_BYTES, type KeyValueStorage } from './store'
 import { buildCacheFriendlyPayload, OrcaWebhookDispatcher, type BotDispatchPayload } from './webhook'
 import { MISSING_ATTACHMENT_HINT } from '../feishu/attachments'
-
-/** Mirrors Orca's zod `z.json()` IPC check: rejects any `undefined` property/element or non-finite number. */
-function assertStrictJsonValue(value: unknown): void {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new Error('value: Invalid input')
-    return
-  }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) assertStrictJsonValue(value[i])
-    return
-  }
-  if (typeof value === 'object') {
-    for (const k of Object.keys(value as Record<string, unknown>)) {
-      assertStrictJsonValue((value as Record<string, unknown>)[k])
-    }
-    return
-  }
-  throw new Error('value: Invalid input')
-}
-
-class MemoryStorage implements KeyValueStorage {
-  readonly data = new Map<string, JsonValue>()
-  onSet?: (key: string, value: JsonValue) => void | Promise<void>
-  async get(key: string): Promise<JsonValue | null> {
-    return this.data.has(key) ? structuredClone(this.data.get(key)!) : null
-  }
-  async set(key: string, value: JsonValue): Promise<void> {
-    assertStrictJsonValue(value)
-    if (this.onSet) await this.onSet(key, value)
-    const bytes = new TextEncoder().encode(JSON.stringify(value)).length
-    if (bytes > 262_144) throw new Error('Orca storage value too large')
-    this.data.set(key, structuredClone(value))
-  }
-  async delete(key: string): Promise<void> {
-    this.data.delete(key)
-  }
-  async keys(): Promise<string[]> {
-    return Array.from(this.data.keys())
-  }
-}
-
-class MemorySecrets implements SecretStore {
-  readonly map = new Map<string, string>()
-  async get(key: string): Promise<string | null> {
-    return this.map.get(key) ?? null
-  }
-  async set(key: string, value: string): Promise<void> {
-    this.map.set(key, value)
-  }
-  async delete(key: string): Promise<void> {
-    this.map.delete(key)
-  }
-}
 
 class MockFeishuClient implements FeishuClient {
   attachmentHistory: FeishuMessageItem[] = []

@@ -74,8 +74,10 @@ describe('Outbound Feishu OpenAPI', () => {
 
   test('rate limited send and reply retain the same payload and UUID', async () => {
     const calls: string[] = []
+    const delays: number[] = []
     const client = new FeishuOpenApiClient({
       appId: 'cli_test', appSecret: 'test', domain: 'https://open.feishu.cn',
+      sleep: async (ms) => { delays.push(ms) },
       fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
         if (String(input).includes('/tenant_access_token/')) return new Response(JSON.stringify({ code: 0, tenant_access_token: 'token', expire: 7200 }))
         calls.push(init!.body as string)
@@ -85,6 +87,7 @@ describe('Outbound Feishu OpenAPI', () => {
     await client.sendMessage({ target: { receiveIdType: 'chat_id', receiveId: 'chat' }, msgType: 'text', content: '{}', uuid: 'send-stable' })
     await client.replyMessage({ messageId: 'source', replyInThread: true, msgType: 'text', content: '{}', uuid: 'reply-stable' })
     assert.equal(calls.length, 4)
+    assert.deepEqual(delays, [500, 500])
     assert.equal(calls[0], calls[1])
     assert.equal(calls[2], calls[3])
   })
