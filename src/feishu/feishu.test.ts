@@ -488,8 +488,14 @@ describe('FeishuWsClient long connection, ACK & reconnect', () => {
       await client.start(async () => undefined, (snap) => {
         states.push(`${snap.state}:${snap.error ?? ''}`)
       })
-      for (let i = 0; i < 40 && endpointCalls < 2; i++) {
-        await new Promise((r) => setTimeout(r, 25))
+      const deadline = Date.now() + 5000
+      while (
+        Date.now() < deadline &&
+        (endpointCalls < 2 ||
+          upgradeAccepts < 2 ||
+          !states.some((s) => s.startsWith('error:') && s.includes('handshake timed out')))
+      ) {
+        await new Promise((r) => setTimeout(r, 15))
       }
       assert.ok(endpointCalls >= 2, `expected reconnect attempts (>=2), got ${endpointCalls}`)
       assert.ok(upgradeAccepts >= 2, `expected >=2 upgrade attempts, got ${upgradeAccepts}`)
