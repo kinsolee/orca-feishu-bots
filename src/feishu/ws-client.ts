@@ -47,6 +47,7 @@ export function parseFeishuReceiveEvent(rawPayload: Uint8Array | string): Feishu
     chatType: msg.chat_type === 'p2p' ? 'p2p' : 'group',
     rootId: msg.root_id || undefined, parentId: msg.parent_id || undefined, threadId: msg.thread_id || undefined,
     senderOpenId: sender?.sender_id?.open_id ?? '', senderUnionId: sender?.sender_id?.union_id || undefined,
+    ...(!sender?.sender_type ? { inferredSender: true } : {}),
     senderType: sender?.sender_type ?? 'user', messageType, rawContent,
     text: describeMessageContent(messageType, rawContent),
     mentions: (msg.mentions ?? []).map((m) => ({ key: m.key ?? '', openId: m.id?.open_id, name: m.name })),

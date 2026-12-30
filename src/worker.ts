@@ -338,6 +338,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       manager.emitSnapshot({ immediate: true })
       return manager.getSnapshot()
     }),
+    panels.handle('settings.changeRelay', input => manager.changeRelay(input)),
     panels.handle('settings.setGroupRelay', async (input) => {
       const next: GlobalSettings = { ...settings }
       if (typeof input.enabled === 'boolean') {

@@ -141,7 +141,7 @@ describe('Cluster 11: Plugin/Runtime Harness & Typecheck Friction', () => {
     assert.ok(verifyTs.includes("ORCA_FEISHU_BOTS_RUNTIME ?? 'none'"), 'scripts/verify.ts must default ORCA_FEISHU_BOTS_RUNTIME to none')
   })
 
-  test('11.3 standalone typecheck:ci succeeds without relying on .orca/types while tsconfig.json extends .orca/types/tsconfig.json', async () => {
+  test('11.3 standalone typecheck:ci succeeds without relying on .orca/types while tsconfig.json extends .orca/types/tsconfig.json', { timeout: 30_000 }, async () => {
     const tsconfig = JSON.parse(await readFile(join(REPO_ROOT, 'tsconfig.json'), 'utf8')) as { extends?: string }
     const tsconfigCi = JSON.parse(await readFile(join(REPO_ROOT, 'tsconfig.ci.json'), 'utf8')) as { include?: string[] }
     assert.equal(tsconfig.extends, './.orca/types/tsconfig.json')

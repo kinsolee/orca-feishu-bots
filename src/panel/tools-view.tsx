@@ -1,10 +1,11 @@
 // Transient `⚙` Data & Connection Tools subpage: connection service, history compact/prune/clear, backup/import.
 import { Button, Callout, Card, Heading, KeyValue, read, Row, Select, set, Stack, Switch, Text, type KeyValueItem } from 'orca'
 import { isGroupRelayEnabled, resolveGroupRelayMaxRounds } from '../core/group-relay'
-import type { BridgeSnapshot } from '../types'
+import { RELIABLE_RELAY_MAX, type BridgeSnapshot } from '../types'
 import { BackupImportView } from './backup-import'
 import {
   busyAtom,
+  changeRelay,
   confirmHistoryActionAtom,
   formatBytesCompact,
   goBackToRoot,
@@ -155,6 +156,50 @@ export function ToolsView(props: { snapshot: BridgeSnapshot }) {
           </Row>
         </Stack>
       </Card>
+
+      {snapshot.relayControl ? (
+        <Card title="可靠交接与超时">
+          <Stack gap="sm">
+            <Text>仅对白名单群单独启用。每链同方向最多 3 次，同话题所有机器人滚动 24 小时共 40 次。清空历史保留额度和待处理交接。</Text>
+            {snapshot.relayControl.groups.map(group => (
+              <Select key={group.key} label={group.label} value={String(group.rounds)}
+                options={Array.from({ length: RELIABLE_RELAY_MAX + 1 }, (_, i) => ({
+                  value: String(i), label: i ? i + ' 轮' : '关闭，沿用全局轮次'
+                }))}
+                disabled={busy || !isGroupRelayEnabled(snapshot.settings)}
+                onChange={v => void changeRelay({ group: group.key, rounds: Number(v) })} />
+            ))}
+            <Text>时限取全局与单机设置的较长值。启用可靠交接或单独设置时限后，每次进度回报都会续期。</Text>
+            {snapshot.bots.map(bot => (
+              <Select key={bot.id} label={bot.name + ' · 回调时限'} value={String(snapshot.relayControl?.timeouts[bot.id] ?? 0)}
+                options={[0, 1, 2, 4, 8, 12, 24].map(h => ({ value: String(h * 3600), label: h ? h + ' 小时' : '沿用全局' }))}
+                disabled={busy} onChange={v => void changeRelay({ bot: bot.id, seconds: Number(v) })} />
+            ))}
+            {snapshot.relayControl.pending.map(row => (
+              <Stack key={row.id} gap="xs">
+                <Text>{row.label}</Text>
+                <Text>{row.id + ' → ' + row.childId}</Text>
+                <Button size="xs" variant="outline" disabled={busy}
+                  onPress={() => void changeRelay({ retry: row.id, revision: row.revision, confirmed: row.unknown })}>
+                  {row.unknown ? '已核对未送达，重试此步' : '继续交接'}
+                </Button>
+                {row.unknown ? (
+                  <Row gap="xs" wrap>
+                    <Button size="xs" variant="outline" disabled={busy}
+                      onPress={() => void changeRelay({ retry: row.id, revision: row.revision, confirmed: true, action: 'delivered' })}>
+                      已送达，继续
+                    </Button>
+                    <Button size="xs" variant="outline" disabled={busy}
+                      onPress={() => void changeRelay({ retry: row.id, revision: row.revision, confirmed: true, action: 'abandon' })}>
+                      放弃
+                    </Button>
+                  </Row>
+                ) : null}
+              </Stack>
+            ))}
+          </Stack>
+        </Card>
+      ) : null}
 
       <Card title="历史记录压缩与清理">
         <Stack gap="sm">

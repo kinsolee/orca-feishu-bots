@@ -18,6 +18,15 @@ export const DEFAULT_GROUP_RELAY_MAX_ROUNDS = 3
 export const MIN_GROUP_RELAY_MAX_ROUNDS = 1
 export const HARD_MAX_GROUP_RELAY_ROUNDS = 5
 
+export const RELIABLE_RELAY_MAX = 12
+export interface RelayControl {
+  groups: { key: string; label: string; rounds: number }[]
+  timeouts: Record<string, number>
+  pending: { id: string; childId: string; label: string; unknown: boolean; revision: number }[]
+}
+export type RelayChange = { group: string; rounds: number } | { bot: string; seconds: number } |
+  { retry: string; revision: number; confirmed: boolean; action?: 'delivered' | 'abandon' }
+
 export interface GlobalSettings {
   callbackPort: number
   requestTimeoutSec: number
@@ -386,6 +395,9 @@ export interface BridgeRequestRecord {
   updatedAt: number
   rootRequestId?: string
   relayParentRequestId?: string
+  relayPath?: string[]
+  relayBinding?: string
+  relayCancelled?: boolean
   relayDepth?: number
   relayMaxRounds?: number
   relayChain?: string[]
@@ -545,6 +557,7 @@ export interface KnownWebhookBotInfo {
 }
 
 export interface BridgeSnapshot {
+  relayControl?: RelayControl
   bots: BotProfileSnapshot[]
   localOrcaBots: LocalOrcaBot[]
   knownWebhookBots: Record<string, KnownWebhookBotInfo>

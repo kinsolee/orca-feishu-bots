@@ -69,6 +69,7 @@ const cloneBinding = (b: ConversationBinding): ConversationBinding => ({ ...b })
 const cloneRequest = (r: BridgeRequestRecord): BridgeRequestRecord => ({
   ...r,
   ...(r.ownerDm ? { ownerDm: { ...r.ownerDm } } : {}),
+  ...(r.relayPath ? { relayPath: [...r.relayPath] } : {}),
   ...(r.relayChain ? { relayChain: [...r.relayChain] } : {}),
   ...(r.usage ? { usage: structuredClone(r.usage) } : {}),
   progressHistory: r.progressHistory.length ? r.progressHistory.map((e) => ({ ...e })) : []
@@ -108,10 +109,18 @@ export class BoundedCollection {
         throw new Error(`Invalid storage page index for ${this.key}`)
       }
       const pages = await Promise.all(keys.map((k) => this.storage.get(k)))
+      let chunks: string[] = []
       for (const page of pages) {
-        if (!Array.isArray(page)) throw new Error(`Missing storage page for ${this.key}`)
-        records.push(...page)
+        if (Array.isArray(page) && !chunks.length) records.push(...page)
+        else if (isPlainObject(page) && typeof page.relayChunk === 'string' && page.index === chunks.length) {
+          chunks.push(page.relayChunk)
+          if (page.last === true) {
+            records.push(JSON.parse(chunks.join('')))
+            chunks = []
+          }
+        } else throw new Error(`Missing storage page for ${this.key}`)
       }
+      if (chunks.length) throw new Error(`Incomplete storage record for ${this.key}`)
       this.activePages = keys
     }
     try {
@@ -133,10 +142,10 @@ export class BoundedCollection {
       const slot = previousPages[0]?.startsWith(`${this.pagePrefix}0:`) ? 1 : 0
       const nextPages: string[] = []
       let page: unknown[] = [], bytes = 2
-      const flushPage = async () => {
+      const flushPage = async (value: unknown = page) => {
         const pageKey = `${this.pagePrefix}${slot}:${nextPages.length}`
         nextPages.push(pageKey)
-        await writeBoundedValue(this.storage, pageKey, page)
+        await writeBoundedValue(this.storage, pageKey, value)
       }
       try {
         for (const record of records) {
@@ -145,10 +154,21 @@ export class BoundedCollection {
             await flushPage()
             page = []; bytes = 2
           }
+          // An active reply can exceed a key by itself. Keep its pages in the
+          // same inactive slot as the rest of the request or relay journal.
+          if (size + 2 > STORAGE_VALUE_BYTES && isPlainObject(record) &&
+              (record.relayBinding || (isPlainObject(record.job) && isPlainObject(record.job.source) && record.job.source.relayBinding))) {
+            const json = JSON.stringify(record)
+            const width = 30_000 // JSON escaping takes at most six bytes per UTF-16 unit.
+            for (let i = 0; i < json.length; i += width) {
+              await flushPage({ relayChunk: json.slice(i, i + width), index: i / width, last: i + width >= json.length })
+            }
+            continue
+          }
           bytes += size + (page.length ? 1 : 0)
           page.push(record)
         }
-        await flushPage()
+        if (page.length) await flushPage()
         await writeBoundedValue(this.storage, this.key, { pages: nextPages })
       } catch (err) {
         await this.removePages(nextPages)
@@ -181,7 +201,8 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
     : []
   const { finalAnswer: rawFinal, errorMessage: rawError, deliveryError: rawDelivery, relayError: rawRelayError, ...rest } = record
   const isDeepCompact = Boolean(record.compacted)
-  const finalAnswer = preview(rawFinal, isDeepCompact ? 48 : posted ? STORED_POSTED_TEXT_LIMIT : CARD_TEXT_LIMITS.answer)
+  const finalAnswer = record.relayBinding && !isDeepCompact ? rawFinal :
+    preview(rawFinal, isDeepCompact ? 48 : posted ? STORED_POSTED_TEXT_LIMIT : CARD_TEXT_LIMITS.answer)
   const errorMessage = preview(rawError, isDeepCompact ? 80 : posted ? 200 : CARD_TEXT_LIMITS.error)
   const deliveryError = preview(rawDelivery, isDeepCompact ? 120 : 240)
   const relayError = preview(rawRelayError, isDeepCompact ? 120 : 240)
@@ -320,6 +341,8 @@ export class BridgeStore {
   private dirtyBindingsRoot = false
   private dirtyRequestsRoot = false
   private requestsRootIsV2 = false
+
+  collection(key: string) { return new BoundedCollection(this.storage, key) }
 
   constructor(private readonly storage: KeyValueStorage) {
     this.attachmentCursorsCol = new BoundedCollection(storage, 'feishu-bots:attachment-cursors:v1')
@@ -1411,7 +1434,7 @@ export class BridgeStore {
   async updateRequest(
     requestId: string,
     updater: (current: BridgeRequestRecord) => BridgeRequestRecord,
-    opts?: { keepOnWriteFailure?: boolean }
+    opts?: { keepOnWriteFailure?: boolean; flush?: boolean }
   ): Promise<BridgeRequestRecord | null> {
     return this.enqueue(async () => {
       await this.load()
@@ -1419,7 +1442,7 @@ export class BridgeStore {
       if (!current) return null
       const updated = compactRequest(updater(cloneRequest(current)))
       // Snapshot only when this call awaits a flush (superset of the branches below); coalesced writes never throw here.
-      const syncFlush = updated.status === 'posted' || current.status === 'posted' || updated.deliveryBlocked ||
+      const syncFlush = opts?.flush || updated.status === 'posted' || current.status === 'posted' || updated.deliveryBlocked ||
         updated.outcome || updated.deliveryError || this.dirtyHistoryShards.size > 0
       const snap = syncFlush ? this.snapshotRequestState() : undefined
       this.syncRequestRollupInMemory(updated, true)
@@ -1432,7 +1455,7 @@ export class BridgeStore {
         if (updated.status === 'posted' || updated.deliveryBlocked || this.dirtyHistoryShards.size > 0) {
           this.cancelFlushTimer()
           await this.flushLocked()
-        } else if (updated.outcome || updated.deliveryError) {
+        } else if (opts?.flush || updated.outcome || updated.deliveryError) {
           await this.flushActiveOnly()
           if (this.hasPendingRollupFlush()) this.scheduleFlush()
         } else {

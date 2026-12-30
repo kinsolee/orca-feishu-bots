@@ -39,7 +39,7 @@ export function buildCacheFriendlyPayload(payload: BotDispatchPayload): BotDispa
     text: payload.text
   }
 }
-export interface BotDispatchOptions { webhookUrl?: string }
+export interface BotDispatchOptions { webhookUrl?: string; singleAttempt?: boolean }
 export interface BotDispatchResult { accepted: boolean; statusCode?: number; attempts?: number; error?: string }
 export interface BotDispatcher { dispatch(payload: BotDispatchPayload, options?: BotDispatchOptions): Promise<BotDispatchResult> }
 
@@ -123,7 +123,7 @@ export class OrcaWebhookDispatcher implements BotDispatcher {
       }
     }
 
-    const total = this.retryDelaysMs.length
+    const total = options?.singleAttempt ? 1 : this.retryDelaysMs.length
     let lastStatusCode: number | undefined, lastError = 'unknown error'
     const tag = (attempt: number) => `(bot=${payload.target_bot}, request_id=${payload.request_id}, attempt=${attempt}/${total})`
 
@@ -137,6 +137,7 @@ export class OrcaWebhookDispatcher implements BotDispatcher {
       try {
         const res = await this.fetchImpl(webhookUrl, {
           method: 'POST',
+          ...(options?.singleAttempt ? { redirect: 'manual' as const } : {}),
           headers: { 'Content-Type': 'application/json', 'X-Orca-Feishu-Request-Id': payload.request_id, 'X-Orca-Feishu-Attempt': String(attempt) },
           body: bodyJson, signal: controller.signal
         })

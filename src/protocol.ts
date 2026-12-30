@@ -79,6 +79,7 @@ declare module 'orca' {
     'usage.report': { input: UsageReportInput; output: UsageReportResult }
     'usage.refresh': { input: { windowHours?: number }; output: UsageRefreshResult }
     'settings.setUsageAttribution': { input: { enabled: boolean }; output: BridgeSnapshot }
+    'settings.changeRelay': { input: import('./types').RelayChange; output: BridgeSnapshot }
     'settings.setGroupRelay': { input: { enabled?: boolean; maxRounds?: number }; output: BridgeSnapshot }
     'conversation.get': { input: { requestId: string }; output: ConversationDetail }
     'conversation.localContext': { input: { requestId: string }; output: LocalSessionContext }

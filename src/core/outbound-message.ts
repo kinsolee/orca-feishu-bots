@@ -5,7 +5,7 @@ import { basename, extname, isAbsolute, relative, sep } from 'node:path'
 import type { CallbackOutcome } from '../bridge/callback-server'
 import { buildNotifyCard } from '../feishu/cards'
 import { canFallbackReply } from '../feishu/outbound-policy'
-import type { FeishuClient, FeishuReplyResult } from '../feishu/types'
+import { MessageNotStarted, type FeishuClient, type FeishuReplyResult } from '../feishu/types'
 import type { BridgeRequestRecord } from '../types'
 import { alreadySettledOutcome, authorizeDeliveryTarget, authorizeRecordDelivery, resolveEffectiveOwnerDm, type DeliveryEnv } from './request-flow'
 import { errText } from './utils'
@@ -166,11 +166,12 @@ export async function deliverFinalText(
   env: DeliveryEnv, client: FeishuClient, record: BridgeRequestRecord,
   ownerDm: BridgeRequestRecord['ownerDm'], text: string, uuid: string, card: Record<string, unknown>
 ) {
+  await env.relay?.beforePost()
   try {
     const reply = await sendOutboundContent(client, { chatId: record.chatId, messageId: record.messageId, threadId: record.threadId, ownerDm }, { msgType: 'text', content: JSON.stringify({ text }) }, uuid)
     if (record.progressMessageId && (!ownerDm || record.ownerDm)) {
       await client.patchCard(record.progressMessageId, card).catch((err) => env.log(`text completion card update failed: ${errText(err)}`))
     }
     return { ok: true as const, reply, patched: false }
-  } catch (err) { return { ok: false as const, error: errText(err) } }
+  } catch (err) { return { ok: false as const, error: errText(err), retryable: !!env.relay && err instanceof MessageNotStarted } }
 }

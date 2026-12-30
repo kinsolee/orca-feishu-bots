@@ -31,6 +31,8 @@ export type RelayRejectCode =
   | 'relay_invalid_target'
   | 'relay_unauthorized'
   | 'relay_max_rounds'
+  | 'relay_direction_limit'
+  | 'relay_topic_limit'
   | 'self_relay_forbidden'
   | 'relay_target_not_found'
   | 'relay_target_ambiguous'
@@ -39,6 +41,9 @@ export type RelayRejectCode =
   | 'relay_target_no_webhook'
 
 export interface RelayBotLookupEnv {
+  policy?: (source: BridgeRequestRecord, bot: BotProfile) => {
+    max: number; remaining: number; authorized: boolean
+  } | undefined
   bots: readonly BotProfile[]
   getOwnerState: (botId: string) => OwnerPairingState
   isBotOnline: (botId: string) => boolean
@@ -181,7 +186,9 @@ export function validateGroupRelayRequest(params: {
     return { ok: false, code: 'relay_unauthorized', message: '当前请求的来源权限校验未通过，已拦截群聊接力。' }
   }
 
-  const maxRounds = resolveGroupRelayMaxRounds(settings)
+  const policy = env.policy?.(sourceRecord, sourceBot)
+  if (policy && !policy.authorized) return { ok: false, code: 'relay_unauthorized', message: '原请求绑定已失效。' }
+  const maxRounds = policy?.max ?? resolveGroupRelayMaxRounds(settings)
   const currentDepth = Math.max(0, Math.floor(sourceRecord.relayDepth ?? 0))
   const nextDepth = currentDepth + 1
   if (nextDepth > maxRounds) {
@@ -253,7 +260,14 @@ export function validateGroupRelayRequest(params: {
       message: `目标机器人（${targetBot.name}）处于 Owner 私聊回复模式，不支持群聊公开接力。`
     }
   }
-  if (!env.isBotOnline(targetBot.id)) {
+  if (policy) {
+    const path = sourceRecord.relayPath ?? []
+    if (path.filter((id, i) => id === sourceBot.appId && path[i + 1] === targetBot.appId).length >= 3) {
+      return { ok: false, code: 'relay_direction_limit', message: '本链同方向交接已达 3 次。' }
+    }
+    if (policy.remaining <= 0) return { ok: false, code: 'relay_topic_limit', message: '话题滚动 24 小时交接已达 40 次。' }
+  }
+  if (!policy && !env.isBotOnline(targetBot.id)) {
     return {
       ok: false,
       code: 'relay_target_offline',
@@ -337,13 +351,17 @@ export function attachGroupRelayPromptContext(params: {
 
   const enabled = isGroupRelayEnabled(settings)
   const depth = Math.max(0, Math.floor(record.relayDepth ?? 0))
-  const maxRounds = record.relayMaxRounds ?? resolveGroupRelayMaxRounds(settings)
+  const policy = env.policy?.(record, sourceBot)
+  const maxRounds = policy?.max ?? record.relayMaxRounds ?? resolveGroupRelayMaxRounds(settings)
   if (!enabled && depth === 0) return { text: promptBody }
 
   const peers = enabled
-    ? listEligibleRelayPeers({ sourceBot, sourceOwnerState, chatId: record.chatId, env })
+    ? policy ? env.bots.filter(peer => {
+        const check = validateGroupRelayRequest({ sourceRecord: record, sourceBot, sourceOwnerState, rawTo: peer.name, settings, env })
+        return check.ok && check.targetBot.id === peer.id
+      }) : listEligibleRelayPeers({ sourceBot, sourceOwnerState, chatId: record.chatId, env })
     : []
-  if (depth === 0 && peers.length === 0) return { text: promptBody }
+  if (!policy && depth === 0 && peers.length === 0) return { text: promptBody }
 
   const peerNames = peers.map((p) => p.name)
   const canRelay = enabled && depth < maxRounds && peerNames.length > 0
@@ -368,6 +386,9 @@ export function attachGroupRelayPromptContext(params: {
       `[GroupRelay: round ${depth}/${maxRounds};${chainPart} peers: ${peerNames.join(', ')}; ` +
       `to hand off after your reply, call feishu(op="done", id="${record.requestId}", t="<your reply>", to="<peer>", msg="<task>"). ` +
       `Hand off at most 1 peer only when needed; plain @mentions in t do NOT trigger relay.]`
+  } else if (enabled && policy?.authorized) {
+    header = `[GroupRelay: round ${depth}/${maxRounds}; chain: ${relayChain.join(' -> ')}; 当前无可用交接目标。` +
+      `正常完成用 feishu(op="done", id="${record.requestId}", t="<your reply>")。确需交接时仍可传 to，插件会拒绝超限交接并提醒主人。]`
   } else {
     const stopReason =
       depth >= maxRounds
@@ -380,6 +401,10 @@ export function attachGroupRelayPromptContext(params: {
       `finish with feishu(op="done", id="${record.requestId}", t="<your reply>") WITHOUT "to".]`
   }
 
+  if (policy && canRelay) header += ' 离线目标会排队等待重连。确需交给已达上限的目标时仍可传 to，插件会拒绝并提醒主人。'
+  if (policy?.authorized && sourceBot.enableNeedsYou && record.targetBot === sourceBot.targetBot) {
+    header += `\n如需主人决定，请将 Feishu-Request: ${record.requestId} 单独放在本次事项 ask 的 context 第一行，等待插件回读后另发正式请求。该决定不替代 Orca 原生批准。`
+  }
   // Dynamic relay metadata (round, request id) goes last so the prompt prefix stays cache-stable.
   return { text: `${promptBody}\n\n${header}`, relay }
 }
