@@ -1076,10 +1076,13 @@ export class BridgeStore {
   }
 
   async bindTopic(row: BridgeRequestRecord): Promise<void> {
-    if (!row.topicSession) return
+    if (!row.topicSession && !(row.decisionTopic && row.progressMessageId && row.threadId && row.repliedInThread === true)) return
     await this.enqueue(async () => {
       const binding = this.bindingsMap.get(row.conversationKey)
       if (binding?.lastRequestId !== row.requestId) return
+      // Only upgrade an unthreaded anchor. Never replace an existing thread with a different receipt.
+      if (!row.topicSession && (binding.lastMessageId !== row.messageId ||
+          binding.threadOrRootId !== (row.rootId ? 'root:' + row.rootId : 'msg:' + row.messageId))) return
       const anchor = row.rootId || row.messageId
       const threadOrRootId = row.repliedInThread === false ? 'root:' + anchor : 'thread:' + (row.threadId || anchor)
       this.applyBindingInMemory({ ...binding, threadOrRootId })

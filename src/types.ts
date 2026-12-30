@@ -407,6 +407,7 @@ export interface BridgeRequestRecord {
   decisionTicketHash?: string
   decisionAsk?: string
   decisionDisplay?: string
+  decisionRegisteredAt?: number
   relayCancelled?: boolean
   relayDepth?: number
   relayMaxRounds?: number

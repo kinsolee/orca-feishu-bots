@@ -19,6 +19,7 @@ const RETENTION = 30 * 24 * 60 * 60_000
 const MAX_SENDS = 3
 const PATCH_DELAYS_MS = [30_000, 120_000, 600_000, 3600_000]
 const CONFIRM_MS = 90_000
+const REGISTRATION_MS = 45_000
 
 export interface QuestionOptions {
   now?: () => number
@@ -39,6 +40,7 @@ interface Binding {
 interface Entry {
   scope: string; since: number; uid: string; number: number; bot: string; event: string; version: number
   sourceRequestId?: string
+  waitUntil?: number
   // No receipt + topic means the group POST may have happened. Only DM may follow.
   topic?: string
   resumePending?: string
@@ -84,8 +86,12 @@ export class NeedsYou {
     this.timer = unrefTimer(setInterval(() => {
       // A short confirmation tick must not preempt the regular scan.
       if (++tick % 6 === 0) void this.poll()
-      else if ([...this.pending.values()].some(e => e.commentHash && !e.waiting)) void this.poll(true)
+      else if ([...this.pending.values()].some(e => this.due(e))) void this.poll(true)
     }, 5_000))
+  }
+
+  private due(e: Entry) {
+    return (e.commentHash && !e.waiting) || (e.waitUntil && e.waitUntil <= this.now())
   }
 
   async stop() {
@@ -130,6 +136,7 @@ export class NeedsYou {
       }
       if (!e || 'done' in e || !nonEmpty(e.scope) || !positive(e.since) || !e.uid || !positive(e.number) || !e.bot ||
           !validId(e.event) || !positive(e.version) || !e.nonce ||
+          (e.waitUntil !== undefined && (!positive(e.waitUntil) || !e.sourceRequestId || e.messageId || e.topic)) ||
           (e.scope.startsWith(TOPIC_SCOPE) !== (e.topic !== undefined)) ||
           (e.topic !== undefined && (!sha256Hex(e.topic) || !nonEmpty(e.sourceRequestId)))) throw new Error('Invalid decision store')
     }
@@ -200,7 +207,7 @@ export class NeedsYou {
             await this.prune()
           })
           for (const e of [...this.pending.values()]) {
-            if (confirmOnly && (!e.commentHash || e.waiting)) continue
+            if (confirmOnly && !this.due(e)) continue
             if (e.scope !== b.scope || (!e.messageId && !e.sourceRequestId)) continue
             this.check(b)
             await this.serial(async () => {
@@ -326,8 +333,23 @@ export class NeedsYou {
     e.version = detail.item.version
     const source = this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at, e)
     if (source) e.sourceRequestId = source
+    return this.deliver(b, e, detail)
+  }
+
+  private async deliver(b: Binding, entry: Entry, detail: Detail) {
     const question = questionOf(detail)
-    const target = this.target(e)
+    const id = entry.sourceRequestId
+    const e = { ...entry, version: detail.item.version, waitUntil: undefined }
+    const linked = id && this.sourceMatches(b, e, detail)
+    const target = linked && this.env.relay?.topicDecisions.target(id, e, entry.waitUntil)
+    // Reserve the scan slot before waiting. Replace the wait directly with a POST
+    // intent, so a restart cannot reset the deadline or repeat a send.
+    if (linked && !target && b.client.replyMessage && this.env.relay?.topicDecisions.awaiting(id) &&
+        this.publicQuestion(e, detail) && (!entry.waitUntil || entry.waitUntil > this.now())) {
+      if (!entry.waitUntil) await this.save({ ...entry, waitUntil: this.now() + REGISTRATION_MS })
+      return
+    }
+    if (!linked) e.sourceRequestId = undefined
     if (target && b.client.replyMessage && this.publicQuestion(e, detail, target.display)) {
       const card = topicCard(question, nonceFor(e))
       if (jsonByteLength(card) <= MAX_CARD_BYTES) {
@@ -356,7 +378,7 @@ export class NeedsYou {
         return this.fallback(b, e, detail)
       }
     }
-    await this.postDm(b, e, question)
+    await this.postDm(b, e, question, entry.waitUntil ? entry : undefined)
   }
 
   private target(e: Entry) {
@@ -368,22 +390,60 @@ export class NeedsYou {
     return target && digest(target) === e.topic ? target : undefined
   }
 
-  private publicQuestion(e: Entry, detail: Detail, display: string) {
+  private currentAsk(e: Entry, detail: Detail) {
     const index = detail.events.findIndex(event => event.id === e.event)
     if (index < 0 || detail.events[index].kind !== 'commented' ||
         detail.events.slice(index + 1).some(event => event.id === e.event || event.data.ask ||
           event.data.answers === e.event || (event.kind === 'status' && event.data.from === 'needs_you'))) return false
+    return true
+  }
+
+  private publicQuestion(e: Entry, detail: Detail, display?: string) {
+    if (!this.currentAsk(e, detail)) return false
     const question = questionOf(detail)
     const fields = topicFields(question)
     const source = e.sourceRequestId && this.env.store.peekRequest(e.sourceRequestId)
-    if (!source) return false
-    const privateValues = [e.uid, e.bot, e.sourceRequestId, detail.item.chat?.id, question.title,
-      source.appId, source.senderOpenId, source.chatId, source.threadId, source.messageId, source.rootId, source.conversationKey,
-      ...question.context.split(/[\r\n\u2028\u2029]/).map(line => line.trim()),
-      ...question.decisions.flatMap(d => d.replies?.map(r => r.detail) ?? [])]
-    return digest([e.version, fields]) === display && fields.every(row => row.length > 1 &&
-      row.every(text => !/Feishu-Request:|(?:req|conv|ou|oc|om|omt|cli)_[a-z0-9-]+|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|#\d+|[\r\n\u2028\u2029]/i.test(text) &&
-        !privateValues.some(value => value && text.includes(value))))
+    if (!source || (display && digest([e.version, fields]) !== display)) return false
+    // Only the registered projection is public. Ordinary words in the title,
+    // context or explanations are not a blacklist for questions and labels.
+    const ids = [e.uid, e.bot, e.sourceRequestId, detail.item.chat?.id, source.appId, source.senderOpenId,
+      source.chatId, source.threadId, source.messageId, source.rootId, source.conversationKey]
+    const privateLines = new Set([question.title, question.context, ...question.decisions.flatMap(d => d.replies?.map(r => r.detail) ?? [])]
+      .flatMap(value => value?.split(/[\r\n\u2028\u2029]/).map(line => line.trim()) ?? []))
+    return fields.every(row => row.length > 1 && row.every(text =>
+      !privateLines.has(text.trim()) && !ids.some(id => id && text.includes(id)) &&
+      !/Feishu-Request:|(?:req|conv|ou|oc|om|omt|cli)_[a-z0-9-]+|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[\r\n\u2028\u2029]/i.test(text) &&
+      !text.match(/#\d+/g)?.includes('#' + e.number)))
+  }
+
+  async verifyRegistration(botId: string, sourceRequestId: string,
+    ask: Pick<Entry, 'bot' | 'uid' | 'event' | 'version' | 'number'>, display: string) {
+    const b = this.binding(botId)
+    if (!b) return false
+    const e: Entry = { ...ask, sourceRequestId, scope: b.scope, since: b.since, nonce: '' }
+    const detail = await this.detail(b, e)
+    const event = detail.events.find(event => event.id === e.event)
+    if (!event || event.at <= this.now() - RETENTION || !this.sourceMatches(b, e, detail) ||
+        !this.current(b, e, detail.item) || detail.item.version !== e.version || !this.currentAsk(e, detail)) return false
+    const fields = topicFields(questionOf(detail))
+    return digest([e.version, fields]) === display &&
+      (fields.some(row => row.length === 1) || this.publicQuestion(e, detail, display))
+  }
+
+  registered(botId: string, id: string) {
+    // A resume webhook can itself trigger bind. Never make its callback wait
+    // for the same queue that is waiting for the webhook to return.
+    void this.serial(async () => {
+      const b = this.binding(botId)
+      if (!b) return
+      await this.load()
+      for (const e of this.pending.values()) {
+        if (e.waitUntil && e.scope === b.scope && e.sourceRequestId === id && this.target(e)) {
+          await this.reconcile(b, e)
+          break
+        }
+      }
+    }).catch(() => this.env.log('Needs you: registered card deferred'))
   }
 
   private fallback(b: Binding, e: Entry, detail: Detail) {
@@ -517,16 +577,6 @@ export class NeedsYou {
       throw error
     })
     const { item } = detail
-    // A scan can race the registration callback. Keep an already sent DM
-    // private, but allow a verified late registration to resume this same ask.
-    if (!e.sourceRequestId && !e.commentHash && this.env.relay) {
-      const ask = detail.events.find(event => event.id === e.event)
-      const source = ask && this.env.relay.bindSource(b.botId, ask.data.ask?.context, ask.at, e)
-      if (source && this.env.relay.topicDecisions.target(source, e) && this.sourceMatches(b, { ...e, sourceRequestId: source }, detail)) {
-        e = { ...e, sourceRequestId: source }
-        await this.save(e)
-      }
-    }
     const matched = !item.people?.length && item.owner.botId === e.bot && item.owner.name === b.target
       ? resolveOutcome(detail, e.event, e.commentHash) : undefined
     const answer = matched?.answer
@@ -570,7 +620,8 @@ export class NeedsYou {
       await this.save(e, 'done', matched?.feishuConfirmed === true)
       return
     }
-    if (e.topic && (!e.commentHash || e.restore)) {
+    if (e.waitUntil) return this.deliver(b, e, detail)
+    if (e.topic && (!e.commentHash || e.restore || item.version !== e.version)) {
       const target = this.sameTopic(e)
       const valid = target && item.version === e.version && this.sourceMatches(b, e, detail) &&
         this.publicQuestion(e, detail, target.display)
@@ -584,10 +635,6 @@ export class NeedsYou {
       // applying the old click to a new version.
       const refreshed = { ...e, version: item.version, nonce: randomUUID(),
         commentHash: undefined, submittedAt: undefined, waiting: undefined, restore: undefined, oversizeNotice: undefined }
-      if (e.topic && !e.restore) {
-        if (await this.patch(b, e, topicStatus('卡片已失效'))) await this.save(e, 'done')
-        return
-      }
       const card = (e.topic ? topicCard : questionCard)(questionOf(detail), nonceFor(refreshed))
       if (jsonByteLength(card) > MAX_CARD_BYTES) throw new Error('Oversized card')
       if (!await this.patch(b, e, card, 'controls')) return

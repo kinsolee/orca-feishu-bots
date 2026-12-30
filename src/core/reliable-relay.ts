@@ -100,7 +100,7 @@ export class ReliableRelay {
     for (const r of this.env.store.peekAllRequests()) {
       if (r.botId !== botId || r.decisionSince !== bot.needsYouSince || r.createdAt < since ||
           r.createdAt <= cutoff || r.targetBot !== bot.targetBot || r.relayToRequestId || r.outcome === 'failed' ||
-          (r.decisionTopic && !r.decisionAsk) || claimed.has(r.requestId) || !this.ledger.authorized(r, bot)) continue
+          claimed.has(r.requestId) || !this.ledger.authorized(r, bot)) continue
       sources.set(r.requestId, r.createdAt)
     }
     return sources
@@ -116,7 +116,7 @@ export class ReliableRelay {
     const source = id && this.env.store.getRequest(id)
     const bot = this.env.store.getBot(botId)
     if (source && bot && source.botId === botId && source.targetBot === bot.targetBot && source.createdAt <= at &&
-        (!source.decisionTopic || (ask ? this.topicDecisions.target(source.requestId, ask) : !!source.decisionAsk)) &&
+        (!ask || !source.decisionAsk || source.decisionAsk === digest([ask.bot, ask.uid, ask.event])) &&
         !source.relayToRequestId && source.outcome !== 'failed' && this.ledger.authorized(source, bot) &&
         !this.ledger.replaced(source.requestId) && this.env.getSettings().enableGroupRelay !== false) return source.requestId
   }
@@ -204,8 +204,14 @@ export class ReliableRelay {
         current?.relayCancelled || current?.outcome === 'failed' || current?.deliveryBlocked ||
         (current?.relayToRequestId && current.relayToRequestId !== job.childId) ||
         store.peekRequest(job.childId)?.relayCancelled) return false
-    if (job.decision && job.source.decisionTopic && (!current || current.decisionTopic !== job.source.decisionTopic ||
-        !this.topicDecisions.matches(current, job.decision))) return false
+    // Public card opt-in and the latest message are independent of the original resume grant.
+    if (job.decision && job.source.decisionTopic && (!current || current.appId !== source.appId ||
+        current.chatId !== job.source.chatId || current.threadId !== job.source.threadId ||
+        current.messageId !== job.source.messageId || current.rootId !== job.source.rootId ||
+        current.decisionSince !== source.needsYouSince || !this.ledger.authorized(current, source) ||
+        (current.topicSession && !this.ledger.sessionAuthorized(current, source)))) return false
+    if (job.decision && current?.decisionAsk && current.decisionAsk !==
+        digest([job.decision.bot, job.decision.uid, job.decision.event])) return false
     if (job.decision) return !!target.enableNeedsYou && !!target.autoConnect && !!this.env.getSettings().autoConnect
     return !!job.reason || this.validate(job.source, source, job.targetId).ok
   }
@@ -451,8 +457,8 @@ export class ReliableRelay {
     if (!job.receipt && !job.cardConfirmed) {
       e = await this.ledger.move(e, 'posting')
       if (!this.authorized(job)) return this.stop(e, '交接授权失效')
-      const strictDecision = !!job.decision && !!source.decisionTopic
-      const card = strictDecision ? topicStatus('已处理，正在续跑') : buildRecordCard(record, target, { stage: 'received' })
+      const strictDecision = !!job.decision && !!source.decisionAsk && !!source.threadId && source.repliedInThread === true
+      const card = job.decision && source.decisionTopic ? topicStatus('已处理，正在续跑') : buildRecordCard(record, target, { stage: 'received' })
       const params = { messageId: anchor, replyInThread: !record.topicSession || source.repliedInThread !== false, uuid: record.requestId }
       try {
         if (strictDecision && !client.replyMessage) throw new Error('Thread reply unavailable')
@@ -473,13 +479,14 @@ export class ReliableRelay {
       threadId: r.topicSession ? r.threadId ?? receipt?.threadId : receipt?.threadId ?? r.threadId }), { flush: true })
     if (!updated || updated.outcome) return this.stop(e, '请求已取消')
     await this.ledger.observe(updated, target)
+    if (!record.threadId && updated.decisionTopic && !updated.topicSession) await store.bindTopic(updated)
     if (updated.topicSession) {
       await store.bindTopic(updated)
       if (updated.repliedInThread !== false) await this.hooks.probeTopic(target, updated, client)
     }
     const prompt = attachGroupRelayPromptContext({ record: updated, sourceBot: target, sourceOwnerState: owner,
       promptBody: topicPrompt(updated, job.prompt), settings: this.env.getSettings(), env: this.hooks.lookup() })
-    prompt.text += await this.topicDecisions.instruction(updated)
+    prompt.text = (await this.topicDecisions.instruction(updated)) + prompt.text
     if (job.decision) {
       const blocked = await this.checkDecision(e, target.id, job.decision)
       if (blocked) return blocked

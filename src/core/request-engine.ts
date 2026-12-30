@@ -44,6 +44,7 @@ import {
 import { TopicSessions, topicPrompt } from './topic-sessions'
 import type { TopicSeat } from './relay-ledger'
 import { ReliableRelay } from './reliable-relay'
+import type { NeedsYou } from './needs-you'
 import type { DecisionRef } from './relay-ledger'
 import { resolveBotRoutes } from './routes'
 import { displaySenderName, offlineStatus } from './snapshot'
@@ -97,6 +98,7 @@ export interface RequestEngineEnv {
   onNotify?: (title: string, body: string) => void
   now: () => number
   log: (msg: string) => void
+  decisionCards?: () => Pick<NeedsYou, 'verifyRegistration' | 'registered'> | undefined
   checkDecision?: (id: string, ref: DecisionRef) => Promise<boolean>
   attachmentDirectory?: string
 }
@@ -611,6 +613,10 @@ export class RequestEngine {
         } catch (err) { this.env.log(`initial card failed for ${requestId}: ${errText(err)}`) }
       })
 
+      if (!record.topicSession && record.decisionTopic && !msg.threadId) {
+        const updated = this.env.store.getRequest(requestId)
+        if (updated) await this.env.store.bindTopic(updated)
+      }
       if (record.topicSession) {
         const updated = this.env.store.getRequest(requestId) ?? record
         if (!msg.threadId && updated.repliedInThread !== false) {
@@ -685,11 +691,11 @@ export class RequestEngine {
       settings: this.env.getSettings(),
       env: this.relayLookupEnv()
     })
-    withRelay.text += registration
+    if (registration) withRelay.text = registration + withRelay.text
     const dispatchRes = await this.env.dispatcher.dispatch({
       target_bot: targetBot, chat_type: msg.chatType, sender_name: displaySenderName(record.senderName),
       ...memberPayload(decision.identity),
-      thread_id: latest.topicSession ? latest.threadId : msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
+      thread_id: latest.topicSession || registration ? latest.threadId : msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
       ...(withRelay.relay ? { relay: withRelay.relay } : {}),
       conversation_key: record.conversationKey, request_id: requestId, text: decision.identity ? `${senderHeader(decision.identity)}\n${withRelay.text}` : withRelay.text
     }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl, ...(msg.chatType === 'group' && this.reliable.ledger.session(bot, msg.chatId) ? { retryRejectedOnly: true } : {}) })

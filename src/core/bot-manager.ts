@@ -137,6 +137,7 @@ export class BotManager {
     this.onSnapshotChanged = opts.onSnapshotChanged; this.now = opts.now ?? Date.now; this.log = opts.log ?? (() => undefined)
     this.clientFactory = opts.clientFactory ?? ((bot, appSecret) => new FeishuWsClient({ appId: bot.appId, appSecret, domain: bot.domain, log: this.log }))
     this.engine = new RequestEngine({
+      decisionCards: () => this.questions,
       checkDecision: (id, ref) => this.questions?.verify(id, ref) ?? Promise.resolve(false),
       store: this.store, dispatcher: opts.dispatcher, getSettings: this.getSettings,
       getClient: (id) => this.runtimes.get(id)?.client ?? null,

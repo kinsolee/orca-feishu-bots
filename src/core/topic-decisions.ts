@@ -14,8 +14,7 @@ const nonblank = (s: unknown): s is string => typeof s === 'string' && !!s.trim(
 export class TopicDecisions {
   constructor(private env: RequestEngineEnv, private ledger: RelayLedger) {}
 
-  // Opted-in requests must not take the legacy marker-only resume path,
-  // even if dispatch never acquires a confirmed thread or a ticket.
+  // An opt-in marker alone grants neither a ticket nor public delivery.
   initial(bot: BotProfile, chat: string) {
     return this.ledger.decisionEpoch(bot, chat) ? { decisionTopic: 'unverified' } : {}
   }
@@ -27,7 +26,7 @@ export class TopicDecisions {
         bot.enableNeedsYou !== true || !bot.needsYouSince || row.decisionSince !== bot.needsYouSince ||
         row.createdAt < bot.needsYouSince || bot.appId !== row.appId || row.targetBot !== bot.targetBot ||
         !this.ledger.authorized(row, bot) || row.deliveryBlocked || row.outcome === 'failed' ||
-        row.relayToRequestId || !nonblank(row.threadId) || !nonblank(row.messageId) ||
+        row.relayToRequestId || !nonblank(row.threadId) || !nonblank(row.messageId) || !nonblank(row.progressMessageId) ||
         row.repliedInThread !== true || (row.topicSession && !this.ledger.sessionAuthorized(row, bot))) return
     const epoch = this.ledger.decisionEpoch(bot, row.chatId)
     const owner = this.env.store.peekOwnerState(bot.id)
@@ -38,7 +37,8 @@ export class TopicDecisions {
 
   private current(row: Row) {
     const binding = this.env.store.getBinding(row.conversationKey)
-    return binding?.lastRequestId === row.requestId && binding.lastMessageId === row.messageId &&
+    // A newer message can advance the conversation without moving the original ask.
+    return !!binding && (binding.lastRequestId !== row.requestId || binding.lastMessageId === row.messageId) &&
       binding.botId === row.botId && binding.appId === row.appId && binding.targetBot === row.targetBot &&
       binding.chatType === 'group' && binding.chatId === row.chatId && binding.threadOrRootId === 'thread:' + row.threadId &&
       this.ledger.decisionConflict(row.requestId) !== 'claimed'
@@ -46,7 +46,7 @@ export class TopicDecisions {
 
   async instruction(row: Row) {
     const scope = this.scope(row)
-    if (!row.decisionTopic || !scope || !this.current(row) || row.decisionAsk) return ''
+    if (process.env.ORCA_FEISHU_LEGACY_TOOLS === '1' || !row.decisionTopic || !scope || !this.current(row) || row.decisionAsk) return ''
     const ticket = randomUUID()
     const saved = await this.env.store.updateRequest(row.requestId, r =>
       !r.outcome && !r.decisionAsk && this.scope(r) === scope && this.current(r)
@@ -57,38 +57,65 @@ export class TopicDecisions {
     const current = this.env.store.peekRequest(row.requestId)
     if (!current || current.outcome || current.decisionTicketHash !== digest(ticket) ||
         this.scope(current) !== scope || !this.current(current)) return ''
-    return '\n仅本请求新建且可在本话题公开的决定，ask 后立即在本次派发内调用 ' +
-      'feishu(op="bind",id="' + row.requestId + '",st="' + ticket + '",t=<JSON字符串>)。' +
-      't 为 [事项owner.botId,事项UID,提问事件ID,版本号,[[题目,选项一,选项二],...]]，按原顺序只填题目和选项标签。自由作答只填题目，仅私聊发卡。' +
-      '禁止登记私聊、历史或引用内容，勿公开编号、登记码或答案。登记不替代批准。'
+    return `[决定登记] 只为本次新建、可在本话题公开的决定，将 Feishu-Request: ${row.requestId} 单独置于 ask 的 context 首行。` +
+      'ask 后、done 前立即执行 orca bot item show <编号> --environment local --json。取 x=result.item，q=x.question，' +
+      'fields=q.decisions.map(d=>[d.question,...d.replies.map(r=>r.label)])，无 decisions 时用 [[q.text||q.gist]]（仅私聊）。' +
+      `调用 feishu(op="bind",id="${row.requestId}",st="${ticket}",t=JSON.stringify([x.owner.botId,x.uid,q.eventId,x.version,fields,x.number]))。` +
+      '失败请核对字段后纠正。禁止登记私聊、历史、引用、标题、内部标识或答案。勿公开登记码。登记不替代 Orca 原生批准。\n\n'
+  }
+
+  private eligible(row: Row) {
+    return !!row.decisionTicketHash && !row.decisionAsk && !row.outcome &&
+      !!row.decisionTopic && row.decisionTopic === this.scope(row) && this.current(row)
+  }
+
+  awaiting(id: string) {
+    const row = this.env.store.peekRequest(id)
+    return process.env.ORCA_FEISHU_LEGACY_TOOLS !== '1' && !!row && this.eligible(row)
   }
 
   async register(id: string, ticket: string, data: string): Promise<CallbackOutcome> {
     const denied = { ok: false, code: 'forbidden' } as const
+    const invalid = { ok: false, code: 'invalid_params', message: '请核对当前提问、来源、版本和公开字段后重新登记。' } as const
     if (!nonblank(ticket) || data.length > 65536) return denied
+    await this.env.store.load()
+    await this.ledger.load()
+    const row = this.env.store.peekRequest(id)
+    const hash = digest(ticket)
+    if (!row || row.decisionTicketHash !== hash || !this.eligible(row)) return denied
     let input: unknown
-    try { input = JSON.parse(data) } catch { return denied }
-    if (!Array.isArray(input) || input.length !== 5) return denied
-    const [bot, uid, event, version, fields] = input
+    try { input = JSON.parse(data) } catch { return invalid }
+    if (!Array.isArray(input) || input.length !== 6) return invalid
+    const [bot, uid, event, version, fields, number] = input
     if (!nonblank(bot) || !nonblank(uid) || !validId(event) || !Number.isSafeInteger(version) || version <= 0 ||
-        !Array.isArray(fields) || !fields.length || !fields.every(q => Array.isArray(q) && q.length >= 1 && q.every(nonblank))) return denied
+        !Number.isSafeInteger(number) || number <= 0 || !Array.isArray(fields) || !fields.length ||
+        !fields.every(q => Array.isArray(q) && q.length >= 1 && q.every(nonblank))) return invalid
+
+    // Never hold the store lock across the item read. Recheck the grant atomically afterwards.
+    const cards = this.env.decisionCards?.()
+    const display = digest([version, fields])
+    const ask = { bot, uid, event, version, number }
+    if (!cards || !await cards.verifyRegistration(row.botId, id, ask, display).catch(() => false)) return invalid
     let registered = false
     await this.env.store.updateRequest(id, r => {
-      if (!r.decisionTopic || r.decisionTopic !== this.scope(r) || !this.current(r) || r.outcome ||
-          r.decisionAsk || r.decisionTicketHash !== digest(ticket)) return r
+      if (r.decisionTicketHash !== hash || !this.eligible(r)) return r
       registered = true
-      return { ...r, decisionTicketHash: undefined, decisionAsk: digest([bot, uid, event]), decisionDisplay: digest([version, fields]) }
+      return { ...r, decisionTicketHash: undefined, decisionAsk: digest([bot, uid, event]),
+        decisionDisplay: display, decisionRegisteredAt: this.env.now() }
     }, { flush: true })
-    return registered ? { ok: true } : denied
+    if (!registered) return denied
+    cards.registered(row.botId, id)
+    return { ok: true }
   }
 
-  matches(row: Row, { bot, uid, event }: Ask) {
+  private matches(row: Row, { bot, uid, event }: Ask) {
     return !!row.decisionTopic && row.decisionTopic === this.scope(row) && row.decisionAsk === digest([bot, uid, event])
   }
 
-  target(id: string, ask: Ask) {
+  target(id: string, ask: Ask, deadline?: number) {
     const r = this.env.store.peekRequest(id)
     if (!r || !this.matches(r, ask) || !this.current(r) || !r.decisionDisplay) return
+    if (deadline !== undefined && (!r.decisionRegisteredAt || r.decisionRegisteredAt >= deadline)) return
     return { scope: r.decisionTopic!, chat: r.chatId, thread: r.threadId!, anchor: r.rootId || r.messageId, display: r.decisionDisplay }
   }
 }
