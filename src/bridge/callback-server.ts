@@ -42,6 +42,7 @@ export interface CallbackOutcome {
 }
 
 export interface CallbackHandlers {
+  onDecision?(id: string, ticket: string, data: string): Promise<CallbackOutcome>
   onProgress(input: { requestId: string; text: string; stage?: string }): Promise<CallbackOutcome>
   onComplete(input: { requestId: string; answer: string; type?: 'text'; relayTo?: unknown; relayPrompt?: string }): Promise<CallbackOutcome>
   onFail(input: { requestId: string; error: string }): Promise<CallbackOutcome>
@@ -66,7 +67,7 @@ export interface CallbackServerOptions {
 
 export interface CallbackRuntimeDescriptor { callbackUrl: string; token: string; pid: number; updatedAt: number }
 
-type CallbackKind = 'active' | 'progress' | 'complete' | 'fail' | 'notify' | 'context' | 'message' | 'attachments'
+type CallbackKind = 'decision' | 'active' | 'progress' | 'complete' | 'fail' | 'notify' | 'context' | 'message' | 'attachments'
 const MAX_BODY_BYTES = 1024 * 1024
 const STATUS_BY_CODE: Record<NonNullable<CallbackOutcome['code']>, number> = {
   not_found: 404, already_settled: 409, forbidden: 403, unavailable: 503, delivery_failed: 502, invalid_params: 400
@@ -87,6 +88,7 @@ const TOOL_TO_KIND: Record<string, CallbackKind> = {
 }
 const OP_TO_KIND: Record<string, CallbackKind> = {
   prog: 'progress',
+  bind: 'decision',
   done: 'complete',
   fail: 'fail',
   notify: 'notify',
@@ -101,7 +103,7 @@ export const COMPACT_MCP_TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        op: { type: 'string' as const, enum: ['done', 'fail', 'prog', 'notify', 'ctx', 'att'] as const },
+        op: { type: 'string' as const, enum: ['done', 'fail', 'prog', 'notify', 'ctx', 'att', 'bind'] as const },
         id: { type: 'string' as const },
         ck: { type: 'string' as const },
         t: { type: 'string' as const },
@@ -121,7 +123,7 @@ export const OUTBOUND_MCP_TOOLS = [{
     ...COMPACT_MCP_TOOLS[0].inputSchema,
     properties: {
       ...COMPACT_MCP_TOOLS[0].inputSchema.properties,
-      op: { type: 'string', enum: ['done', 'fail', 'prog', 'notify', 'ctx', 'att', 'msg'] },
+      op: { type: 'string', enum: ['done', 'fail', 'prog', 'notify', 'ctx', 'att', 'bind', 'msg'] },
       ty: { type: 'string', enum: ['text', 'md', 'file'] },
       f: { type: 'string' }
     }
@@ -347,6 +349,12 @@ export class LocalCallbackServer {
       const text = reqAnyField(body, ['text', 't'], false); return typeof text === 'string' ? this.handlers.onNotify({ conversationKey: ck, text }) : text
     }
     const requestId = reqAnyField(body, ['request_id', 'id']); if (typeof requestId !== 'string') return requestId
+    if (kind === 'decision') {
+      if (!this.handlers.onDecision || typeof body.st !== 'string' || typeof body.t !== 'string') {
+        return { ok: false, code: 'invalid_params' }
+      }
+      return this.handlers.onDecision(requestId, body.st, body.t)
+    }
     if (kind === 'attachments') {
       return this.handlers.onAttachments ? this.handlers.onAttachments({ requestId }) : { ok: false, code: 'unavailable', message: 'Attachments are unavailable.' }
     }
@@ -407,7 +415,7 @@ export class LocalCallbackServer {
         if (!kind) {
           const outcome: CallbackOutcome = {
             ok: false, code: 'invalid_params', error: 'invalid_op',
-            message: `Missing or invalid op (expected: done, fail, prog, notify, ctx, att${this.outboundMessagesEnabled() ? ', msg' : ''}${this.activeEnabled() ? ', find, read, send' : ''})`
+            message: `Missing or invalid op (expected: done, fail, prog, notify, ctx, att, bind${this.outboundMessagesEnabled() ? ', msg' : ''}${this.activeEnabled() ? ', find, read, send' : ''})`
           }
           return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify(outcome) }] } }
         }

@@ -656,6 +656,7 @@ export class BotManager {
 
   handleIncomingMessage = async (botId: string, msg: FeishuIncomingMessage): Promise<IncomingResult> =>
     (await this.engine.acceptIncomingMessage(botId, msg)).completion
+  registerDecision = (id: string, ticket: string, data: string) => this.engine.reliable.registerDecision(id, ticket, data)
   handleBotProgress = (i: { requestId: string; text: string; stage?: string }) => this.engine.handleBotProgress(i)
   handleBotComplete = (i: { requestId: string; answer: string; type?: 'text'; relayTo?: unknown; relayPrompt?: string }) =>
     this.engine.handleBotComplete(i)

@@ -62,7 +62,7 @@ const topics = (r: Pick<RecordRow, 'chatId' | 'messageId' | 'rootId' | 'threadId
 
 export type TopicSeat = NonNullable<Entry['session']>
 
-interface Preferences { sessions?: Record<string, string>; groups: Record<string, number>; timeouts: Record<string, number> }
+interface Preferences { decisions?: Record<string, string>; sessions?: Record<string, string>; groups: Record<string, number>; timeouts: Record<string, number> }
 
 // The journal is also the quota log. One atomic root flip reserves capacity and
 // fixes the operation identity. History pruning cannot reclaim this capacity.
@@ -102,7 +102,7 @@ export class RelayLedger {
     const groups = new Map<string, RelayControl['groups'][number]>()
     for (const bot of this.store.listBots()) for (const chat of parseAllowedChatIds(bot.allowedChatIds)) {
       const key = keyFor(bot, chat)
-      groups.set(key, { key, label: bot.domain + ' · ' + maskFeishuId(chat) + ' · ' + key.slice(0, 6), rounds: this.prefs.groups[key] ?? 0, topicSessions: !!this.prefs.sessions?.[key] })
+      groups.set(key, { key, label: bot.domain + ' · ' + maskFeishuId(chat) + ' · ' + key.slice(0, 6), rounds: this.prefs.groups[key] ?? 0, topicSessions: !!this.prefs.sessions?.[key], topicDecisions: !!this.prefs.decisions?.[key] })
     }
     const pending = this.pending().map(e => ({
       id: e.id, childId: e.job!.childId, revision: e.revision, unknown: uncertain(e),
@@ -120,8 +120,13 @@ export class RelayLedger {
   async configure(input: Exclude<RelayChange, { retry: string }>) {
     await this.load()
     await this.serial(async () => {
-      const next = { sessions: { ...this.prefs.sessions }, groups: { ...this.prefs.groups }, timeouts: { ...this.prefs.timeouts } }
-      if ('topicSessions' in input) {
+      const next = { decisions: { ...this.prefs.decisions }, sessions: { ...this.prefs.sessions }, groups: { ...this.prefs.groups }, timeouts: { ...this.prefs.timeouts } }
+      if ('topicDecisions' in input) {
+        if (typeof input.topicDecisions !== 'boolean' || !this.snapshot().groups.some(g =>
+          g.key === input.group && (!input.topicDecisions || g.rounds > 0))) throw new Error('请先开启该群可靠交接')
+        if (input.topicDecisions) next.decisions[input.group] ??= randomUUID()
+        else delete next.decisions[input.group]
+      } else if ('topicSessions' in input) {
         if (!this.snapshot().groups.some(g => g.key === input.group) || typeof input.topicSessions !== 'boolean') throw new Error('无效话题设置')
         if (input.topicSessions) next.sessions[input.group] ??= randomUUID()
         else delete next.sessions[input.group]
@@ -129,7 +134,10 @@ export class RelayLedger {
         if (!this.snapshot().groups.some(g => g.key === input.group) || !Number.isInteger(input.rounds) ||
             input.rounds < 0 || input.rounds > RELIABLE_RELAY_MAX) throw new Error('无效群或轮数')
         if (input.rounds) next.groups[input.group] = input.rounds
-        else delete next.groups[input.group]
+        else {
+          delete next.groups[input.group]
+          delete next.decisions[input.group]
+        }
       } else {
         if (!this.store.getBot(input.bot) || !Number.isInteger(input.seconds) || input.seconds < 0 || input.seconds > DAY / 1000) {
           throw new Error('无效机器人或时限')
@@ -140,6 +148,11 @@ export class RelayLedger {
       await this.config.save([next])
       this.prefs = next
     })
+  }
+
+  decisionEpoch(bot: BotProfile, chat: string) {
+    const epoch = this.prefs.decisions?.[keyFor(bot, chat)]
+    return typeof epoch === 'string' && this.limit(bot, chat) ? epoch : undefined
   }
 
   session(bot: BotProfile, chat: string) {

@@ -537,7 +537,8 @@ export class RequestEngine {
         ...(msg.chatType === 'group' && msg.senderType === 'user' && !msg.inferredSender && msg.senderOpenId === ownerState.ownerOpenId &&
           bot.groupReplyMode !== 'owner-dm' && this.reliable.ledger.limit(bot, msg.chatId) && this.env.getSettings().enableGroupRelay !== false
           ? { relayBinding: this.reliable.ledger.binding(bot), relayPath: [bot.appId], relayDepth: 0,
-              ...(bot.enableNeedsYou && decision.targetBot === bot.targetBot ? { decisionSince: bot.needsYouSince } : {}) } : {}),
+              ...(bot.enableNeedsYou && decision.targetBot === bot.targetBot
+                ? { decisionSince: bot.needsYouSince, ...this.reliable.topicDecisions.initial(bot, msg.chatId) } : {}) } : {}),
         createdAt: currentNow, updatedAt: currentNow, deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
       }
     }
@@ -666,6 +667,8 @@ export class RequestEngine {
       !record.topicSession && fastUrl && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && !hasAttachments && isLightweightTextMessage(msg, decision.promptText)))
     )
     const latest = this.env.store.getRequest(requestId) ?? record
+    const registration = latest.decisionSince && !useFastRoute ? await this.reliable.topicDecisions.instruction(latest) : ''
+    if (this.isSettled(requestId)) return { handled: true, reason: 'already_settled', requestId }
     if (latest.topicSession) {
       const current = this.env.store.getBot(bot.id)
       if (!current || !this.reliable.ledger.sessionAuthorized(latest, current) || this.env.getClient(bot.id) !== client) {
@@ -682,6 +685,7 @@ export class RequestEngine {
       settings: this.env.getSettings(),
       env: this.relayLookupEnv()
     })
+    withRelay.text += registration
     const dispatchRes = await this.env.dispatcher.dispatch({
       target_bot: targetBot, chat_type: msg.chatType, sender_name: displaySenderName(record.senderName),
       ...memberPayload(decision.identity),

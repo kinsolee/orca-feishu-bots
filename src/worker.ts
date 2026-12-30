@@ -222,6 +222,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       outboundMessagesEnabled: () => store.listBots().some((bot) => bot.enableOutboundMessages === true),
       handlers: {
         onActive: (i) => manager.handleActive(i),
+        onDecision: (id, ticket, data) => manager.registerDecision(id, ticket, data),
         onProgress: (i) => manager.handleBotProgress(i), onComplete: (i) => manager.handleBotComplete(i),
         onFail: (i) => manager.handleBotFail(i), onNotify: (i) => manager.handleBotNotify(i),
         onContext: (i) => manager.handleBotContext(i), onMessage: (i) => manager.handleBotMessage(i),

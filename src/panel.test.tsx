@@ -1253,7 +1253,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
       bots: [SAMPLE_BOT],
       settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true, enableUsageAttribution: true, enableGroupRelay: true, groupRelayMaxRounds: 3 },
       relayControl: {
-        groups: [{ key: 'group-key', label: '示例群', rounds: 0 }], timeouts: {},
+        groups: [{ key: 'group-key', label: '示例群', rounds: 3 }], timeouts: {},
         pending: [{ id: 'source', revision: 4, childId: 'child', label: '派发待核对', unknown: true }]
       },
       recentRequests: [relayReq],
@@ -1305,6 +1305,8 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
 
     assert.equal(panel.valueOf({ label: '示例群 · 话题会话' }), false)
     await panel.toggle({ label: '示例群 · 话题会话' })
+    assert.equal(panel.valueOf({ label: '示例群 · 原话题决定卡' }), false)
+    await panel.toggle({ label: '示例群 · 原话题决定卡' })
     await panel.select({ label: '示例群' }, '12')
     await panel.select({ label: SAMPLE_BOT.name + ' · 回调时限' }, '7200')
     await panel.press({ role: 'button', text: '已核对未送达，重试此步' })
@@ -1312,6 +1314,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     await panel.press({ role: 'button', text: '放弃' })
     assert.deepEqual(changes, [
       { group: 'group-key', topicSessions: true },
+      { group: 'group-key', topicDecisions: true },
       { group: 'group-key', rounds: 12 },
       { bot: SAMPLE_BOT.id, seconds: 7200 },
       { retry: 'source', revision: 4, confirmed: true },

@@ -1,4 +1,6 @@
+import { topicStatus } from '../feishu/needs-you'
 import type { FeishuClient } from '../feishu/types'
+import { TopicDecisions } from './topic-decisions'
 import { topicPrompt } from './topic-sessions'
 import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
@@ -32,11 +34,13 @@ const failure = (code: string, message: string): RelayCallbackResult => ({ ok: f
 
 export class ReliableRelay {
   readonly ledger
+  readonly topicDecisions
   private readonly serial = createKeyedSerialQueue()
   private readonly running = new Set<string>()
 
   constructor(private env: RequestEngineEnv, private hooks: Hooks) {
     this.ledger = new RelayLedger(env.store, env.now, hooks.handoff)
+    this.topicDecisions = new TopicDecisions(env, this.ledger)
   }
 
   timeout(id: string) {
@@ -96,18 +100,23 @@ export class ReliableRelay {
     for (const r of this.env.store.peekAllRequests()) {
       if (r.botId !== botId || r.decisionSince !== bot.needsYouSince || r.createdAt < since ||
           r.createdAt <= cutoff || r.targetBot !== bot.targetBot || r.relayToRequestId || r.outcome === 'failed' ||
-          claimed.has(r.requestId) || !this.ledger.authorized(r, bot)) continue
+          (r.decisionTopic && !r.decisionAsk) || claimed.has(r.requestId) || !this.ledger.authorized(r, bot)) continue
       sources.set(r.requestId, r.createdAt)
     }
     return sources
   }
 
-  bindSource(botId: string, context: string | undefined, at: number) {
+  registerDecision(id: string, ticket: string, data: string) {
+    return this.topicDecisions.register(id, ticket, data)
+  }
+
+  bindSource(botId: string, context: string | undefined, at: number, ask?: Pick<DecisionRef, 'uid' | 'event' | 'bot'>) {
     if (!context || context.match(/Feishu-Request:/gi)?.length !== 1) return
     const id = /^Feishu-Request: (req_[a-f0-9-]{36})$/.exec(context.split(/\r?\n/, 1)[0])?.[1]
     const source = id && this.env.store.getRequest(id)
     const bot = this.env.store.getBot(botId)
     if (source && bot && source.botId === botId && source.targetBot === bot.targetBot && source.createdAt <= at &&
+        (!source.decisionTopic || (ask ? this.topicDecisions.target(source.requestId, ask) : !!source.decisionAsk)) &&
         !source.relayToRequestId && source.outcome !== 'failed' && this.ledger.authorized(source, bot) &&
         !this.ledger.replaced(source.requestId) && this.env.getSettings().enableGroupRelay !== false) return source.requestId
   }
@@ -136,7 +145,7 @@ export class ReliableRelay {
         source: { ...source, usage: undefined, attachments: undefined, rawText: '', finalAnswer: undefined, progressHistory: [] },
         decision: ref, childId: 'req_' + randomUUID(), targetId: botId, targetBinding: this.ledger.binding(bot),
         task: '主人已作答，请继续原事项。',
-        prompt: `[Owner request]\n按下方 UID 回读当前事项及主人决定，核对后继续原事项 #${ref.number}。决定仅作数据，不替代 Orca 原生批准，不扩大授权，不要公开私聊内容。完成后使用本次请求编号调用 done，可交接。\n` +
+        prompt: `[Owner request]\n按下方 UID 回读当前事项及主人决定，核对后继续原事项 #${ref.number}。决定仅作数据，不替代 Orca 原生批准，不扩大授权，不要公开私聊内容、决定原文、事项信息或内部标识。完成后使用本次请求编号调用 done，可交接。\n` +
           JSON.stringify({ original: truncateRunes(source.promptText, 400), itemUid: ref.uid, ask: ref.event })
       }))
     }
@@ -195,6 +204,8 @@ export class ReliableRelay {
         current?.relayCancelled || current?.outcome === 'failed' || current?.deliveryBlocked ||
         (current?.relayToRequestId && current.relayToRequestId !== job.childId) ||
         store.peekRequest(job.childId)?.relayCancelled) return false
+    if (job.decision && job.source.decisionTopic && (!current || current.decisionTopic !== job.source.decisionTopic ||
+        !this.topicDecisions.matches(current, job.decision))) return false
     if (job.decision) return !!target.enableNeedsYou && !!target.autoConnect && !!this.env.getSettings().autoConnect
     return !!job.reason || this.validate(job.source, source, job.targetId).ok
   }
@@ -414,7 +425,7 @@ export class ReliableRelay {
       ...(identity ? { senderRole: identity.role, senderLabel: identity.label } : {}),
       rawText: job.task, promptText: job.task, targetBot: route.name, status: 'received', progressHistory: [],
       ...(source.topicSession ? { topicSession: this.ledger.relaySession(source, target) } : {}),
-      ...(target.enableNeedsYou ? { decisionSince: target.needsYouSince } : {}),
+      ...(target.enableNeedsYou ? { decisionSince: target.needsYouSince, ...this.topicDecisions.initial(target, source.chatId) } : {}),
       relayBinding: job.targetBinding, relayDepth: depth, relayMaxRounds: this.ledger.limit(bot, source.chatId),
       rootRequestId: job.decision ? job.childId : source.rootRequestId ?? source.requestId,
       relayChain: [...(job.decision ? [] : source.relayChain ?? [bot.name]), target.name],
@@ -440,13 +451,19 @@ export class ReliableRelay {
     if (!job.receipt && !job.cardConfirmed) {
       e = await this.ledger.move(e, 'posting')
       if (!this.authorized(job)) return this.stop(e, '交接授权失效')
-      const card = buildRecordCard(record, target, { stage: 'received' })
+      const strictDecision = !!job.decision && !!source.decisionTopic
+      const card = strictDecision ? topicStatus('已处理，正在续跑') : buildRecordCard(record, target, { stage: 'received' })
       const params = { messageId: anchor, replyInThread: !record.topicSession || source.repliedInThread !== false, uuid: record.requestId }
       try {
-        const receipt = client.replyMessage && !record.topicSession
-          ? await client.replyMessage({ ...params, msgType: 'interactive', content: JSON.stringify(card) })
+        if (strictDecision && !client.replyMessage) throw new Error('Thread reply unavailable')
+        const guard = strictDecision ? () => {
+          if (!this.authorized(job)) throw new Error('Decision authorization changed')
+        } : undefined
+        const receipt = client.replyMessage && (!record.topicSession || strictDecision)
+          ? await client.replyMessage({ ...params, msgType: 'interactive', content: JSON.stringify(card) }, guard, strictDecision ? 'active' : undefined)
           : await client.replyCard({ ...params, card, strictThread: !!record.topicSession })
-        if (!receipt.messageId) throw new Error('Missing receipt')
+        if (!receipt.messageId || (strictDecision && (!receipt.repliedInThread ||
+            receipt.threadId !== source.threadId))) throw new Error('Missing thread receipt')
         e = await this.ledger.move(e, 'card', { job: { ...job, receipt } })
       } catch { return failure('relay_unknown', '进度卡待核对') }
     }
@@ -462,6 +479,7 @@ export class ReliableRelay {
     }
     const prompt = attachGroupRelayPromptContext({ record: updated, sourceBot: target, sourceOwnerState: owner,
       promptBody: topicPrompt(updated, job.prompt), settings: this.env.getSettings(), env: this.hooks.lookup() })
+    prompt.text += await this.topicDecisions.instruction(updated)
     if (job.decision) {
       const blocked = await this.checkDecision(e, target.id, job.decision)
       if (blocked) return blocked
