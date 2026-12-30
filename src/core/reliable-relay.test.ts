@@ -6,7 +6,7 @@ import { MessageNotStarted, type FeishuClient, type FeishuIncomingMessage } from
 import type { QuestionAction } from '../feishu/needs-you'
 import { DEFAULT_GLOBAL_SETTINGS } from '../types'
 import { NeedsYou } from './needs-you'
-import type { Detail } from './needs-you-items'
+import { digest, type Detail } from './needs-you-items'
 import { DAY, JOURNAL, MAX_IDLE_TOPICS, TOPIC_WINDOW } from './relay-ledger'
 import { RequestEngine } from './request-engine'
 import { BridgeStore, STORAGE_VALUE_BYTES, serializedBytes } from './store'
@@ -135,7 +135,18 @@ async function fixture(rounds = 8) {
     detail.item.version++
     detail.item.question = null
   }
-  return { clients, storage, group, settings, calls, urls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm,
+  const answerInOrca = () => {
+    const owner = { kind: 'owner', device: 'device' }
+    const comment = { id: 'e3', kind: 'commented', at: clock, actor: owner,
+      data: { text: '退回', requestId: 'needs-you:e2:1', answers: 'e2', answeredText: '是否继续' } }
+    const move = { id: 'e4', kind: 'status', at: clock, actor: owner,
+      data: { from: 'needs_you', to: 'in_progress', cause: 'answer' } }
+    detail.events.push(comment, move)
+    detail.item.status = 'in_progress'
+    detail.item.version++
+    detail.item.question = null
+  }
+  return { clients, storage, group, settings, calls, urls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm, answerInOrca,
     get store() { return store }, get engine() { return engine }, get questions() { return questions },
     control, incoming, start, done, walk, restart, advance(ms: number) { clock += ms },
     async close() { engine.dispose(); await questions.stop() } }
@@ -368,6 +379,219 @@ describe('Reliable relay', () => {
       assert.ok(f.calls[3].text.includes('不替代 Orca 原生批准'))
       assert.equal((await f.done(id, 'D')).code, 'already_settled')
       assert.equal((await f.done(resume.request_id, 'D')).relay?.relay_depth, 1)
+    } finally { await f.close() }
+  })
+})
+
+describe('Orca owner continuation', () => {
+  async function linked() {
+    const f = await fixture()
+    await f.store.saveBot({ ...f.store.getBot('A')!, groupWebhookUrl: groupHook('A') })
+    const id = await f.start()
+    f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+    await f.questions.poll()
+    assert.equal(f.cards.length, 1)
+    return { f, id }
+  }
+
+  test('direct answer resumes once in the original topic and can hand off', async () => {
+    const { f, id } = await linked()
+    try {
+      f.answerInOrca()
+      await Promise.all([f.questions.poll(), f.questions.poll()])
+      await f.restart()
+      await f.questions.poll()
+      assert.ok(f.rendered.at(-1)?.includes('退回'))
+      assert.equal(f.calls.length, 2)
+      const resume = f.calls[1]
+      assert.deepEqual([resume.chat_type, resume.thread_id, resume.relay?.relay_depth], ['group', 'topic', 0])
+      assert.equal(resume.relay?.root_request_id, resume.request_id)
+      assert.equal(f.urls[1], groupHook('A'))
+      assert.equal((await f.done(id, 'D')).code, 'already_settled')
+      assert.equal((await f.done(resume.request_id, 'D')).relay?.relay_depth, 1)
+    } finally { await f.close() }
+  })
+
+  for (const when of ['before click', 'during submission', 'after ACK', 'after rejection']) {
+    test('Orca wins ' + when, async () => {
+      const { f } = await linked()
+      try {
+        if (when === 'before click') f.answerInOrca()
+        f.behavior.dispatch = async p => {
+          if (p.chat_type === 'p2p') {
+            if (when !== 'after ACK') f.answerInOrca()
+            if (when === 'after rejection') return { accepted: false, statusCode: 400 }
+          }
+          return { accepted: true, statusCode: 200 }
+        }
+        assert.equal(f.click(), 'info')
+        await f.questions.poll()
+        if (when === 'after ACK') {
+          assert.ok(f.rendered.at(-1)?.includes('正在写入'))
+          f.answerInOrca()
+          await f.questions.poll(true)
+        }
+        await f.restart()
+        await f.questions.poll()
+        assert.equal(f.click(), 'error')
+        assert.ok(f.rendered.at(-1)?.includes('退回'))
+        assert.deepEqual(f.calls.map(p => p.chat_type), when === 'before click' ? ['group', 'group'] : ['group', 'p2p', 'group'])
+      } finally { await f.close() }
+    })
+  }
+
+  test('legacy Feishu hash recovers the original request and cannot verify a native answer', async () => {
+    const { f } = await linked()
+    try {
+      assert.equal(f.click(), 'info')
+      await f.questions.poll()
+      f.confirm(f.calls[1])
+      f.behavior.failVerify = true
+      await f.questions.poll()
+      const job = f.engine.reliable.ledger.pending()[0].job!
+      const ref = job.decision!
+      assert.equal(ref.hash, digest(f.detail.events[1].data.text))
+      assert.deepEqual(Object.keys(ref).sort(), ['bot', 'event', 'hash', 'number', 'scope', 'since', 'uid', 'version'])
+      f.behavior.failVerify = false
+      await f.restart()
+      assert.equal(f.calls[2].request_id, job.childId)
+      await f.questions.poll()
+      f.detail.events.splice(1)
+      f.answerInOrca()
+      f.detail.item.version = ref.version
+      assert.equal(await f.questions.verify('A', ref), false)
+      await f.questions.poll()
+      assert.equal(f.calls.length, 3)
+    } finally { await f.close() }
+  })
+
+  test('depth zero still shares the original rolling topic quota', async () => {
+    const { f } = await linked()
+    try {
+      for (let i = 0; i < 40; i++) assert.equal((await f.done(await f.start('V'), 'D')).relay?.ok, true)
+      f.answerInOrca()
+      await f.questions.poll()
+      const resume = f.calls.at(-1)!
+      assert.equal(resume.relay?.relay_depth, 0)
+      assert.equal((await f.done(resume.request_id, 'R')).relay?.code, 'relay_topic_limit')
+    } finally { await f.close() }
+  })
+
+  test('answer while offline survives reconnect, a failed verification and restart', async () => {
+    const { f } = await linked()
+    try {
+      f.offline.add('A')
+      f.answerInOrca()
+      await f.questions.poll()
+      await f.restart()
+      assert.equal(f.calls.length, 1)
+      f.offline.clear()
+      f.behavior.failVerify = true
+      await f.questions.poll()
+      const pending = f.control().pending[0]
+      assert.ok(pending)
+      assert.equal(f.calls.length, 1)
+      f.behavior.failVerify = false
+      await f.restart()
+      await Promise.all([f.questions.poll(), f.engine.reliable.recover()])
+      assert.deepEqual(f.calls.slice(1).map(p => p.request_id), [pending.childId])
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  for (const change of ['none', 'new ask', 'version']) test('waits for the source reply receipt, change: ' + change, async () => {
+    const { f, id } = await linked()
+    try {
+      f.behavior.revoked = f.behavior.failReply = true
+      await f.done(id)
+      f.behavior.revoked = f.behavior.failReply = false
+      f.answerInOrca()
+      await f.questions.poll()
+      assert.ok(f.rendered.at(-1)?.includes('等待来源答复'))
+      if (change !== 'none') f.detail.item.version++
+      if (change === 'new ask') {
+        f.detail.item.status = 'needs_you'
+        f.detail.item.question = { eventId: 'e5', text: '新问题' }
+      }
+      assert.equal(f.calls.length, 1)
+      const row = f.control().pending[0]
+      await f.engine.reliable.change({ retry: id, revision: row.revision, confirmed: true, action: 'delivered' })
+      await f.restart()
+      await f.questions.poll()
+      await f.questions.poll()
+      assert.equal(f.calls.length, change === 'none' ? 2 : 1)
+      if (change === 'none') assert.equal(f.calls[1].relay?.relay_depth, 0)
+    } finally { await f.close() }
+  })
+
+  test('rejects unrelated, superseded or unauthorized answers', async () => {
+    for (const scenario of ['person', 'null person', 'bot', 'wrong ask', 'no move', 'gap', 'person move', 'bot move', 'wrong from',
+      'wrong to', 'wrong cause', 'new ask', 'earlier close', 'status changed', 'shared', 'reassigned', 'cancelled', 'allowlist', 'group off',
+      'bot off', 'same version', 'changed source', 'version during dispatch', 'answer during dispatch']) {
+      const { f } = await linked()
+      try {
+        f.answerInOrca()
+        const { events, item } = f.detail
+        const [ask, answer, move] = events
+        switch (scenario) {
+          case 'person': answer.actor = { kind: 'owner', person: 'other' }; break
+          case 'null person': answer.actor = { kind: 'owner', person: null }; break
+          case 'bot': answer.actor = ask.actor; break
+          case 'wrong ask': answer.data.answers = 'e1'; break
+          case 'no move': events.pop(); break
+          case 'gap': events.splice(2, 0, { ...answer, id: 'e5', data: {} }); break
+          case 'person move': move.actor = { kind: 'owner', person: 'other' }; break
+          case 'bot move': move.actor = ask.actor; break
+          case 'wrong from': move.data.from = 'done'; break
+          case 'wrong to': move.data.to = 'done'; break
+          case 'wrong cause': move.data.cause = 'manual'; break
+          case 'new ask': events.push({ ...ask, id: 'e5' }); break
+          case 'earlier close': events.splice(1, 0, { ...move, id: 'e5', data: { from: 'needs_you', to: 'done' } }); break
+          case 'status changed': events.push({ ...move, id: 'e5', data: { from: 'in_progress', to: 'needs_you' } }, { ...move, id: 'e6' }); break
+          case 'shared': item.people = ['other']; break
+          case 'reassigned': item.owner.botId = 'other'; break
+          case 'cancelled': await f.incoming('A', { text: '@mention /cancel' }); break
+          case 'allowlist': await f.store.saveBot({ ...f.store.getBot('A')!, allowedChatIds: '' }); break
+          case 'group off': await f.engine.reliable.change({ group: f.group, rounds: 0 }); break
+          case 'bot off': await f.store.saveBot({ ...f.store.getBot('A')!, enableNeedsYou: false }); break
+          case 'same version': item.version--; break
+          case 'changed source': ask.data.ask!.context = ''; break
+          case 'version during dispatch': f.behavior.afterPost = () => { item.version++ }; break
+          case 'answer during dispatch': f.behavior.afterPost = () => { answer.data.text = '其他' }; break
+        }
+        await f.questions.poll()
+        await f.questions.poll()
+        assert.equal(f.calls.length, 1, scenario)
+        assert.deepEqual(f.control().pending, [], scenario)
+      } finally { await f.close() }
+    }
+  })
+
+  for (const person of [undefined, null]) test('unlinked answers only update the card, person: ' + person, async () => {
+    const f = await fixture()
+    try {
+      await f.questions.poll()
+      f.answerInOrca()
+      f.detail.events[1].actor = { kind: 'owner', person }
+      await f.questions.poll()
+      assert.ok(f.rendered.at(-1)?.includes('退回'))
+      assert.equal(f.calls.length, 0)
+    } finally { await f.close() }
+  })
+
+  test('only enabled group prompts include the short owner notification guard', async () => {
+    const { f, id } = await linked()
+    try {
+      const p = f.calls[0]
+      const picked = (['chat_type', 'sender_name', 'conversation_key', 'request_id', 'text'] as const)
+        .map(k => 'body.' + k + ': ' + JSON.stringify(p[k])).join('\n')
+      assert.ok(picked.length <= 4000)
+      assert.ok(p.text.includes('Feishu-Request: ' + id))
+      assert.ok(p.text.includes('主人已作答') && p.text.includes('不要在本会话继续') && p.text.includes('插件在原话题续跑'))
+      await f.start('D')
+      await f.engine.reliable.change({ group: f.group, rounds: 0 })
+      await f.start()
+      assert.ok(f.calls.slice(1).every(c => !/Feishu-Request:|主人已作答/.test(c.text)))
     } finally { await f.close() }
   })
 })

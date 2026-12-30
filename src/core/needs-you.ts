@@ -37,6 +37,7 @@ interface Entry {
   scope: string; since: number; uid: string; number: number; bot: string; event: string; version: number
   sourceRequestId?: string
   resumePending?: string
+  resumeProof?: { version: number; hash: string }
   createdAt?: number; submittedAt?: number; patchFailures?: number; nextPatchAt?: number; restore?: boolean
   nonce: string; messageId?: string; commentHash?: string; waiting?: boolean; oversizeNotice?: boolean
 }
@@ -356,6 +357,11 @@ export class NeedsYou {
     await this.save({ ...e, waiting: expired })
   }
 
+  private sourceMatches(b: Binding, e: Entry, detail: Detail) {
+    const ask = detail.events.find(event => event.id === e.event)
+    return !!ask && this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at) === e.sourceRequestId
+  }
+
   async verify(botId: string, ref: DecisionRef) {
     if (this.stopped || this.env.client(botId)?.getStatus().state !== 'connected') throw new Error('Connection unavailable')
     const b = this.binding(botId)
@@ -377,14 +383,24 @@ export class NeedsYou {
       ? resolveOutcome(detail, e.event, e.commentHash) : undefined
     const answer = matched?.answer
     let stopped: string | undefined
-    if (e.sourceRequestId && e.commentHash && !e.restore) {
-      const current = !!matched?.feishuConfirmed && e.since === b.since && item.status === 'in_progress' &&
-        !item.question && item.version > e.version && currentDecision(detail, e.event, e.commentHash)
+    // The committed answer wins even if a Feishu submission is pending or was rejected.
+    const ownerHash = matched?.feishuConfirmed ? undefined : matched?.proof?.hash
+    const hash = e.resumeProof?.hash ?? ownerHash ?? (e.restore ? undefined : e.commentHash)
+    if (e.sourceRequestId && hash) {
+      const current = matched?.proof?.hash === hash && e.since === b.since && item.status === 'in_progress' &&
+        !item.question && item.version > e.version && (!e.resumeProof || item.version === e.resumeProof.version) &&
+        currentDecision(detail, e.event, hash) && this.sourceMatches(b, e, detail)
       const { bot, uid, number, event, scope, since } = e
       const result = await this.env.relay?.decision(b.botId, e.sourceRequestId, {
-        bot, uid, number, event, scope, since, version: item.version, hash: e.commentHash
+        bot, uid, number, event, scope, since, version: item.version, hash
       }, current)
       if (result?.pending) {
+        // Waiting for the source receipt can precede journal creation. Pin the
+        // confirmed version and proof before attempting the card update.
+        if (current && !e.resumeProof) {
+          e = { ...e, resumeProof: { version: item.version, hash } }
+          await this.save(e)
+        }
         if (e.resumePending !== result.pending && await this.patch(b, e, statusCard(e.number, '已选，暂未续跑。' + result.pending))) {
           await this.save({ ...e, resumePending: result.pending })
         }
@@ -392,7 +408,7 @@ export class NeedsYou {
       }
       stopped = result?.stopped
     }
-    if (answer || e.since !== b.since || !this.current(b, e, item)) {
+    if (answer || e.resumeProof || e.since !== b.since || !this.current(b, e, item)) {
       const summary = answer ? '已选 ✓\n' + answer : '卡片已失效'
       if (!await this.patch(b, e, statusCard(e.number, summary + (stopped ? '\n未续跑。' + stopped : '')))) return
       await this.save(e, 'done', matched?.feishuConfirmed === true)
@@ -419,12 +435,9 @@ export class NeedsYou {
     const question = questionOf(detail)
     const answers = readAnswers(question, action)
     if (!answers) return
-    if (e.sourceRequestId) {
-      const ask = detail.events.find(event => event.id === e.event)
-      if (!ask || this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at) !== e.sourceRequestId) {
-        if (await this.patch(b, e, statusCard(e.number, '关联请求已失效'))) await this.save(e, 'done')
-        return
-      }
+    if (e.sourceRequestId && !this.sourceMatches(b, e, detail)) {
+      if (await this.patch(b, e, statusCard(e.number, '关联请求已失效'))) await this.save(e, 'done')
+      return
     }
     const request = decisionRequest(b.target, item, answers, 'req_' + randomUUID(), e.messageId!, !!e.sourceRequestId)
     if (!request) {

@@ -107,6 +107,13 @@ function hasBinary(cmd: string): Promise<boolean> {
   })
 }
 
+test('README explains linked Orca answers and private automation queueing', async () => {
+  const readme = await readFile(join(REPO_ROOT, 'README.md'), 'utf8')
+  const setup = readme.slice(readme.indexOf('### 3. 创建 Bot'), readme.indexOf('### 4. 完成 Owner'))
+  assert.ok(/私聊和决定卡写回共用主 Webhook.*排队.*90 秒.*专用聊天/.test(setup))
+  assert.ok(/Feishu-Request: .*在 Orca 直接作答.*原话题.*done/.test(readme))
+})
+
 describe('Cluster 11: Plugin/Runtime Harness & Typecheck Friction', () => {
   test('11.1 AGENTS.md and CLAUDE.md exist and document runtime, typecheck:ci vs tsconfig.json, and verify workflow', async () => {
     await access(join(REPO_ROOT, 'AGENTS.md'))

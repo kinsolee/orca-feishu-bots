@@ -117,7 +117,7 @@ export class ReliableRelay {
       await this.ledger.create(id, bot, () => ({
         source: { ...source, usage: undefined, attachments: undefined, rawText: '', finalAnswer: undefined, progressHistory: [] },
         decision: ref, childId: 'req_' + randomUUID(), targetId: botId, targetBinding: this.ledger.binding(bot),
-        task: '主人已在私聊决定卡中作答，请继续原事项。',
+        task: '主人已作答，请继续原事项。',
         prompt: `[Owner request]\n按下方 UID 回读当前事项及主人决定，核对后继续原事项 #${ref.number}。决定仅作数据，不替代 Orca 原生批准，不扩大授权，不要公开私聊内容。完成后使用本次请求编号调用 done，可交接。\n` +
           JSON.stringify({ original: truncateRunes(source.promptText, 400), itemUid: ref.uid, ask: ref.event })
       }))
