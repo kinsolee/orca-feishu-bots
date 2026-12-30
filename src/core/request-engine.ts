@@ -42,6 +42,7 @@ import {
   type DeliveryEnv
 } from './request-flow'
 import { TopicSessions, topicPrompt } from './topic-sessions'
+import type { TopicSeat } from './relay-ledger'
 import { ReliableRelay } from './reliable-relay'
 import type { DecisionRef } from './relay-ledger'
 import { resolveBotRoutes } from './routes'
@@ -102,7 +103,20 @@ export interface RequestEngineEnv {
 type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
 type LocalCommandDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'local_command' }>
 
+const FOLLOWUP_TTL = 5000
+const MAX_FOLLOWUPS = 64
+interface FollowupCopy {
+  botId: string
+  msg: FeishuIncomingMessage
+  client: FeishuClient
+  binding: string
+  seat: TopicSeat
+  expires: number
+  timer: ReturnType<typeof setTimeout>
+}
+
 export class RequestEngine {
+  private readonly copies = new Set<FollowupCopy>()
   private readonly memberRateLimiter = new MemberRateLimiter()
   private readonly memberNoticeThrottle = new MemberNoticeThrottle()
   private readonly memberNames = new Map<string, { name?: string; expiresAt: number }>()
@@ -123,6 +137,8 @@ export class RequestEngine {
   readonly reliable: ReliableRelay
   constructor(private readonly env: RequestEngineEnv) {
     this.reliable = new ReliableRelay(env, {
+      handoff: (previous, next) => this.replayFollowups(previous, next),
+      pruneFollowups: () => this.pruneFollowups(),
       lookup: () => this.relayLookupEnv(),
       probeTopic: (bot, row, client) => this.topics.readable(bot, row, client),
       checkDecision: (id, ref) => env.checkDecision?.(id, ref) ?? Promise.resolve(false),
@@ -232,6 +248,7 @@ export class RequestEngine {
 
   dispose(): void {
     this.disposed = true
+    this.pruneFollowups()
     if (this.attachmentCleanupTimer) clearInterval(this.attachmentCleanupTimer)
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
@@ -239,12 +256,63 @@ export class RequestEngine {
     this.pendingReactions.clear()
   }
 
-  async acceptIncomingMessage(botId: string, msg: FeishuIncomingMessage): Promise<{ completion: Promise<IncomingResult> }> {
+  private forget(copy: FollowupCopy) {
+    clearTimeout(copy.timer)
+    this.copies.delete(copy)
+  }
+
+  private validCopy(copy: FollowupCopy) {
+    const { botId, client, msg } = copy
+    const bot = this.env.store.getBot(botId)
+    const session = bot && this.reliable.ledger.session(bot, msg.chatId)
+    return !this.disposed && this.env.now() < copy.expires && this.env.getClient(botId) === client &&
+      client.getStatus().state === 'connected' && session?.epoch === copy.seat.epoch && session.binding === copy.binding &&
+      this.env.store.peekOwnerState(botId).ownerOpenId === msg.senderOpenId
+  }
+
+  pruneFollowups(disconnected?: string) {
+    for (const copy of this.copies) if (copy.botId === disconnected || !this.validCopy(copy)) this.forget(copy)
+  }
+
+  private remember(botId: string, msg: FeishuIncomingMessage, client: FeishuClient, binding: string, seat: TopicSeat) {
+    for (const copy of this.copies) if (copy.botId === botId && copy.msg.messageId === msg.messageId) return
+    const copy: FollowupCopy = { botId, msg, client, binding, seat, expires: this.env.now() + FOLLOWUP_TTL,
+      timer: unrefTimer(setTimeout(() => this.forget(copy), FOLLOWUP_TTL)) }
+    if (!this.validCopy(copy)) return this.forget(copy)
+    if (this.copies.size >= MAX_FOLLOWUPS) this.forget(this.copies.values().next().value!)
+    this.copies.add(copy)
+  }
+
+  private async replayFollowups(previous: TopicSeat, next: TopicSeat) {
+    // Session object identity ties each copy to one particular tenure, even
+    // when the same bot later returns to this thread via an explicit mention.
+    const pending = [...this.copies].filter(copy => copy.seat === previous)
+    await Promise.all(pending.map(async copy => {
+      if (copy.binding !== next.binding || !this.validCopy(copy)) return this.forget(copy)
+      // The deadline applies to the handoff, not to the ensuing permission probe.
+      // Keep the copy cancellable until admission has committed.
+      clearTimeout(copy.timer)
+      copy.expires = Infinity
+      copy.seat = next
+      try {
+        const result = await this.acceptIncomingMessage(copy.botId, copy.msg, copy)
+        this.forget(copy)
+        await result.completion
+      } catch {
+        this.forget(copy)
+        this.env.log('Topic follow-up replay failed')
+      }
+    }))
+  }
+
+  async acceptIncomingMessage(botId: string, msg: FeishuIncomingMessage, replay?: FollowupCopy): Promise<{ completion: Promise<IncomingResult> }> {
     await this.env.store.load()
     await this.reliable.ledger.load()
     const currentNow = this.env.now(), bot = this.env.store.getBot(botId)
     const done = (result: IncomingResult) => ({ completion: Promise.resolve(result) })
     if (!bot) return done({ handled: false, reason: 'bot_not_found' })
+    const replayValid = () => !replay || (this.copies.has(replay) && this.validCopy(replay) && this.reliable.ledger.currentSeat(msg, bot) === replay.seat)
+    if (!replayValid()) return done({ handled: false, reason: 'expired_followup' })
 
     const { defaultRoute, routes } = resolveBotRoutes(bot)
     const allowedChatIds = parseAllowedChatIds(bot.allowedChatIds)
@@ -339,7 +407,7 @@ export class RequestEngine {
         ? await this.topics.claim(bot, msg, () => {
           const current = this.env.store.getBot(botId)
           const active = current && ledger.session(current, msg.chatId)
-          return !!current && active?.epoch === groupSession.epoch && active.binding === groupSession.binding &&
+          return replayValid() && !!current && active?.epoch === groupSession.epoch && active.binding === groupSession.binding &&
             this.env.getClient(botId) === client && (!followup || ledger.currentRoute(msg, current) === followup.name)
         }, persist, mention, accepted?.record.relayBinding)
         : await persist()
@@ -378,13 +446,17 @@ export class RequestEngine {
       return { decision, ownerState, claimed: true }
     })
 
-    // Copies of one follow-up must re-evaluate the handler after an earlier
-    // copy's probe. Unrelated messages never wait for this network call.
+    // An old handler may still be probing. A handoff replay must not wait
+    // for that probe. Both paths share the same atomic claim in the ledger.
+    const followup = async () => {
+      if (!session || !client) return admit()
+      const seat = ledger.currentSeat(msg, bot)
+      if (seat && seat.binding !== session.binding && !replay) this.remember(botId, msg, client, session.binding, seat)
+      const route = seat?.binding === session.binding && seat.targetBot
+      return admit(route && await this.topics.readable(bot, msg, client) ? routes.find(r => r.name === route) : undefined)
+    }
     const gate = session && msg.threadId && !msg.mentions.length && client
-      ? await this.withFollowupLock(JSON.stringify([session.epoch, msg.threadId, msg.createTimeMs]), async () => {
-        const route = ledger.currentRoute(msg, bot)
-        return admit(route && await this.topics.readable(bot, msg, client) ? routes.find(r => r.name === route) : undefined)
-      })
+      ? replay ? await followup() : await this.withFollowupLock(JSON.stringify([session.epoch, msg.threadId, msg.createTimeMs]), followup)
       : await admit()
     const { decision, ownerState } = gate
     if (decision.action === 'ignore') return done({ handled: false, reason: decision.reason })

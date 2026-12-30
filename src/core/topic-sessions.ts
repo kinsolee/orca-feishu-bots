@@ -189,7 +189,7 @@ export class TopicSessions {
         original.senderType === item.senderType && original.senderId === item.senderId && originalBody(original.content)
       let text = withdrawn ? '[消息已撤回]' : replaceMentionKeys(body || describeMessageContent(item.msgType, item.content), item.mentions)
       const answer = answers.get(item.messageId)
-      const unavailable = text === '[卡片]' || /请升级.{0,20}客户端|upgrade (?:your |the )?(?:client|app)/i.test(text)
+      const unavailable = !body && (text === '[卡片]' || /请升级.{0,20}客户端|upgrade (?:your |the )?(?:client|app)/i.test(text))
       if (!withdrawn && liveCard(item) && unavailable) {
         text = answer || '[卡片内容未取到]'
       } else if (!withdrawn && answer && !text.includes(answer)) text += '\n' + answer

@@ -60,19 +60,23 @@ const topics = (r: Pick<RecordRow, 'chatId' | 'messageId' | 'rootId' | 'threadId
   return [digest([group, 'root', r.rootId || r.messageId]), ...(r.threadId ? [digest([group, 'thread', r.threadId])] : [])]
 }
 
+export type TopicSeat = NonNullable<Entry['session']>
+
 interface Preferences { sessions?: Record<string, string>; groups: Record<string, number>; timeouts: Record<string, number> }
 
 // The journal is also the quota log. One atomic root flip reserves capacity and
 // fixes the operation identity. History pruning cannot reclaim this capacity.
 export class RelayLedger {
   private readonly serial = createSerialQueue()
+  private readonly handoffs = new WeakMap<Entry, { previous: TopicSeat; next: TopicSeat }>()
   private entries = new Map<string, Entry>()
   private prefs: Preferences = { groups: {}, timeouts: {} }
   private loaded = false
   private readonly journal
   private readonly config
 
-  constructor(private store: BridgeStore, private now: () => number) {
+  constructor(private store: BridgeStore, private now: () => number,
+    private onHandoff: (previous: TopicSeat, next: TopicSeat) => Promise<void>) {
     this.journal = store.collection(JOURNAL)
     this.config = store.collection('feishu-bots:relay-options:v1')
   }
@@ -157,7 +161,7 @@ export class RelayLedger {
   }
 
   // Only an authenticated thread event can use the root alias. A plain quote is never a follow-up.
-  currentRoute(msg: FeishuIncomingMessage, bot: BotProfile) {
+  currentSeat(msg: FeishuIncomingMessage, bot: BotProfile) {
     if (!msg.threadId || msg.chatType !== 'group') return
     const current = this.session(bot, msg.chatId)
     if (!current) return
@@ -165,7 +169,12 @@ export class RelayLedger {
     const entry = this.get('seat-' + thread) ?? (msg.rootId ? this.get('seat-' + root) : undefined)
     if (!entry || (entry.at <= this.now() - SESSION_TTL && !this.protectedTopics().has(entry.id.slice(5)))) return
     const seat = entry.session
-    if (seat?.epoch === current.epoch && seat.binding === current.binding) return seat.targetBot
+    if (seat?.epoch === current.epoch) return seat
+  }
+
+  currentRoute(msg: FeishuIncomingMessage, bot: BotProfile) {
+    const seat = this.currentSeat(msg, bot)
+    if (seat && seat.binding === this.binding(bot)) return seat.targetBot
   }
 
   private seat(r: RecordRow, mentionedAt?: number): Entry | undefined {
@@ -174,20 +183,32 @@ export class RelayLedger {
         (r.outcome && r.outcome !== 'completed') || r.status === 'failed') return
     const [root, thread] = topics(r, bot)
     const id = 'seat-' + (thread || root)
-    const previous = this.get(id)?.session
-    if (mentionedAt && previous?.epoch === r.topicSession.epoch && (previous.mentionedAt ?? 0) > mentionedAt) return this.get(id)
+    const prior = this.get(id) ?? this.get('seat-' + root)
+    // Only Feishu timestamps are comparable with a later explicit mention.
+    const previous = prior?.session?.epoch === r.topicSession.epoch ? prior.session : undefined
+    if (mentionedAt && (previous?.mentionedAt ?? 0) > mentionedAt) return prior
     return { id, topics: [], revision: 1, stage: 'done', charged: false, at: this.now(),
-      session: { ...r.topicSession, targetBot: r.targetBot, mentionedAt: mentionedAt ?? this.now() } }
+      session: { ...r.topicSession, targetBot: r.targetBot, mentionedAt: mentionedAt ?? previous?.mentionedAt } }
   }
 
   async takeOver(r: RecordRow, mentionedAt?: number) {
     if (!r.topicSession || r.repliedInThread === false) return
-    await this.write(() => {
+    const entry = await this.write(() => {
       const current = this.store.peekRequest(r.requestId)
       const seat = current && this.seat(current, mentionedAt)
       if (!seat) throw new Error('Topic request settled or authorization changed')
       return seat
-    }, r.relayBinding && r.threadId ? r : undefined)
+    }, r)
+    await this.replayHandoff(entry)
+  }
+
+  // Run outside the journal lock and after completion so a buffered /cancel
+  // cannot cancel the very transfer that made its recipient eligible.
+  async replayHandoff(entry: Entry) {
+    const handoff = this.handoffs.get(entry)
+    if (!handoff) return
+    this.handoffs.delete(entry)
+    await this.onHandoff(handoff.previous, handoff.next)
   }
 
   // Serialize against relay acceptance. Validate before claiming, commit both
@@ -384,20 +405,35 @@ export class RelayLedger {
       const next = new Map(this.entries)
       next.set(e.id, e)
       const bot = observed && this.store.getBot(observed.botId)
-      if (observed && bot) {
+      if (observed?.relayBinding && observed.threadId && bot) {
         const alias = this.alias(topics(observed, bot))
         next.set(alias.id, alias)
       }
+      let transfer = observed?.relayParentRequestId ? observed : undefined
+      let handler = transfer && e.session
       // A confirmed relay and its new handler survive the same atomic journal flip.
       if (e.stage === 'accepted' && e.job && !e.job.decision && !e.job.source.relayCancelled) {
         const child = this.store.peekRequest(e.job.childId)
         const seat = child && this.seat(child)
-        if (seat) next.set(seat.id, seat)
+        if (seat) {
+          next.set(seat.id, seat)
+          transfer = child
+          handler = seat.session
+        }
+      }
+      let previous: TopicSeat | undefined
+      const target = transfer && this.store.getBot(transfer.botId)
+      if (transfer && target && handler) {
+        const [root, thread] = topics(transfer, target)
+        previous = (this.get('seat-' + (thread || root)) ?? this.get('seat-' + root))?.session
       }
       this.pruneSessions(next, e.session ? e.id.slice(5) : undefined)
       this.pruneJournal(next)
       await this.journal.save([...next.values()])
       this.entries = next
+      if (previous && handler && previous.epoch === handler.epoch && previous.binding !== handler.binding) {
+        this.handoffs.set(e, { previous, next: handler })
+      }
       return e
     })
   }

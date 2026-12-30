@@ -489,7 +489,10 @@ export class BotManager {
             wasConnected = true
             void this.questions?.poll()
             void this.engine.flushPendingDeliveries(bot.id).catch((err) => this.log(`flushPendingDeliveries(${bot.id}) error: ${errText(err)}`))
-          } else if (status.state !== 'connected') wasConnected = false
+          } else if (status.state !== 'connected') {
+            wasConnected = false
+            this.engine.pruneFollowups(bot.id)
+          }
         },
         this.questions ? action => this.questions!.click(bot.id, client, action) : undefined
       )
@@ -507,6 +510,7 @@ export class BotManager {
   private async disconnectBotInternal(botId: string, emit: boolean): Promise<void> {
     const rt = this.runtimes.get(botId)
     this.runtimes.delete(botId)
+    this.engine.pruneFollowups(botId)
     if (rt) await rt.client.stop().catch(() => undefined)
     if (emit) this.emitSnapshot({ immediate: true })
   }
@@ -556,6 +560,7 @@ export class BotManager {
       await this.store.saveBot(profile)
       if (owner || domainChanged) await this.serializeGuard(profile.id, () => this.store.saveOwnerState(profile.id, owner ?? {}))
 
+      this.engine.pruneFollowups()
       if (existing) {
         const hasSecret = Boolean(await this.refreshSecretPresence(existing.id))
         if (!hasSecret) { needsAppSecret++; await this.disconnectBot(existing.id, false) }
@@ -873,6 +878,7 @@ export class BotManager {
   }
 
   emitSnapshot(options?: { immediate?: boolean }): void {
+    if (options?.immediate) this.engine.pruneFollowups()
     if (!this.onSnapshotChanged || this.disposed) return
     if (options?.immediate) {
       if (this.snapshotTimer) { clearTimeout(this.snapshotTimer); this.snapshotTimer = null }

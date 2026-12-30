@@ -1798,7 +1798,9 @@ describe('Topic session admission and recovery', () => {
         }))
       const text = (await f.engine.handleBotContext({ requestId })).context ?? ''
       assert.ok(text.includes('原卡可见正文') && text.includes('完成') && text.includes('卡片内容未取到'))
-      assert.ok(!text.includes('升级') && !text.includes('user_dsl'))
+      // Only the original 2.0 body survives, even if it resembles a fallback notice.
+      assert.equal(text.split('请升级至最新版本客户端，以查看内容').length - 1, 1)
+      assert.ok(!text.includes('user_dsl'))
     } finally { await f.close() }
   })
 
@@ -2087,6 +2089,181 @@ describe('Topic dispatch boundaries', () => {
       await f.incoming('A', { rootId: 'm-1', mentions: [], text: '/cancel' })
       assert.equal(f.store.getRequest(first)?.outcome, 'failed')
       assert.equal(f.calls.length, 1)
+    } finally { await f.close() }
+  })
+})
+
+describe('Topic follow-ups during handoff', () => {
+  for (const rounds of [0, 8]) {
+    for (const order of ['AR', 'RA']) test(`handoff during the old handler probe, ${order}, rounds ${rounds}`, async () => {
+      const f = await topicFixture(rounds)
+      try {
+        const first = await f.start()
+        f.advance(1)
+        const ask = { ...follow, messageId: 'race' }
+        let unblock!: () => void, started!: () => void
+        const waiting = new Promise<void>(resolve => { started = resolve })
+        const slow = new Promise<void>(resolve => { unblock = resolve })
+        f.clients.get('A')!.recentMessages = async () => { started(); await slow; return [] }
+        const copies = [...order].map(id => f.incoming(id, ask))
+        await waiting
+        await f.done(first, 'R')
+        unblock()
+        await Promise.all(copies)
+        assert.deepEqual(f.calls.map(c => c.target_bot), ['A', 'R', 'R'])
+        const row = f.store.getRequest(f.calls[2].request_id)!
+        assert.equal(row.senderOpenId, 'owner-R')
+        assert.equal(row.messageId, ask.messageId)
+        assert.equal(row.relayDepth ?? 0, 0)
+      } finally { await f.close() }
+    })
+
+    test(`two early target copies survive handoff before the old copies arrive, rounds ${rounds}`, async () => {
+      const f = await topicFixture(rounds)
+      try {
+        const first = await f.start()
+        const asks = [1, 2].map(i => ({ ...follow, createTimeMs: timestamp + i, messageId: 'early-' + i }))
+        for (const ask of asks) await f.incoming('R', ask)
+        f.advance(3000)
+        await f.done(first, 'R')
+        f.advance(6000)
+        for (const ask of asks) await f.incoming('A', { ...ask, messageId: 'other-' + ask.messageId })
+        assert.equal(f.calls.length, 4)
+        for (const ask of asks) await f.incoming('R', ask)
+        assert.deepEqual(f.calls.slice(2).map(c => [c.target_bot, c.message_id]), [['R', 'early-1'], ['R', 'early-2']])
+      } finally { await f.close() }
+    })
+
+    test(`already accepted copies never transfer on handoff, rounds ${rounds}`, async () => {
+      const f = await topicFixture(rounds)
+      try {
+        const first = await f.start()
+        f.advance(1)
+        await f.incoming('R', follow)
+        await f.start('A', follow)
+        await f.done(first, 'R')
+        assert.deepEqual(f.calls.map(c => c.target_bot), ['A', 'A', 'R'])
+      } finally { await f.close() }
+    })
+
+    test(`failed handoff cannot dispatch a waiting copy, rounds ${rounds}`, async () => {
+      const f = await topicFixture(rounds)
+      try {
+        const first = await f.start()
+        f.advance(1)
+        await f.incoming('R', follow)
+        f.behavior.dispatch = async () => ({ accepted: false, statusCode: 400 })
+        await f.done(first, 'R')
+        assert.equal(f.calls.length, 2)
+        f.behavior.dispatch = async () => ({ accepted: true, statusCode: 200 })
+        await f.start('A', follow)
+      } finally { await f.close() }
+    })
+
+    test(`owner reclaims a handoff despite a fast local clock, rounds ${rounds}`, async () => {
+      const f = await topicFixture(rounds)
+      try {
+        const first = await f.start()
+        f.advance(5000)
+        await f.done(first, 'R')
+        await f.start('A', { createTimeMs: timestamp + 1 })
+        await f.start('A', { ...follow, createTimeMs: timestamp + 2 })
+        assert.deepEqual(f.calls.map(c => c.target_bot), ['A', 'R', 'A', 'A'])
+      } finally { await f.close() }
+    })
+  }
+
+  test('only a handoff can release a copy, never an explicit owner mention or an expired entry', async () => {
+    const f = await topicFixture()
+    try {
+      await f.start()
+      f.advance(1)
+      await f.incoming('R', follow)
+      f.advance(1)
+      const next = await f.start('R')
+      f.advance(1)
+      await f.incoming('A', follow)
+      f.advance(6000)
+      await f.done(next, 'A')
+      assert.deepEqual(f.calls.map(c => c.target_bot), ['A', 'R', 'A'])
+    } finally { await f.close() }
+  })
+
+  test('original card advice about a client upgrade remains visible without a local answer', async () => {
+    const f = await topicFixture()
+    try {
+      const requestId = await f.start()
+      f.clients.get('A')!.recentMessages = async (_thread, _isThread, limit, _signal, _order, original) =>
+        limit === 1 ? [] : [{ messageId: 'advice', chatId: 'group', threadId: 'topic', senderType: 'app',
+          senderId: 'app-R', msgType: 'interactive', createTimeMs: 2, content: JSON.stringify(original
+            ? { schema: '2.0', body: { elements: [{ tag: 'markdown', content: '请升级到 3.2 客户端，再打开文件' }] } }
+            : {}) }]
+      const text = (await f.engine.handleBotContext({ requestId })).context ?? ''
+      assert.ok(text.includes('请升级到 3.2 客户端，再打开文件'))
+    } finally { await f.close() }
+  })
+})
+
+describe('Buffered follow-up lifecycle', () => {
+  test('bounded, application-specific copies are discarded on disconnect, revocation, disable and shutdown', async () => {
+    const f = await topicFixture()
+    try {
+      await f.start()
+      f.advance(1)
+      const copies = f.engine['copies']
+      for (let i = 0; i < 66; i++) await f.incoming('R', { ...follow, messageId: 'pending-' + i, createTimeMs: timestamp + i + 1 })
+      assert.equal(copies.size, 64)
+      assert.equal([...copies][0].msg.messageId, 'pending-2')
+      f.engine.pruneFollowups('R')
+      assert.equal(copies.size, 0)
+      await f.incoming('R', follow)
+      await f.store.saveOwnerState('R', {})
+      f.engine.pruneFollowups()
+      assert.equal(copies.size, 0)
+      await f.incoming('V', follow)
+      await f.engine.reliable.change({ group: f.group, topicSessions: false })
+      assert.equal(copies.size, 0)
+      await f.engine.reliable.change({ group: f.group, topicSessions: true })
+      await f.start()
+      await f.incoming('V', follow)
+      assert.equal(copies.size, 1)
+      f.engine.dispose()
+      assert.equal(copies.size, 0)
+    } finally { await f.close() }
+  })
+
+  for (const change of ['owner', 'group', 'connection', 'shutdown', 'expiry']) test('recheck during replay probe: ' + change, async () => {
+    const f = await topicFixture()
+    try {
+      const first = await f.start()
+      f.advance(1)
+      await f.incoming('R', follow)
+      let probes = 0
+      f.clients.get('R')!.recentMessages = async () => {
+        if (++probes === 2) {
+          if (change === 'owner') await f.store.saveOwnerState('R', {})
+          if (change === 'group') await f.store.saveBot({ ...f.store.getBot('R')!, allowedChatIds: '' })
+          if (change === 'connection') f.engine.pruneFollowups('R')
+          if (change === 'shutdown') f.engine.dispose()
+          if (change === 'expiry') f.advance(6000)
+        }
+        return []
+      }
+      await f.done(first, 'R')
+      assert.equal(probes, 2)
+      assert.equal(f.calls.length, change === 'expiry' ? 3 : 2)
+    } finally { await f.close() }
+  })
+
+  test('a buffered cancel runs locally after the reliable handoff has finished', async () => {
+    const f = await topicFixture()
+    try {
+      const first = await f.start()
+      f.advance(1)
+      await f.incoming('R', { ...follow, text: '/cancel' })
+      assert.ok((await f.done(first, 'R')).relay?.ok)
+      assert.equal(f.calls.length, 2)
+      assert.equal(f.store.getRequest(f.calls[1].request_id)?.outcome, 'failed')
     } finally { await f.close() }
   })
 })

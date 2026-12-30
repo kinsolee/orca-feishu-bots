@@ -10,7 +10,7 @@ import { attachGroupRelayPromptContext, buildRelayHandoffPrompt, validateGroupRe
 import { buildConversationKey } from './guard'
 import { memberPayload, neutralizeMemberText, resolveMemberIdentity, senderHeader } from './member-access'
 import { digest } from './needs-you-items'
-import { MAX_PATCH_ROUNDS, RelayLedger, uncertain, type Entry, type Job, type DecisionRef } from './relay-ledger'
+import { MAX_PATCH_ROUNDS, RelayLedger, type TopicSeat, uncertain, type Entry, type Job, type DecisionRef } from './relay-ledger'
 import type { RequestEngineEnv } from './request-engine'
 import { alreadySettledOutcome, buildRecordCard } from './request-flow'
 import { resolveBotRoutes } from './routes'
@@ -18,6 +18,8 @@ import { displaySenderName } from './snapshot'
 import { createKeyedSerialQueue } from './utils'
 
 interface Hooks {
+  handoff(previous: TopicSeat, next: TopicSeat): Promise<void>
+  pruneFollowups(): void
   lookup(): RelayBotLookupEnv
   probeTopic(bot: BotProfile, row: Row, client: FeishuClient): Promise<boolean>
   answer(source: Row, mode?: 'new' | 'delivered', relay?: RelayDelivery): Promise<CallbackOutcome>
@@ -34,7 +36,7 @@ export class ReliableRelay {
   private readonly running = new Set<string>()
 
   constructor(private env: RequestEngineEnv, private hooks: Hooks) {
-    this.ledger = new RelayLedger(env.store, env.now)
+    this.ledger = new RelayLedger(env.store, env.now, hooks.handoff)
   }
 
   timeout(id: string) {
@@ -150,6 +152,7 @@ export class ReliableRelay {
   async change(input: RelayChange) {
     if ('retry' in input) await this.run(input.retry, input)
     else await this.ledger.configure(input)
+    if ('topicSessions' in input && !input.topicSessions) this.hooks.pruneFollowups()
     this.env.emitSnapshot()
   }
 
@@ -495,6 +498,7 @@ export class ReliableRelay {
     const child = this.env.store.getRequest(id)
     if (child && !child.outcome && child.status !== 'dispatched') await this.hooks.dispatched(child)
     await this.ledger.move(e, 'done')
+    await this.ledger.replayHandoff(e)
     return { ok: true, request_id: id, target_bot: child?.targetBot, relay_depth: child?.relayDepth,
       max_rounds: child?.relayMaxRounds, root_request_id: child?.rootRequestId, relay_chain: child?.relayChain }
   }
