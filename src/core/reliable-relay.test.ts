@@ -5,7 +5,7 @@ import { FeishuOpenApiClient } from '../feishu/openapi'
 import { MessageNotStarted, type FeishuClient, type FeishuIncomingMessage } from '../feishu/types'
 import type { QuestionAction } from '../feishu/needs-you'
 import { DEFAULT_GLOBAL_SETTINGS } from '../types'
-import { NeedsYou } from './needs-you'
+import { CARD_KEY, NeedsYou } from './needs-you'
 import { digest, type Detail, type ItemReader } from './needs-you-items'
 import { DAY, JOURNAL, MAX_IDLE_TOPICS, TOPIC_WINDOW } from './relay-ledger'
 import { RequestEngine } from './request-engine'
@@ -422,6 +422,32 @@ describe('B1 linked answers without a usable card', () => {
     } finally { await f.close() }
   })
 
+  for (const mode of ['legacy', 'different epoch', 'current']) test('unknown receipt after 20 days: ' + mode, async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      if (mode !== 'current') {
+        // Pairing at 2 must not substitute for the actual opt-in epoch (1).
+        const decisionSince = mode === 'legacy' ? undefined : 2
+        await f.store.updateRequest(id, r => ({ ...r, decisionSince }), { flush: true })
+      }
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      let attempts = 0
+      f.clients.get('A')!.sendCard = async () => { attempts++; throw new Error('timeout') }
+      await f.questions.poll()
+      assert.equal(attempts, 1)
+      f.answerInOrca()
+      f.advance(20 * DAY)
+      for (let i = 0; i < 2; i++) {
+        await f.restart()
+        await f.questions.poll()
+        assert.equal(f.calls.length, mode === 'current' ? 2 : 1)
+        assert.equal(attempts, 1)
+        assert.equal(f.patches.length, 0)
+      }
+    } finally { await f.close() }
+  })
+
   test('list and activity pages resume across restarts without a second card', async () => {
     const f = await fixture()
     try {
@@ -653,9 +679,27 @@ describe('Orca owner continuation', () => {
     })
   }
 
-  test('legacy Feishu hash recovers the original request and cannot verify a native answer', async () => {
-    const { f } = await linked()
+  for (const winner of ['Feishu', 'Orca']) test('legacy submission without a receipt: ' + winner + ' wins', async () => {
+    const { f, id } = await linked()
     try {
+      await f.store.updateRequest(id, r => ({ ...r, decisionSince: undefined }), { flush: true })
+      assert.equal(f.click(), 'info')
+      await f.questions.poll()
+      const [saved] = f.storage.data.get(CARD_KEY) as { messageId?: string; commentHash?: string }[]
+      assert.ok(saved.commentHash)
+      delete saved.messageId
+      if (winner === 'Feishu') f.confirm(f.calls[1])
+      else f.answerInOrca()
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual(f.calls.map(c => c.chat_type), winner === 'Feishu' ? ['group', 'p2p', 'group'] : ['group', 'p2p'])
+    } finally { await f.close() }
+  })
+
+  test('legacy Feishu hash recovers the original request and cannot verify a native answer', async () => {
+    const { f, id } = await linked()
+    try {
+      await f.store.updateRequest(id, r => ({ ...r, decisionSince: undefined }), { flush: true })
       assert.equal(f.click(), 'info')
       await f.questions.poll()
       f.confirm(f.calls[1])

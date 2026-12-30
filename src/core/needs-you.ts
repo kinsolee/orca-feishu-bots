@@ -436,7 +436,12 @@ export class NeedsYou {
     const ownerHash = matched?.feishuConfirmed ? undefined : matched?.proof?.hash
     const hash = e.resumeProof?.hash ?? ownerHash ?? (e.restore ? undefined : e.commentHash)
     if (e.sourceRequestId && hash) {
-      const current = matched?.proof?.hash === hash && e.since === b.since && item.status === 'in_progress' &&
+      // A pre-send reservation can outlive an upgrade. Without a receipt,
+      // native answers need the same opt-in epoch as newly discovered items.
+      const epoch = this.env.store.peekRequest(e.sourceRequestId)?.decisionSince
+      const eligible = !!e.messageId || matched?.feishuConfirmed ||
+        (positive(epoch) && epoch === this.env.store.getBot(b.botId)?.needsYouSince)
+      const current = eligible && matched?.proof?.hash === hash && e.since === b.since && item.status === 'in_progress' &&
         !item.question && (e.resumeProof ? item.version === e.resumeProof.version : item.version > e.version) &&
         currentDecision(detail, e.event, hash) && this.sourceMatches(b, e, detail)
       const { bot, uid, number, event, scope, since } = e
