@@ -400,6 +400,8 @@ export interface BridgeRequestRecord {
   relayPath?: string[]
   topicSession?: { epoch: string; binding: string }
   relayBinding?: string
+  // Only requests created with decision discovery enabled may initiate a cardless lookup.
+  decisionSince?: number
   relayCancelled?: boolean
   relayDepth?: number
   relayMaxRounds?: number

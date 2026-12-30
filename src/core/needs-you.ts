@@ -4,6 +4,7 @@ import { jsonByteLength, MAX_CARD_BYTES } from '../feishu/cards'
 import { questionCard, readAnswers, statusCard, type Question, type QuestionAction, type QuestionHandler } from '../feishu/needs-you'
 import type { FeishuClient } from '../feishu/types'
 import { currentDecision, decisionRequest, digest, questionOf, resolveOutcome, validId, type Detail, type Item, type ItemReader } from './needs-you-items'
+import { AnsweredItems } from './answered-items'
 import type { DecisionRef } from './relay-ledger'
 import type { ReliableRelay } from './reliable-relay'
 import { resolveBotRoutes } from './routes'
@@ -24,7 +25,7 @@ export interface QuestionOptions {
   dispatcher: BotDispatcher
 }
 interface Environment extends QuestionOptions {
-  relay?: Pick<ReliableRelay, 'bindSource' | 'decision'>
+  relay?: Pick<ReliableRelay, 'bindSource' | 'decision' | 'discoverySources'>
   store: BridgeStore
   client(id: string): FeishuClient | undefined
   log(message: string): void
@@ -37,6 +38,7 @@ interface Entry {
   scope: string; since: number; uid: string; number: number; bot: string; event: string; version: number
   sourceRequestId?: string
   resumePending?: string
+  resumeProof?: { version: number; hash: string }
   createdAt?: number; submittedAt?: number; patchFailures?: number; nextPatchAt?: number; restore?: boolean
   nonce: string; messageId?: string; commentHash?: string; waiting?: boolean; oversizeNotice?: boolean
 }
@@ -52,6 +54,7 @@ const refused = { type: 'error', content: '无法使用这张卡片，请在 Orc
 export class NeedsYou {
   private readonly serial = createSerialQueue()
   private readonly cards: BoundedCollection
+  private readonly answered: AnsweredItems
   private readonly pending = new Map<string, Entry>()
   private readonly done = new Map<string, DoneRecord>()
   private readonly now: () => number
@@ -64,6 +67,7 @@ export class NeedsYou {
 
   constructor(private env: Environment) {
     this.now = env.now ?? Date.now
+    this.answered = new AnsweredItems(env.reader, env.storage)
     this.cards = new BoundedCollection(env.storage, CARD_KEY)
   }
 
@@ -189,16 +193,59 @@ export class NeedsYou {
           })
           for (const e of [...this.pending.values()]) {
             if (confirmOnly && (!e.commentHash || e.waiting)) continue
-            if (e.scope !== b.scope || !e.messageId) continue
+            if (e.scope !== b.scope || (!e.messageId && !e.sourceRequestId)) continue
             this.check(b)
             await this.serial(async () => {
               if (this.pending.get(key(e)) === e) await this.reconcile(b, e)
             }).catch(() => this.env.log('Needs you: reconciliation deferred'))
           }
-          if (!confirmOnly) await this.scan(b)
+          if (!confirmOnly) {
+            await this.scan(b).catch(() => this.env.log('Needs you: question scan deferred'))
+            await this.scanAnswered(b)
+          }
         } catch { this.env.log('Needs you: scan deferred') }
       }
     } finally { this.scanning = false }
+  }
+
+  private async scanAnswered(b: Binding) {
+    const relay = this.env.relay
+    if (!relay) return
+    const sources = await relay.discoverySources(b.botId, b.since, this.now() - RETENTION)
+    if (!sources.size) return
+    const earliest = Math.min(...sources.values())
+    const sourceOf = (ask: Detail['events'][number]) => {
+      if (!positive(ask.at) || ask.at <= b.since || ask.at < earliest || ask.at > this.now()) return
+      const id = relay.bindSource(b.botId, ask.data.ask?.context, ask.at)
+      return id && sources.has(id) ? id : undefined
+    }
+    await this.answered.scan({
+      botId: b.botId, scope: b.scope, since: b.since, target: b.target, earliest, sourceSet: digest([...sources.keys()]),
+      check: () => this.check(b), linked: ask => !!sourceOf(ask),
+      deferred: () => this.env.log('Needs you: answer scan deferred'),
+      inspect: (row, event, page) => this.serial(async () => {
+        const { uid, number, bot, version } = row
+        const entry: Entry = { scope: b.scope, since: b.since, uid, number, bot, version, event, nonce: randomUUID() }
+        if (this.pending.has(key(entry)) || this.done.has(key(entry))) return
+        // For paged activity, re-read from the actual ask. A cursor is only a hint.
+        const detail = page ?? await this.detail(b, entry)
+        const { item } = detail
+        const ask = detail.events.find(e => e.id === event)
+        const source = ask && sourceOf(ask)
+        if (!source || item.version !== version || item.status !== 'in_progress' || item.question ||
+            item.people?.length || item.owner.botId !== bot || item.owner.name !== b.target) return
+        const proof = resolveOutcome(detail, event)?.proof
+        if (!proof || !currentDecision(detail, event, proof.hash)) return
+        this.check(b)
+        // No pre-answer card version exists. Pin the observed committed version
+        // and require it again on readback, including after a crash.
+        entry.sourceRequestId = source
+        entry.resumeProof = { version, hash: proof.hash }
+        entry.createdAt = this.now()
+        await this.save(entry)
+        await this.reconcile(b, entry)
+      })
+    })
   }
 
   private async scan(b: Binding) {
@@ -304,6 +351,8 @@ export class NeedsYou {
 
   private async patch(b: Binding, e: Entry, card: Record<string, unknown>, notice?: 'oversize') {
     this.check(b)
+    // A missing receipt or exhausted PATCH budget only disables card updates.
+    if (!e.messageId || (e.resumeProof && (e.patchFailures ?? 0) > PATCH_DELAYS_MS.length)) return true
     // Readback can run every five seconds. Only actual PATCH attempts consume the retry budget.
     if (e.nextPatchAt && this.now() < e.nextPatchAt) return false
     // Keep the message cooldown but never charge notice failures to another update.
@@ -331,7 +380,8 @@ export class NeedsYou {
         this.receiptDirty = true
         await this.persist()
       } else if (delay === undefined) {
-        await this.save(e, 'done')
+        if (e.resumeProof) await this.save({ ...e, patchFailures })
+        else await this.save(e, 'done')
         this.env.log('Needs you: card update retry limit reached')
       } else await this.save({ ...e, patchFailures, nextPatchAt: this.now() + delay })
       throw error
@@ -356,6 +406,11 @@ export class NeedsYou {
     await this.save({ ...e, waiting: expired })
   }
 
+  private sourceMatches(b: Binding, e: Entry, detail: Detail) {
+    const ask = detail.events.find(event => event.id === e.event)
+    return !!ask && this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at) === e.sourceRequestId
+  }
+
   async verify(botId: string, ref: DecisionRef) {
     if (this.stopped || this.env.client(botId)?.getStatus().state !== 'connected') throw new Error('Connection unavailable')
     const b = this.binding(botId)
@@ -369,7 +424,7 @@ export class NeedsYou {
 
   private async reconcile(b: Binding, e: Entry, action?: QuestionAction) {
     const detail = await this.detail(b, e).catch(async error => {
-      if (e.commentHash && !e.restore) await this.showProgress(b, e)
+      if (e.commentHash && !e.restore && !e.resumeProof) await this.showProgress(b, e)
       throw error
     })
     const { item } = detail
@@ -377,14 +432,29 @@ export class NeedsYou {
       ? resolveOutcome(detail, e.event, e.commentHash) : undefined
     const answer = matched?.answer
     let stopped: string | undefined
-    if (e.sourceRequestId && e.commentHash && !e.restore) {
-      const current = !!matched?.feishuConfirmed && e.since === b.since && item.status === 'in_progress' &&
-        !item.question && item.version > e.version && currentDecision(detail, e.event, e.commentHash)
+    // The committed answer wins even if a Feishu submission is pending or was rejected.
+    const ownerHash = matched?.feishuConfirmed ? undefined : matched?.proof?.hash
+    const hash = e.resumeProof?.hash ?? ownerHash ?? (e.restore ? undefined : e.commentHash)
+    if (e.sourceRequestId && hash) {
+      // A pre-send reservation can outlive an upgrade. Without a receipt,
+      // native answers need the same opt-in epoch as newly discovered items.
+      const epoch = this.env.store.peekRequest(e.sourceRequestId)?.decisionSince
+      const eligible = !!e.messageId || matched?.feishuConfirmed ||
+        (positive(epoch) && epoch === this.env.store.getBot(b.botId)?.needsYouSince)
+      const current = eligible && matched?.proof?.hash === hash && e.since === b.since && item.status === 'in_progress' &&
+        !item.question && (e.resumeProof ? item.version === e.resumeProof.version : item.version > e.version) &&
+        currentDecision(detail, e.event, hash) && this.sourceMatches(b, e, detail)
       const { bot, uid, number, event, scope, since } = e
       const result = await this.env.relay?.decision(b.botId, e.sourceRequestId, {
-        bot, uid, number, event, scope, since, version: item.version, hash: e.commentHash
+        bot, uid, number, event, scope, since, version: item.version, hash
       }, current)
       if (result?.pending) {
+        // Waiting for the source receipt can precede journal creation. Pin the
+        // confirmed version and proof before attempting the card update.
+        if (current && !e.resumeProof) {
+          e = { ...e, resumeProof: { version: item.version, hash } }
+          await this.save(e)
+        }
         if (e.resumePending !== result.pending && await this.patch(b, e, statusCard(e.number, '已选，暂未续跑。' + result.pending))) {
           await this.save({ ...e, resumePending: result.pending })
         }
@@ -392,7 +462,7 @@ export class NeedsYou {
       }
       stopped = result?.stopped
     }
-    if (answer || e.since !== b.since || !this.current(b, e, item)) {
+    if (answer || e.resumeProof || e.since !== b.since || !this.current(b, e, item)) {
       const summary = answer ? '已选 ✓\n' + answer : '卡片已失效'
       if (!await this.patch(b, e, statusCard(e.number, summary + (stopped ? '\n未续跑。' + stopped : '')))) return
       await this.save(e, 'done', matched?.feishuConfirmed === true)
@@ -419,12 +489,9 @@ export class NeedsYou {
     const question = questionOf(detail)
     const answers = readAnswers(question, action)
     if (!answers) return
-    if (e.sourceRequestId) {
-      const ask = detail.events.find(event => event.id === e.event)
-      if (!ask || this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at) !== e.sourceRequestId) {
-        if (await this.patch(b, e, statusCard(e.number, '关联请求已失效'))) await this.save(e, 'done')
-        return
-      }
+    if (e.sourceRequestId && !this.sourceMatches(b, e, detail)) {
+      if (await this.patch(b, e, statusCard(e.number, '关联请求已失效'))) await this.save(e, 'done')
+      return
     }
     const request = decisionRequest(b.target, item, answers, 'req_' + randomUUID(), e.messageId!, !!e.sourceRequestId)
     if (!request) {
@@ -461,7 +528,7 @@ export class NeedsYou {
     if (choice !== undefined && (typeof choice !== 'number' || !Number.isSafeInteger(choice) || choice < 0)) return refused
     const e = [...this.pending.values()].find(entry => entry.scope === b.scope && entry.since === b.since &&
       entry.messageId === action.messageId && nonceFor(entry)(choice) === action.nonce)
-    if (!e?.messageId || e.commentHash || this.busy.has(e.nonce)) return refused
+    if (!e?.messageId || e.commentHash || e.resumeProof || this.busy.has(e.nonce)) return refused
     const ticket = Symbol()
     this.busy.set(e.nonce, ticket)
     void this.serial(async () => {

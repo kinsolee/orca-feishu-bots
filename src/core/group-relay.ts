@@ -403,7 +403,7 @@ export function attachGroupRelayPromptContext(params: {
 
   if (policy && canRelay) header += ' 离线目标会排队等待重连。确需交给已达上限的目标时仍可传 to，插件会拒绝并提醒主人。'
   if (policy?.authorized && sourceBot.enableNeedsYou && record.targetBot === sourceBot.targetBot) {
-    header += `\n如需主人决定，请将 Feishu-Request: ${record.requestId} 单独放在本次事项 ask 的 context 第一行，等待插件回读后另发正式请求。该决定不替代 Orca 原生批准。`
+    header += `\n需主人决定时，将 Feishu-Request: ${record.requestId} 单独放在事项 ask 的 context 第一行，等插件另发正式请求。若 Orca 通知「主人已作答」，不要在本会话继续，由插件在原话题续跑。决定不替代 Orca 原生批准。`
   }
   // Dynamic relay metadata (round, request id) goes last so the prompt prefix stays cache-stable.
   return { text: `${promptBody}\n\n${header}`, relay }

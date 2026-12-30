@@ -376,6 +376,16 @@ export class RelayLedger {
 
   get(id: string) { return this.entries.get(id) }
   replaced(id: string) { return [...this.entries.values()].some(e => e.replaces === id) }
+  // Batch the same conflict check for discovery without scanning the
+  // journal once per retained request. Reply-only jobs can still resume.
+  claimedSources() {
+    const claimed = new Set<string>()
+    for (const e of this.entries.values()) {
+      if (e.replaces) claimed.add(e.replaces)
+      if (e.job && !e.job.replyOnly) claimed.add(e.id)
+    }
+    return claimed
+  }
   decisionConflict(id: string) {
     if (this.replaced(id)) return 'claimed'
     const pending = this.get(id)?.job

@@ -22,11 +22,12 @@ interface ItemEvent {
   at: number
   kind: string
   actor: { kind: string; botId?: string; person?: unknown }
-  data: { answers?: string; text?: string; ask?: { context?: string }; from?: string; to?: string }
+  data: { answers?: string; text?: string; ask?: { context?: string }; from?: string; to?: string; cause?: string }
 }
 export interface Detail { item: Item; events: ItemEvent[]; nextCursor?: string }
+export const DISCOVERY_PAGE = 3
 export interface ItemReader {
-  list(bot: string, cursor?: string): Promise<{ items: Item[]; botId: string; nextCursor?: string }>
+  list(bot: string, cursor?: string, status?: 'in-progress'): Promise<{ items: Item[]; botId: string; nextCursor?: string }>
   show(number: number, after?: string): Promise<Detail>
 }
 
@@ -49,7 +50,8 @@ export function localItems(command = process.env.ORCA_CLI_COMMAND || defaultComm
     })
   }
   return {
-    list: (bot, cursor) => cli('list', '--bot', bot, '--status', 'needs-you', ...(cursor ? ['--cursor', cursor] : [])),
+    list: (bot, cursor, status) => cli('list', '--bot', bot, '--status', status ?? 'needs-you',
+      ...(status ? ['--limit', String(DISCOVERY_PAGE)] : []), ...(cursor ? ['--cursor', cursor] : [])),
     show: (number, after) => cli('show', String(number), ...(after ? ['--after', after] : []))
   }
 }
@@ -130,36 +132,59 @@ export function decisionRequest(target: string, item: Item, answers: string[], r
   return { payload, commentHash: digest(comment) }
 }
 
-export interface SettledOutcome { answer: string; feishuConfirmed: boolean }
+export interface SettledOutcome {
+  answer: string
+  feishuConfirmed: boolean
+  // A card may display an owner reply without enough evidence to resume.
+  proof?: { hash: string; moveIndex: number }
+}
 
-// Only an answer tied to this ask or our exact committed comment followed by
-// its status transition is evidence. Other comments may contain unrelated data.
+const isOwner = (actor: ItemEvent['actor']) => actor.kind === 'owner' && actor.person === undefined
+
 export function resolveOutcome(detail: Detail, eventId: string, commentHash?: string): SettledOutcome | undefined {
+  let displayOnly: SettledOutcome | undefined
   for (const [i, event] of detail.events.entries()) {
     if (event.kind !== 'commented') continue
     const text = event.data.text
-    if (event.actor.kind === 'owner' && !event.actor.person && event.data.answers === eventId) {
-      return { answer: text || '已在 Orca 处理', feishuConfirmed: false }
-    }
     const move = detail.events[i + 1]
+    const transitioned = move?.kind === 'status' && move.data.from === 'needs_you' && move.data.to === 'in_progress'
+    // Keep the legacy display rule, but require an absent person field to resume.
+    if (event.actor.kind === 'owner' && !event.actor.person && event.data.answers === eventId) {
+      const reply = { answer: text || '已在 Orca 处理', feishuConfirmed: false }
+      if (isOwner(event.actor) && transitioned && isOwner(move.actor) &&
+          (move.data.cause === undefined || move.data.cause === 'answer') &&
+          nonblank(text) && validId(event.id) && validId(move.id)) {
+        // Keep the existing journal shape. A native answer cannot match a Feishu comment hash.
+        const context = detail.events.find(e => e.id === eventId)?.data.ask?.context
+        const hash = 'orca:' + digest([eventId, context, event.id, text, move.id])
+        return { ...reply, proof: { hash, moveIndex: i + 1 } }
+      }
+      displayOnly ??= reply
+    }
     if (commentHash && text && digest(normalize(text)) === commentHash && event.actor.kind === 'bot' &&
-        event.actor.botId === detail.item.owner.botId && move?.kind === 'status' && move.actor.kind === 'bot' && move.actor.botId === event.actor.botId &&
-        move.data.from === 'needs_you' && move.data.to === 'in_progress') {
+        event.actor.botId === detail.item.owner.botId && transitioned && move.actor.kind === 'bot' && move.actor.botId === event.actor.botId) {
       const saved = normalize(text)
-      return { answer: saved.slice(saved.indexOf('\n') + 1), feishuConfirmed: true }
+      return { answer: saved.slice(saved.indexOf('\n') + 1), feishuConfirmed: true, proof: { hash: commentHash, moveIndex: i + 1 } }
     }
   }
+  return displayOnly
 }
 
-// A later question or state transition supersedes this particular decision,
-// even if the item has since returned to in_progress.
+// Reconstruct the same transaction on every verification, including journal recovery.
 export function currentDecision(detail: Detail, eventId: string, hash: string) {
-  const ask = detail.events.findIndex(e => e.id === eventId && e.data.ask)
-  if (ask < 0) return false
-  const tail = detail.events.slice(ask + 1)
-  let last = tail.length - 1
-  while (last >= 0 && tail[last].kind !== 'status' && !tail[last].data.ask) last--
-  return last > 0 && resolveOutcome({ ...detail, events: tail.slice(last - 1, last + 1) }, eventId, hash)?.feishuConfirmed === true
+  const proof = resolveOutcome(detail, eventId, hash)?.proof
+  if (!proof || proof.hash !== hash) return false
+  const ask = detail.events.findIndex(e => e.id === eventId && e.data.ask &&
+    e.actor.kind === 'bot' && e.actor.botId === detail.item.owner.botId)
+  if (ask < 0 || ask >= proof.moveIndex - 1) return false
+  // The ask may itself enter needs_you. Only this answer may take it out again.
+  for (let i = ask + 1; i < detail.events.length; i++) {
+    const event = detail.events[i]
+    if (event.data.ask) return false
+    if (event.kind !== 'status' || i === proof.moveIndex) continue
+    if (i > proof.moveIndex || event.data.from === 'needs_you') return false
+  }
+  return true
 }
 
 export function outcome(detail: Detail, eventId: string, commentHash?: string): string | undefined {

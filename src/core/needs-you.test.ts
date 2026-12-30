@@ -547,6 +547,8 @@ describe('Needs you adapters', () => {
 case "$*" in
   "bot item list --bot Demo --status needs-you --cursor 1:2 --environment local --json")
     echo '{"ok":true,"result":{"botId":"fake-bot","items":[]}}' ;;
+  "bot item list --bot Demo --status in-progress --limit 3 --cursor 2:3 --environment local --json")
+    echo '{"ok":true,"result":{"botId":"fake-bot","items":[],"nextCursor":"3:4"}}' ;;
   "bot item show 7 --after e40 --environment local --json")
     echo '{"ok":true,"result":{"item":{"number":7},"events":[]}}' ;;
   *) exit 1 ;;
@@ -554,6 +556,7 @@ esac
 `, { mode: 0o700 })
       const cli = localItems(path)
       assert.equal((await cli.list('Demo', '1:2')).botId, actor.botId)
+      assert.equal((await cli.list('Demo', '2:3', 'in-progress')).nextCursor, '3:4')
       assert.equal((await cli.show(7, 'e40')).item.number, 7)
     } finally { await rm(dir, { recursive: true, force: true }) }
   })
