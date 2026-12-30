@@ -20,11 +20,11 @@ export const HARD_MAX_GROUP_RELAY_ROUNDS = 5
 
 export const RELIABLE_RELAY_MAX = 12
 export interface RelayControl {
-  groups: { key: string; label: string; rounds: number }[]
+  groups: { key: string; label: string; rounds: number; topicSessions?: boolean }[]
   timeouts: Record<string, number>
   pending: { id: string; childId: string; label: string; unknown: boolean; revision: number }[]
 }
-export type RelayChange = { group: string; rounds: number } | { bot: string; seconds: number } |
+export type RelayChange = { group: string; topicSessions: boolean } | { group: string; rounds: number } | { bot: string; seconds: number } |
   { retry: string; revision: number; confirmed: boolean; action?: 'delivered' | 'abandon' }
 
 export interface GlobalSettings {
@@ -340,6 +340,7 @@ export interface ConversationBinding {
   chatId: string
   chatType: FeishuChatType
   threadOrRootId: string
+  topicSession?: boolean
   targetBot: string
   lastRequestId: string
   lastMessageId: string
@@ -396,6 +397,7 @@ export interface BridgeRequestRecord {
   rootRequestId?: string
   relayParentRequestId?: string
   relayPath?: string[]
+  topicSession?: { epoch: string; binding: string }
   relayBinding?: string
   relayCancelled?: boolean
   relayDepth?: number
@@ -409,6 +411,9 @@ export interface BridgeRequestRecord {
   usage?: RequestUsageAttribution
   compacted?: boolean
 }
+
+export const topicReply = (row: Pick<BridgeRequestRecord, 'topicSession' | 'threadId' | 'repliedInThread'>) =>
+  row.topicSession ? row.repliedInThread !== false : Boolean(row.threadId)
 
 export interface BotConnectionSnapshot {
   state: ConnectionState

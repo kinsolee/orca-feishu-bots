@@ -120,6 +120,7 @@ export interface GuardContext {
   defaultRoute: BotRouteEntry
   routes: readonly BotRouteEntry[]
   botOpenId?: string
+  topicFollowupRoute?: BotRouteEntry
   allowGroupPrefixWithoutMention?: boolean
   enableMemberAccess?: boolean
   groupAccess?: Record<string, GroupAccess>
@@ -222,6 +223,15 @@ export function evaluateIncomingMessage(msg: FeishuIncomingMessage, ctx: GuardCo
 
   if (!ctx.allowedChatIds.includes(msg.chatId)) return { action: 'ignore', reason: 'group_not_allowed' }
   const mentioned = Boolean(ctx.botOpenId && msg.mentions?.some((m) => m.openId === ctx.botOpenId))
+  if (!mentioned && ctx.topicFollowupRoute && msg.threadId && !msg.mentions.length && !msg.inferredSender &&
+      msg.senderType === 'user' && ownerState.ownerOpenId && msg.senderOpenId === ownerState.ownerOpenId &&
+      msg.text.trim() && !/(?:^|\s)@|@_user_\d+|<at\b/i.test(msg.text)) {
+    const route = ctx.topicFollowupRoute
+    const identity = ctx.enableMemberAccess ? resolveMemberIdentity({ senderOpenId: msg.senderOpenId,
+      ownerOpenId: ownerState.ownerOpenId, ownerName: ownerState.ownerName }) : undefined
+    return { action: 'dispatch', targetBot: route.name, webhookUrl: route.webhookUrl, promptText: msg.text.trim(),
+      replyInThreadPreferred: true, ...(identity ? { identity } : {}) }
+  }
   if (!mentioned) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
   const match = extractBotRouteCommand(msg.text, routes, { stripMentions: mentioned })
   const localCmd = !match.matched ? extractLocalCommand(msg.text, { stripMentions: mentioned }) : null

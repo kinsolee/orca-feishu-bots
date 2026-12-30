@@ -18,6 +18,7 @@ import {
   type BotProfile,
   type BridgeRequestRecord,
   type GlobalSettings,
+  topicReply,
   type OwnerPairingState
 } from '../types'
 import {
@@ -40,6 +41,7 @@ import {
   sendOwnerDmCard,
   type DeliveryEnv
 } from './request-flow'
+import { TopicSessions, topicPrompt } from './topic-sessions'
 import { ReliableRelay } from './reliable-relay'
 import type { DecisionRef } from './relay-ledger'
 import { resolveBotRoutes } from './routes'
@@ -116,10 +118,12 @@ export class RequestEngine {
   private readonly backgroundTasks = new Set<Promise<unknown>>()
   private disposed = false
 
+  private readonly topics: TopicSessions
   readonly reliable: ReliableRelay
   constructor(private readonly env: RequestEngineEnv) {
     this.reliable = new ReliableRelay(env, {
       lookup: () => this.relayLookupEnv(),
+      probeTopic: (bot, row, client) => this.topics.readable(bot, row, client),
       checkDecision: (id, ref) => env.checkDecision?.(id, ref) ?? Promise.resolve(false),
       answer: (source, mode, relay) => this.withRequestLock(source.requestId, async () => {
         const id = source.requestId
@@ -164,6 +168,7 @@ export class RequestEngine {
         if (!this.isSettled(child.requestId)) await this.markDispatchedLocked(child.requestId, this.reliable.timeout(child.botId), env.now())
       })
     })
+    this.topics = new TopicSessions(env, this.reliable.ledger)
   }
 
   private trackBackground(task: Promise<unknown>): void {
@@ -285,15 +290,34 @@ export class RequestEngine {
       }
     }
 
+    const ledger = this.reliable.ledger
+    const groupSession = msg.chatType === 'group' ? ledger.session(bot, msg.chatId) : undefined
+    const session = msg.senderType === 'user' && !msg.inferredSender &&
+      msg.senderOpenId && ownerStateBeforeGate.ownerOpenId === msg.senderOpenId ? groupSession : undefined
+    const route = session && !msg.mentions.length && ledger.currentRoute(msg, bot)
+    const followup = route && client && await this.topics.readable(bot, msg, client)
+      ? routes.find(r => r.name === route) : undefined
+
     const gate = await this.env.serializeGuard(botId, async () => {
       const ownerState = this.env.store.peekOwnerState(botId)
       let decision = evaluateIncomingMessage(msg, {
+        topicFollowupRoute: followup && ledger.currentRoute(msg, bot) === followup.name ? followup : undefined,
         ownerState, allowedChatIds, defaultRoute, routes, botOpenId: conn.botOpenId,
         enableMemberAccess: bot.enableMemberAccess, groupAccess: bot.groupAccess, memberRejectionText: bot.memberRejectionText,
         allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention, appId: bot.appId, now: currentNow
       })
       if (decision.action === 'ignore' || this.env.store.hasMessageId(botId, msg.messageId) || this.env.store.hasRequestForMessage(botId, msg.messageId)) {
         return { decision, ownerState, claimed: false }
+      }
+      if (groupSession && (session || decision.action === 'dispatch')) {
+        if (session && (decision.action === 'dispatch' || decision.action === 'local_command')) decision.replyInThreadPreferred = true
+        const claimed = await this.topics.claim(bot, msg)
+        const current = this.env.store.getBot(botId)
+        const active = current && ledger.session(current, msg.chatId)
+        if (!claimed || !current || !active || active.epoch !== groupSession.epoch || active.binding !== groupSession.binding ||
+            this.env.getClient(botId) !== client || (followup && ledger.currentRoute(msg, current) !== followup.name)) {
+          return { decision, ownerState, claimed: false }
+        }
       }
       if (!(await this.env.store.claimMessageId(botId, msg.messageId, currentNow))) return { decision, ownerState, claimed: false }
 
@@ -320,9 +344,14 @@ export class RequestEngine {
 
       if (decision.action === 'dispatch') {
         const accepted = this.buildRequestRecord(msg, decision, bot, ownerState, currentNow)
+        if (session) {
+          accepted.record.topicSession = session
+          if (!msg.threadId) accepted.record.rootId = msg.messageId
+        }
         this.preparingRequestIds.add(accepted.record.requestId)
         try {
           await this.env.store.saveRequest(accepted.record)
+          if (session && msg.threadId && !followup) await ledger.takeOver(accepted.record)
           if (decision.identity && decision.identity.role !== 'owner') this.memberRateLimiter.consume(botId, msg.senderOpenId, currentNow)
         } catch (err) {
           this.preparingRequestIds.delete(accepted.record.requestId)
@@ -361,7 +390,7 @@ export class RequestEngine {
           } else if (!memberDenied && decision.action === 'reply_only' && msg.chatType === 'group' && bot.groupReplyMode === 'owner-dm') {
             this.env.log(`owner-dm mode: suppressed group reply (${decision.reason})`)
           } else if (client) {
-            await client.replyText({ messageId: msg.messageId, text: decision.replyText, replyInThread: false, uuid })
+            await client.replyText({ messageId: msg.messageId, text: decision.replyText, replyInThread: !!session, ...(session ? { strictThread: true } : {}), uuid })
           }
           if (decision.action === 'pair_success') {
             this.env.onNotify?.(`Feishu Bots (${bot.name}) 已完成 Owner 认主`, `已绑定 Owner: ${maskFeishuId(msg.senderOpenId) ?? 'Owner'}`)
@@ -382,6 +411,7 @@ export class RequestEngine {
     await this.env.store.upsertBinding({
       conversationKey: conv.conversationKey, botId: bot.id, appId: bot.appId, tenantAppScope: conv.tenantAppScope,
       chatId: msg.chatId, chatType: msg.chatType, threadOrRootId: conv.threadOrRootId, targetBot: record.targetBot,
+      ...(record.topicSession ? { topicSession: true } : {}),
       lastRequestId: record.requestId, lastMessageId: msg.messageId, createdAt: existingBinding?.createdAt ?? currentNow, updatedAt: currentNow
     }).catch((err) => this.env.log(`binding update failed for ${record.requestId}: ${errText(err)}`))
     this.env.emitSnapshot()
@@ -398,7 +428,7 @@ export class RequestEngine {
 
   private buildRequestRecord(
     msg: FeishuIncomingMessage, decision: DispatchDecision, bot: BotProfile, ownerState: OwnerPairingState, currentNow: number
-  ) {
+  ): { conv: ReturnType<typeof buildConversationKey>; timeoutMs: number; record: BridgeRequestRecord } {
     const timeoutMs = this.reliable.timeout(bot.id)
     const conv = buildConversationKey({
       domain: bot.domain, botId: bot.id, appId: bot.appId, targetBot: decision.targetBot,
@@ -481,16 +511,30 @@ export class RequestEngine {
               rxPromise.then((rxId) => rxId ? this.env.store.updateRequest(requestId, (cur) => (cur.reactionId ? cur : { ...cur, reactionId: rxId })).catch(() => undefined) : undefined)
                 .finally(() => { if (this.pendingReactions.get(requestId) === rxPromise) this.pendingReactions.delete(requestId) })
             )
-            const reply = await client.replyCard({ messageId: msg.messageId, card, replyInThread: decision.replyInThreadPreferred, uuid: requestId })
+            const reply = await client.replyCard({ messageId: msg.messageId, card, replyInThread: decision.replyInThreadPreferred, ...(record.topicSession ? { strictThread: true } : {}), uuid: requestId })
+            const threadId = record.topicSession && !msg.threadId && reply.repliedInThread && !reply.threadId && reply.messageId
+              ? await this.topics.resolveThread(client, msg.chatId, reply.messageId, AbortSignal.timeout(2000)).catch(() => undefined)
+              : reply.threadId
             await this.env.store.updateRequest(requestId, (cur) => ({
               ...cur, progressMessageId: reply.messageId || cur.progressMessageId,
-              threadId: reply.threadId ?? cur.threadId, repliedInThread: reply.repliedInThread, updatedAt: this.env.now()
+              threadId: cur.topicSession ? cur.threadId ?? threadId : threadId ?? cur.threadId, repliedInThread: reply.repliedInThread, updatedAt: this.env.now()
             }))
           }
         } catch (err) { this.env.log(`initial card failed for ${requestId}: ${errText(err)}`) }
       })
 
-      const context = await buildMessageContext({ client, msg, ownerOpenId: this.env.store.peekOwnerState(bot.id).ownerOpenId, roster: rosterLabels(bot, msg.chatId), log: this.env.log })
+      if (record.topicSession) {
+        const updated = this.env.store.getRequest(requestId) ?? record
+        if (!msg.threadId && updated.repliedInThread !== false) await this.reliable.ledger.takeOver(updated)
+        if (msg.mentions.length && updated.repliedInThread !== false) await this.topics.readable(bot, updated, client)
+        const binding = this.env.store.getBinding(record.conversationKey)
+        if (binding?.lastRequestId === requestId && updated.repliedInThread !== false) {
+          await this.env.store.upsertBinding({ ...binding, threadOrRootId: 'thread:' + (updated.threadId || msg.messageId) })
+        }
+      }
+      // Thread history is fetched through ctx. Do not inline an unchecked parent from a different topic.
+      const contextMsg = record.topicSession ? { ...msg, parentId: undefined } : msg
+      const context = await buildMessageContext({ client, msg: contextMsg, ownerOpenId: this.env.store.peekOwnerState(bot.id).ownerOpenId, roster: rosterLabels(bot, msg.chatId), log: this.env.log })
       const prepared = preparePromptWithContext({
         promptText: decision.promptText,
         ctx: context,
@@ -533,25 +577,32 @@ export class RequestEngine {
 
     const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
     const useFastRoute = Boolean(
-      fastUrl && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && !hasAttachments && isLightweightTextMessage(msg, decision.promptText)))
+      !record.topicSession && fastUrl && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && !hasAttachments && isLightweightTextMessage(msg, decision.promptText)))
     )
     const latest = this.env.store.getRequest(requestId) ?? record
+    if (latest.topicSession) {
+      const current = this.env.store.getBot(bot.id)
+      if (!current || !this.reliable.ledger.sessionAuthorized(latest, current) || this.env.getClient(bot.id) !== client) {
+        await this.transitionTerminal(requestId, 'failed', () => ({ errorMessage: '话题授权已失效' }))
+        return { handled: true, reason: 'topic_forbidden', requestId }
+      }
+    }
     if (latest.relayBinding) await this.reliable.ledger.observe(latest, bot)
     const withRelay = attachGroupRelayPromptContext({
       record: latest,
       sourceBot: bot,
       sourceOwnerState: this.env.store.peekOwnerState(bot.id),
-      promptBody: promptForBot,
+      promptBody: topicPrompt(latest, promptForBot),
       settings: this.env.getSettings(),
       env: this.relayLookupEnv()
     })
     const dispatchRes = await this.env.dispatcher.dispatch({
       target_bot: targetBot, chat_type: msg.chatType, sender_name: displaySenderName(record.senderName),
       ...memberPayload(decision.identity),
-      thread_id: msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
+      thread_id: latest.topicSession ? latest.threadId : msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
       ...(withRelay.relay ? { relay: withRelay.relay } : {}),
       conversation_key: record.conversationKey, request_id: requestId, text: decision.identity ? `${senderHeader(decision.identity)}\n${withRelay.text}` : withRelay.text
-    }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl })
+    }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl, ...(msg.chatType === 'group' && this.reliable.ledger.session(bot, msg.chatId) ? { singleAttempt: true } : {}) })
 
     if (!dispatchRes.accepted) {
       return this.withRequestLock(requestId, async (): Promise<IncomingResult> => {
@@ -742,6 +793,7 @@ export class RequestEngine {
         status: 'received',
         progressHistory: [],
         rootRequestId,
+        ...(sourceRecord.topicSession ? { topicSession: this.reliable.ledger.relaySession(sourceRecord, targetBot) } : {}),
         relayParentRequestId: sourceRecord.requestId,
         relayDepth: nextDepth,
         relayMaxRounds: maxRounds,
@@ -786,6 +838,7 @@ export class RequestEngine {
           chatType: 'group',
           threadOrRootId: conv.threadOrRootId,
           targetBot: targetRouteName,
+          ...(relayRecord.topicSession ? { topicSession: true } : {}),
           lastRequestId: relayRecord.requestId,
           lastMessageId: anchorMessageId,
           createdAt: existingBinding?.createdAt ?? currentNow,
@@ -856,7 +909,7 @@ export class RequestEngine {
       try {
         sentReply = await postNewCard(
           targetClient,
-          { chatId: relayRecord.chatId, anchorMessageId, replyInThread: Boolean(sourceRecord.threadId) },
+          { chatId: relayRecord.chatId, anchorMessageId, replyInThread: topicReply(sourceRecord), strictThread: !!relayRecord.topicSession },
           initialCard,
           relayRecord.requestId,
           this.env.log
@@ -875,7 +928,7 @@ export class RequestEngine {
         await this.env.store.updateRequest(relayRecord.requestId, (cur) => ({
           ...cur,
           progressMessageId: sentReply.messageId,
-          threadId: sentReply.threadId ?? cur.threadId,
+          threadId: cur.topicSession ? cur.threadId ?? sentReply.threadId : sentReply.threadId ?? cur.threadId,
           repliedInThread: sentReply.repliedInThread,
           updatedAt: this.env.now()
         }))
@@ -888,11 +941,13 @@ export class RequestEngine {
         previousRequestId: sourceRecord.requestId,
         handoffTask: targetBot.enableMemberAccess && input.handoffPrompt ? neutralizeMemberText(input.handoffPrompt) : input.handoffPrompt
       })
+      const updated = this.env.store.getRequest(relayRecord.requestId) ?? relayRecord
+      if (updated.topicSession) await this.topics.readable(targetBot, updated, targetClient)
       const withRelay = attachGroupRelayPromptContext({
-        record: relayRecord,
+        record: updated,
         sourceBot: targetBot,
         sourceOwnerState: targetOwnerState,
-        promptBody,
+        promptBody: topicPrompt(updated, promptBody),
         settings: this.env.getSettings(),
         env: this.relayLookupEnv()
       })
@@ -903,7 +958,7 @@ export class RequestEngine {
           chat_type: 'group',
           sender_name: displaySenderName(relayRecord.senderName),
           ...memberPayload(relayRecord.senderRole ? { role: relayRecord.senderRole, label: relayRecord.senderLabel! } : undefined),
-          thread_id: sentReply.threadId ?? relayRecord.threadId,
+          thread_id: updated.threadId,
           message_id: anchorMessageId,
           received_at: new Date(currentNow).toISOString(),
           ...(withRelay.relay ? { relay: withRelay.relay } : {}),
@@ -911,7 +966,7 @@ export class RequestEngine {
           request_id: relayRecord.requestId,
           text: relayRecord.senderRole ? `${senderHeader({ role: relayRecord.senderRole, label: relayRecord.senderLabel! })}\n${withRelay.text}` : withRelay.text
         },
-        { webhookUrl: targetWebhookUrl }
+        { webhookUrl: targetWebhookUrl, ...(updated.topicSession ? { singleAttempt: true } : {}) }
       )
 
       if (!dispatchRes.accepted) {
@@ -942,6 +997,7 @@ export class RequestEngine {
         this.env.emitSnapshot()
       }
 
+      await this.reliable.ledger.takeOver(updated)
       this.env.log(
         `group relay dispatched: ${sourceBot.name} (${sourceRecord.requestId}) -> ${targetBot.name} (${relayRecord.requestId}) ` +
           `[depth=${nextDepth}/${maxRounds}, root=${rootRequestId}, chain=${nextChain.join(' -> ')}]`
@@ -1013,7 +1069,14 @@ export class RequestEngine {
     await this.env.store.load()
     const req = this.env.store.peekRequest(input.requestId)
     // Relay sources persist their full reply, which the next bot lazily fetches (see buildRelayHandoffPrompt).
-    const context = this.lazyContexts.get(input.requestId) ?? (req ? this.relayAnswerContext(req) : undefined)
+    let context = this.lazyContexts.get(input.requestId) ?? (req ? this.relayAnswerContext(req) : undefined)
+    if (req?.topicSession && !req.outcome && req.kind !== 'notify') {
+      await this.reliable.ledger.load()
+      const auth = authorizeRecordDelivery(this.deliveryEnv(), req)
+      if (!auth.ok || !this.reliable.ledger.sessionAuthorized(req, auth.bot)) return { ok: false, code: 'forbidden' }
+      const history = await this.topics.history(req, auth.bot)
+      if (history) context = [context, history].filter(Boolean).join('\n')
+    }
     if (!req || req.kind === 'notify' || !context) {
       return { ok: false, code: 'not_found', error: 'context_not_found', message: `No lazy context found for request_id: ${input.requestId}` }
     }
@@ -1176,7 +1239,7 @@ export class RequestEngine {
         this.env.log(`owner-dm mode: suppressed group local command reply (${cmd})`)
       }
     } else if (client) {
-      await client.replyCard({ messageId: msg.messageId, card, replyInThread: decision.replyInThreadPreferred, uuid })
+      await client.replyCard({ messageId: msg.messageId, card, replyInThread: decision.replyInThreadPreferred, strictThread: msg.chatType === 'group' && !!this.reliable.ledger.session(bot, msg.chatId), uuid })
     }
     return { handled: true, reason: `local_${cmd}` }
   }

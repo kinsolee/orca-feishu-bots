@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import type { FeishuIncomingMessage } from '../feishu/types'
 import { RELIABLE_RELAY_MAX, maskFeishuId, type BotProfile, type BridgeRequestRecord as RecordRow,
   type RelayControl, type RelayChange } from '../types'
 import { parseAllowedChatIds } from './guard'
@@ -41,6 +43,9 @@ export interface Entry {
   decision?: boolean
   stopped?: string
   topicNoticeAt?: number
+  session?: { epoch: string; binding: string; targetBot: string }
+  permissionNotice?: string
+  watermark?: { epoch: string; time: number }
 }
 
 // Initial round plus three recoveries. Each round permits two identical PATCH calls.
@@ -52,7 +57,7 @@ const topics = (r: Pick<RecordRow, 'chatId' | 'messageId' | 'rootId' | 'threadId
   return [digest([group, 'root', r.rootId || r.messageId]), ...(r.threadId ? [digest([group, 'thread', r.threadId])] : [])]
 }
 
-interface Preferences { groups: Record<string, number>; timeouts: Record<string, number> }
+interface Preferences { sessions?: Record<string, string>; groups: Record<string, number>; timeouts: Record<string, number> }
 
 // The journal is also the quota log. One atomic root flip reserves capacity and
 // fixes the operation identity. History pruning cannot reclaim this capacity.
@@ -90,7 +95,7 @@ export class RelayLedger {
     const groups = new Map<string, RelayControl['groups'][number]>()
     for (const bot of this.store.listBots()) for (const chat of parseAllowedChatIds(bot.allowedChatIds)) {
       const key = keyFor(bot, chat)
-      groups.set(key, { key, label: bot.domain + ' · ' + maskFeishuId(chat) + ' · ' + key.slice(0, 6), rounds: this.prefs.groups[key] ?? 0 })
+      groups.set(key, { key, label: bot.domain + ' · ' + maskFeishuId(chat) + ' · ' + key.slice(0, 6), rounds: this.prefs.groups[key] ?? 0, topicSessions: !!this.prefs.sessions?.[key] })
     }
     const pending = this.pending().map(e => ({
       id: e.id, childId: e.job!.childId, revision: e.revision, unknown: uncertain(e),
@@ -108,8 +113,12 @@ export class RelayLedger {
   async configure(input: Exclude<RelayChange, { retry: string }>) {
     await this.load()
     await this.serial(async () => {
-      const next = { groups: { ...this.prefs.groups }, timeouts: { ...this.prefs.timeouts } }
-      if ('group' in input) {
+      const next = { sessions: { ...this.prefs.sessions }, groups: { ...this.prefs.groups }, timeouts: { ...this.prefs.timeouts } }
+      if ('topicSessions' in input) {
+        if (!this.snapshot().groups.some(g => g.key === input.group) || typeof input.topicSessions !== 'boolean') throw new Error('无效话题设置')
+        if (input.topicSessions) next.sessions[input.group] ??= randomUUID()
+        else delete next.sessions[input.group]
+      } else if ('group' in input) {
         if (!this.snapshot().groups.some(g => g.key === input.group) || !Number.isInteger(input.rounds) ||
             input.rounds < 0 || input.rounds > RELIABLE_RELAY_MAX) throw new Error('无效群或轮数')
         if (input.rounds) next.groups[input.group] = input.rounds
@@ -124,6 +133,83 @@ export class RelayLedger {
       await this.config.save([next])
       this.prefs = next
     })
+  }
+
+  session(bot: BotProfile, chat: string) {
+    const epoch = this.prefs.sessions?.[keyFor(bot, chat)]
+    if (epoch && bot.groupReplyMode !== 'owner-dm' && parseAllowedChatIds(bot.allowedChatIds).includes(chat)) {
+      return { epoch, binding: this.binding(bot) }
+    }
+  }
+
+  relaySession(source: RecordRow, target: BotProfile) {
+    const session = this.session(target, source.chatId)
+    return session && session.epoch === source.topicSession?.epoch ? session : undefined
+  }
+
+  sessionAuthorized(r: RecordRow, bot: BotProfile) {
+    const current = this.session(bot, r.chatId)
+    return !!current && current.epoch === r.topicSession?.epoch && current.binding === r.topicSession.binding &&
+      r.chatType === 'group' && !r.ownerDm && !!r.senderOpenId && r.senderOpenId === this.store.peekOwnerState(bot.id).ownerOpenId
+  }
+
+  // Only an authenticated thread event can use the root alias. A plain quote is never a follow-up.
+  currentRoute(msg: FeishuIncomingMessage, bot: BotProfile) {
+    if (!msg.threadId || msg.chatType !== 'group') return
+    const current = this.session(bot, msg.chatId)
+    if (!current) return
+    const [root, thread] = topics(msg, bot)
+    const seat = (this.get('seat-' + thread) ?? (msg.rootId ? this.get('seat-' + root) : undefined))?.session
+    if (seat?.epoch === current.epoch && seat.binding === current.binding) return seat.targetBot
+  }
+
+  private seat(r: RecordRow): Entry | undefined {
+    const bot = this.store.getBot(r.botId)
+    if (!bot || !r.topicSession || !this.sessionAuthorized(r, bot) || r.relayCancelled || r.repliedInThread === false) return
+    const [root, thread] = topics(r, bot)
+    return { id: 'seat-' + (thread || root), topics: [], revision: 1, stage: 'done', charged: false, at: this.now(),
+      session: { ...r.topicSession, targetBot: r.targetBot } }
+  }
+
+  async takeOver(r: RecordRow) {
+    if (!r.topicSession || r.repliedInThread === false) return
+    await this.write(() => {
+      const seat = this.seat(r)
+      if (!seat) throw new Error('Topic authorization changed')
+      return seat
+    })
+  }
+
+  // A server timestamp is shared even if applications see different message IDs.
+  // Keep the high-water mark outside clearable request history. Under ambiguity
+  // (same millisecond or a late delivery) prefer to miss a wake-up.
+  async claimTopicTime(bot: BotProfile, msg: FeishuIncomingMessage) {
+    const session = this.session(bot, msg.chatId)
+    if (!session) return false
+    const id = 'time-' + (topics(msg, bot)[1] ?? keyFor(bot, msg.chatId))
+    let reserved = false
+    await this.write(() => {
+      const existing = this.get(id)
+      if (existing?.watermark && existing.watermark.time >= msg.createTimeMs) return existing
+      reserved = true
+      return { id, topics: [], revision: 1, stage: 'done', charged: false, at: this.now(),
+        watermark: { epoch: session.epoch, time: msg.createTimeMs } }
+    })
+    return reserved
+  }
+
+  async reservePermissionNotice(bot: BotProfile, chat: string) {
+    const session = this.session(bot, chat)
+    if (!session) return false
+    const id = 'permission-' + digest([session.epoch, bot.appId])
+    let reserved = false
+    await this.write(() => {
+      const existing = this.get(id)
+      if (existing) return existing
+      reserved = true
+      return { id, topics: [], revision: 1, stage: 'done', charged: false, at: this.now(), permissionNotice: session.epoch }
+    })
+    return reserved
   }
 
   timeout(bot: string) { return Math.min(DAY / 1000, this.prefs.timeouts[bot] || 0) }
@@ -206,13 +292,23 @@ export class RelayLedger {
   write(build: () => Entry) {
     return this.serial(async () => {
       const e = build()
+      if (this.get(e.id) === e) return e
       const next = new Map(this.entries)
       next.set(e.id, e)
+      // A confirmed relay and its new handler survive the same atomic journal flip.
+      if (e.stage === 'accepted' && e.job && !e.job.decision) {
+        const child = this.store.peekRequest(e.job.childId)
+        const seat = child && this.seat(child)
+        if (seat) next.set(seat.id, seat)
+      }
+      const active = new Set(Object.values(this.prefs.sessions ?? {}))
       const now = this.now(), cutoff = now - DAY
       // Retain every alias edge in a live component, even when its own
       // observation is older than the charges that depend on it.
       let live: Set<string> | undefined
       for (const [key, row] of next) {
+        const epoch = row.session?.epoch ?? row.permissionNotice ?? row.watermark?.epoch
+        if (epoch && active.has(epoch)) continue
         if (row.job || row.at > cutoff || (row.decision && row.at > now - 30 * DAY)) continue
         if (key.startsWith('alias-')) {
           live ??= this.aliases([...next.values()].flatMap(r =>

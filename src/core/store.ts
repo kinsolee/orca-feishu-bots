@@ -68,6 +68,7 @@ export const toStrictJson = <T>(value: T): JsonValue => JSON.parse(JSON.stringif
 const cloneBinding = (b: ConversationBinding): ConversationBinding => ({ ...b })
 const cloneRequest = (r: BridgeRequestRecord): BridgeRequestRecord => ({
   ...r,
+  ...(r.topicSession ? { topicSession: { ...r.topicSession } } : {}),
   ...(r.ownerDm ? { ownerDm: { ...r.ownerDm } } : {}),
   ...(r.relayPath ? { relayPath: [...r.relayPath] } : {}),
   ...(r.relayChain ? { relayChain: [...r.relayChain] } : {}),

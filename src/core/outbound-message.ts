@@ -4,7 +4,8 @@ import { open, realpath } from 'node:fs/promises'
 import { basename, extname, isAbsolute, relative, sep } from 'node:path'
 import type { CallbackOutcome } from '../bridge/callback-server'
 import { buildNotifyCard } from '../feishu/cards'
-import { canFallbackReply } from '../feishu/outbound-policy'
+import { topicReply } from '../types'
+import { canFallbackReply, threadUnsupported } from '../feishu/outbound-policy'
 import { MessageNotStarted, type FeishuClient, type FeishuReplyResult } from '../feishu/types'
 import type { BridgeRequestRecord } from '../types'
 import { alreadySettledOutcome, authorizeDeliveryTarget, authorizeRecordDelivery, resolveEffectiveOwnerDm, type DeliveryEnv } from './request-flow'
@@ -69,7 +70,7 @@ export async function readAllowedFile(file: string, roots: string[]): Promise<{ 
 
 export async function sendOutboundContent(
   client: Pick<FeishuClient, 'sendMessage' | 'replyMessage'>,
-  target: { chatId: string; messageId?: string; threadId?: string; ownerDm?: BridgeRequestRecord['ownerDm'] },
+  target: { chatId: string; messageId?: string; threadId?: string; strictThread?: boolean; ownerDm?: BridgeRequestRecord['ownerDm'] },
   content: { msgType: string; content: string },
   uuid: string
 ): Promise<FeishuReplyResult> {
@@ -85,12 +86,13 @@ export async function sendOutboundContent(
     try {
       reply = await client.replyMessage({ messageId: target.messageId, replyInThread: Boolean(target.threadId), ...content, uuid })
     } catch (error) {
+      if (target.strictThread && !threadUnsupported(error)) throw error
       if (!canFallbackReply(error)) throw error
       try {
         if (!target.threadId) throw error
         reply = await client.replyMessage({ messageId: target.messageId, replyInThread: false, ...content, uuid: `${uuid.slice(0, 43)}-plain` })
       } catch (fallbackError) {
-        if (!canFallbackReply(fallbackError)) throw fallbackError
+        if (target.strictThread || !canFallbackReply(fallbackError)) throw fallbackError
         if (!client.sendMessage) throw new Error('Outbound transport unavailable')
         reply = await client.sendMessage({ target: { receiveIdType: 'chat_id', receiveId: target.chatId }, ...content, uuid: `${uuid.slice(0, 43)}-direct` })
       }
@@ -154,8 +156,8 @@ export async function deliverOutboundMessage(env: DeliveryEnv, input: OutboundMe
     authorized = authorize()
     if (file && JSON.stringify(authorized.bot.allowedFileRoots ?? []) !== fileRoots) throw new Error('Allowed file roots changed during upload')
     const reply = await sendOutboundContent(client, {
-      chatId: target.chatId, ownerDm: authorized.ownerDm,
-      ...(record ? { messageId: record.messageId, threadId: record.threadId } : binding!.chatType === 'group' && !binding!.threadOrRootId.startsWith('dm:') ? { messageId: binding!.lastMessageId, threadId: binding!.threadOrRootId.startsWith('thread:') ? binding!.threadOrRootId : undefined } : {})
+      chatId: target.chatId, ownerDm: authorized.ownerDm, strictThread: !!target.topicSession,
+      ...(record ? { messageId: record.messageId, threadId: topicReply(record) ? record.threadId || record.messageId : undefined } : binding!.chatType === 'group' && !binding!.threadOrRootId.startsWith('dm:') ? { messageId: binding!.lastMessageId, threadId: binding!.threadOrRootId.startsWith('thread:') ? binding!.threadOrRootId : undefined } : {})
     }, content, uuid)
     env.emitSnapshot()
     return { ok: true, message_id: reply.messageId }
@@ -168,7 +170,7 @@ export async function deliverFinalText(
 ) {
   await env.relay?.beforePost()
   try {
-    const reply = await sendOutboundContent(client, { chatId: record.chatId, messageId: record.messageId, threadId: record.threadId, ownerDm }, { msgType: 'text', content: JSON.stringify({ text }) }, uuid)
+    const reply = await sendOutboundContent(client, { chatId: record.chatId, messageId: record.messageId, threadId: topicReply(record) ? record.threadId || record.messageId : undefined, strictThread: !!record.topicSession, ownerDm }, { msgType: 'text', content: JSON.stringify({ text }) }, uuid)
     if (record.progressMessageId && (!ownerDm || record.ownerDm)) {
       await client.patchCard(record.progressMessageId, card).catch((err) => env.log(`text completion card update failed: ${errText(err)}`))
     }

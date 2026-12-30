@@ -1301,3 +1301,233 @@ describe('Reliable reply recovery', () => {
     } finally { await f.close() }
   })
 })
+
+async function topicFixture(rounds = 8) {
+  const f = await fixture(rounds)
+  for (const client of f.clients.values()) client.recentMessages = async () => []
+  await f.engine.reliable.change({ group: f.group, topicSessions: true })
+  return f
+}
+
+const follow = { text: '继续', mentions: [] }
+
+describe('Topic sessions', () => {
+  test('opens a thread on the first owner mention and anchors later replies there', async () => {
+    const f = await topicFixture()
+    try {
+      const cards: boolean[] = []
+      f.clients.get('A')!.replyCard = async p => {
+        cards.push(p.replyInThread && !!p.strictThread)
+        return { messageId: 'progress', repliedInThread: true, threadId: 'created' }
+      }
+      const id = await f.start('A', { rootId: undefined, threadId: undefined, messageId: 'first' })
+      assert.equal(f.calls[0].thread_id, 'created')
+      assert.equal(f.store.getRequest(id)?.rootId, 'first')
+      assert.ok(f.calls[0].text.includes('op="ctx"'))
+      await f.done(id)
+      f.advance(1)
+      await f.start('A', { ...follow, rootId: 'first', threadId: 'created' })
+      assert.deepEqual(cards, [true, true])
+      assert.equal((await f.incoming('A', { ...follow, rootId: 'first', threadId: undefined })).handled, false)
+    } finally { await f.close() }
+  })
+
+  test('parallel topics fetch isolated roots and recent named answers via ctx, including more than 4096 characters', async () => {
+    const f = await topicFixture()
+    try {
+      const c = f.clients.get('A')!
+      const long = '正文'.repeat(3000) + '完整结尾'
+      const item = (threadId: string, messageId: string, text: string, senderId = 'app-A', createTimeMs = 100) => ({
+        chatId: 'group', threadId, messageId, createTimeMs, senderType: 'app', senderId, msgType: 'text', content: JSON.stringify({ text })
+      })
+      const status = f.clients.get('R')!.getStatus()
+      f.clients.get('R')!.getStatus = () => ({ ...status, botName: 'Reviewer' })
+      let historyReads = 0
+      c.getMessage = async id => [item(id.slice(5), id, '首条' + id)]
+      c.recentMessages = async (thread, isThread, limit) => {
+        assert.equal(isThread, true)
+        if (limit === 1) return []
+        historyReads++
+        return [
+          item(thread, 'own', '自己' + thread), item(thread, 'other', long, 'bot-R'),
+          item('foreign', 'foreign', '跨话题'), { ...item(thread, 'wrong', '跨群'), chatId: 'other' },
+          ...Array.from({ length: 20 }, (_, i) => item(thread, 'p' + i, '编号' + i + '.', 'app-R', i))
+        ]
+      }
+      const ids = await Promise.all(['one', 'two'].map(threadId => f.start('A', { threadId, rootId: 'root-' + threadId })))
+      assert.equal(historyReads, 0)
+      assert.ok(f.calls.every(p => p.text.length < 4096 && p.text.includes('op="ctx"') && !p.text.includes('正文')))
+      await f.restart()
+      for (const [i, requestId] of ids.entries()) {
+        const thread = i ? 'two' : 'one'
+        const context = (await f.engine.handleBotContext({ requestId })).context ?? ''
+        assert.ok(context.includes('首条root-' + thread) && context.includes('A: 自己' + thread))
+        assert.ok(context.includes('Reviewer: ' + long) && context.includes('编号19.') && !context.includes('编号0.'))
+        assert.ok(!context.includes(i ? 'one' : 'two') && !context.includes('跨话题') && !context.includes('跨群'))
+      }
+      assert.equal(historyReads, 2)
+    } finally { await f.close() }
+  })
+
+  test('four peers keep one handler across restart, a follow-up starts at zero and another mention switches it', async () => {
+    const f = await topicFixture()
+    try {
+      await f.done(await f.walk('ARVD'))
+      await f.restart()
+      f.advance(1)
+      const responses = await Promise.all([...'ARVD'].map(id => f.incoming(id, { ...follow, messageId: 'same' })))
+      assert.deepEqual(responses.map(r => !!r.requestId), [false, false, false, true])
+      assert.equal(f.calls.length, 5)
+      const fresh = responses[3].requestId!
+      assert.equal(f.store.getRequest(fresh)?.relayDepth, 0)
+      assert.equal((await f.done(fresh, 'A')).relay?.root_request_id, fresh)
+      f.advance(1)
+      const ask = { mentions: [{ key: '@mention', openId: 'bot-V' }], messageId: 'switch' }
+      assert.equal((await f.incoming('A', ask)).handled, false)
+      await f.start('V', ask)
+      f.advance(1)
+      assert.equal((await f.incoming('A', follow)).handled, false)
+      await f.start('V', follow)
+    } finally { await f.close() }
+  })
+
+  test('concurrent applications arbitrate once even with different IDs and reject late duplicates after a handoff', async () => {
+    for (const same of [true, false]) {
+      const f = await topicFixture()
+      try {
+        const mentions = ['A', 'R'].map(id => ({ key: '@mention', openId: 'bot-' + id }))
+        await Promise.all(['A', 'R'].map(id => f.incoming(id, { mentions, messageId: same ? 'same' : id })))
+        assert.equal(f.calls.length, 1)
+        const actor = f.calls[0].target_bot
+        const next = actor === 'A' ? 'R' : 'A'
+        f.advance(1)
+        const req = await f.start(actor, { ...follow, messageId: 'follow' })
+        assert.equal((await f.done(req, next)).relay?.ok, true)
+        await f.store.clearHistoryAndStats()
+        await f.restart()
+        assert.equal((await f.incoming(next, { ...follow, messageId: same ? 'follow' : 'changed-id' })).handled, false)
+        assert.equal(f.calls.length, 3)
+        assert.equal((await f.incoming(next, { ...follow, inferredTime: true })).handled, false)
+      } finally { await f.close() }
+    }
+  })
+
+  test('authorized members still need a mention, dispatch once and cannot take over owner history', async () => {
+    const f = await topicFixture()
+    try {
+      for (const id of ['A', 'R']) {
+        await f.store.saveBot({ ...f.store.getBot(id)!, enableMemberAccess: true,
+          groupAccess: { group: { wake: 'all', allRole: 'member' } } })
+      }
+      await f.start()
+      f.advance(1)
+      const member = { senderOpenId: 'member', senderUnionId: 'member-union' }
+      assert.equal((await f.incoming('A', { ...member, ...follow })).handled, false)
+      const mentions = ['R', 'A'].map(id => ({ key: '@mention', openId: 'bot-' + id }))
+      await Promise.all(['R', 'A'].map(id => f.incoming(id, { ...member, mentions, messageId: 'shared' })))
+      assert.equal(f.calls.length, 2)
+      const request = f.calls[1]
+      assert.equal(request.sender_role, 'member')
+      assert.equal((await f.engine.handleBotContext({ requestId: request.request_id })).context, undefined)
+      f.advance(1)
+      assert.equal((await f.incoming('R', follow)).handled, false)
+      await f.start('A', follow)
+    } finally { await f.close() }
+  })
+
+  test('permission denial requires mentions and emits one notice even after restart', async () => {
+    const f = await topicFixture()
+    try {
+      const c = f.clients.get('A')!
+      const notices: string[] = []
+      c.recentMessages = async () => { throw Object.assign(new Error('denied'), { feishuCode: 99991672 }) }
+      c.replyText = async p => { notices.push(p.text); return { messageId: 'notice', repliedInThread: true } }
+      await f.start()
+      f.advance(1)
+      assert.equal((await f.incoming('A', follow)).handled, false)
+      await f.restart()
+      await f.start()
+      assert.equal(notices.length, 1)
+      assert.ok(notices[0].includes('im:message.group_msg') && notices[0].includes('@'))
+      assert.equal(f.calls.length, 2)
+    } finally { await f.close() }
+  })
+
+  test('off by default, private messages stay private and only verified owner follow-ups qualify', async () => {
+    const f = await fixture()
+    try {
+      const c = f.clients.get('A')!
+      let probes = 0
+      c.recentMessages = async () => { probes++; return [] }
+      assert.equal(f.control().groups[0].topicSessions, false)
+      await f.start()
+      assert.equal((await f.incoming('A', follow)).handled, false)
+      await f.engine.reliable.change({ group: f.group, topicSessions: true })
+      await f.start('A', { ...follow, threadId: undefined, rootId: undefined, chatType: 'p2p', chatId: 'dm' })
+      assert.equal(probes, 0)
+      assert.ok(f.calls.every(p => !p.text.includes('本话题历史')))
+      await f.start()
+      f.advance(1)
+      for (const change of [{ senderOpenId: 'member' }, { inferredSender: true }, { senderType: 'app' as const },
+        { mentions: [{ key: '@other', openId: 'other' }] }, { threadId: 'unrelated' }]) {
+        assert.equal((await f.incoming('A', { ...follow, ...change })).handled, false)
+      }
+      await f.engine.reliable.change({ group: f.group, topicSessions: false })
+      await f.engine.reliable.change({ group: f.group, topicSessions: true })
+      assert.equal((await f.incoming('A', follow)).handled, false)
+    } finally { await f.close() }
+  })
+
+  test('missing receipt thread is resolved from the progress card and an unavailable root uses ascending history', async () => {
+    const f = await topicFixture()
+    try {
+      const c = f.clients.get('A')!
+      c.getMessage = async id => {
+        if (id === 'root') throw new Error('not available')
+        return [{ chatId: 'group', threadId: 'found', messageId: id, msgType: 'interactive', content: '{}', createTimeMs: 2 }]
+      }
+      c.recentMessages = async (thread, isThread, limit, _signal, order) => {
+        assert.equal(thread, 'found')
+        assert.equal(isThread, true)
+        if (!order) return []
+        assert.equal(limit, 1)
+        return [{ chatId: 'group', threadId: 'found', messageId: 'root', msgType: 'text', content: '首条原文', createTimeMs: 1 }]
+      }
+      const id = await f.start('A', { threadId: undefined, rootId: undefined, messageId: 'root' })
+      assert.equal(f.calls[0].thread_id, 'found')
+      assert.ok((await f.engine.handleBotContext({ requestId: id })).context?.includes('首条原文'))
+    } finally { await f.close() }
+  })
+
+  test('revoking access during a permission probe or ctx read prevents dispatch or disclosure', async () => {
+    for (const ctx of [false, true]) {
+      const f = await topicFixture()
+      try {
+        const requestId = await f.start()
+        f.advance(1)
+        f.clients.get('A')!.recentMessages = async () => {
+          await f.store.saveBot({ ...f.store.getBot('A')!, allowedChatIds: '' })
+          return [{ chatId: 'group', threadId: 'topic', messageId: 'root', msgType: 'text', content: '不可见', createTimeMs: 1 }]
+        }
+        if (ctx) assert.equal((await f.engine.handleBotContext({ requestId })).context, undefined)
+        else assert.equal((await f.incoming('A', follow)).handled, false)
+        assert.equal(f.calls.length, 1)
+      } finally { await f.close() }
+    }
+  })
+
+  test('ordinary relay changes handler only on successful dispatch', async () => {
+    for (const success of [true, false]) {
+      const f = await topicFixture(0)
+      try {
+        const first = await f.start()
+        f.behavior.dispatch = async () => ({ accepted: success, statusCode: success ? 200 : 400 })
+        assert.equal((await f.done(first, 'R')).relay?.ok, success)
+        f.behavior.dispatch = async () => ({ accepted: true, statusCode: 200 })
+        f.advance(1)
+        assert.equal((await f.incoming(success ? 'A' : 'R', follow)).handled, false)
+        await f.start(success ? 'R' : 'A', follow)
+      } finally { await f.close() }
+    }
+  })
+})

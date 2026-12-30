@@ -714,7 +714,7 @@ export const setUsageAttributionEnabled = (enabled: boolean) =>
   )
 
 export const changeRelay = (input: import('../types').RelayChange) =>
-  snapRpc(() => plugin.request('settings.changeRelay', input), 'retry' in input ? '已核对处理，请查看交接状态' : '已更新交接设置')
+  snapRpc(() => plugin.request('settings.changeRelay', input), 'retry' in input ? '已核对处理，请查看交接状态' : 'topicSessions' in input ? '已更新话题会话设置' : '已更新交接设置')
 
 export const setGroupRelaySettings = (input: { enabled?: boolean; maxRounds?: number }) => {
   const success =
