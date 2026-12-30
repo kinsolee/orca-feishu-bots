@@ -1242,9 +1242,14 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     let snap = makeSnapshot({
       bots: [SAMPLE_BOT],
       settings: { callbackPort: 0, requestTimeoutSec: 600, autoConnect: true, enableUsageAttribution: true, enableGroupRelay: true, groupRelayMaxRounds: 3 },
+      relayControl: {
+        groups: [{ key: 'group-key', label: '示例群', rounds: 0 }], timeouts: {},
+        pending: [{ id: 'source', revision: 4, childId: 'child', label: '派发待核对', unknown: true }]
+      },
       recentRequests: [relayReq],
       stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1, retainedRequests: 1 }
     })
+    const changes: unknown[] = []
     const relayUpdates: Array<{ enabled?: boolean; maxRounds?: number }> = []
 
     const host = mockHost({
@@ -1257,6 +1262,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
           hasMore: false,
           summary: { count: 1, totalTokens: 0, primaryTokens: 0, downstreamTokens: 0, costUsd: 0, hasUnpricedModels: false, unattributedCount: 0 }
         }),
+        'settings.changeRelay': input => { changes.push(input); return snap },
         'settings.setGroupRelay': (input) => {
           relayUpdates.push(input)
           snap = {
@@ -1286,6 +1292,15 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     await panel.select({ label: '接力最大轮次' }, '2')
     assert.deepEqual(relayUpdates[0], { maxRounds: 2 })
     assert.equal(panel.valueOf({ label: '接力最大轮次' }), '2')
+
+    await panel.select({ label: '示例群' }, '12')
+    await panel.select({ label: SAMPLE_BOT.name + ' · 回调时限' }, '7200')
+    await panel.press({ role: 'button', text: '已核对未送达，重试此步' })
+    assert.deepEqual(changes, [
+      { group: 'group-key', rounds: 12 },
+      { bot: SAMPLE_BOT.id, seconds: 7200 },
+      { retry: 'source', revision: 4, confirmed: true }
+    ])
 
     await panel.toggle({ label: '群聊多机器人接力' })
     assert.deepEqual(relayUpdates[1], { enabled: false })

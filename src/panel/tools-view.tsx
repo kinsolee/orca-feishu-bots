@@ -136,7 +136,7 @@ export function ToolsView(props: { snapshot: BridgeSnapshot }) {
           />
           {isGroupRelayEnabled(snapshot.settings) ? (
             <Select
-              label="未单独设置的群 · 接力最大轮次"
+              label="接力最大轮次"
               value={String(resolveGroupRelayMaxRounds(snapshot.settings))}
               options={GROUP_RELAY_ROUND_OPTIONS}
               disabled={busy}
