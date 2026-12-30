@@ -54,6 +54,10 @@ async function forwardToWorker(msg: Record<string, unknown>): Promise<Record<str
     } catch (err) {
       cachedRuntime = null
       const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')
+      if (params?.name === 'feishu' && params.arguments?.op === 'send') {
+        const reason = isTimeout ? '桥接请求超时' : '桥接连接失败，地址可能已失效'
+        throw new Error(reason + '，消息可能已送达。请先核对，重试时使用同一请求编号，不要换编号。')
+      }
       if (isTimeout || attempt === 1) throw err
       continue
     }

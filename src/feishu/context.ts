@@ -112,13 +112,15 @@ export function parseRawMessageItems(rawItems: unknown): FeishuMessageItem[] {
   for (const entry of rawItems as unknown[]) {
     if (!isPlainObject(entry)) continue
     const raw = entry as {
-      message_id?: string; msg_type?: string; create_time?: string; deleted?: boolean; upper_message_id?: string
+      chat_id?: string; thread_id?: string; message_id?: string; msg_type?: string; create_time?: string; deleted?: boolean; upper_message_id?: string
       sender?: { id?: string; sender_type?: string }; body?: { content?: string }
       mentions?: Array<{ key?: string; id?: string | { open_id?: string }; name?: string }>
     }
     if (!raw.message_id) continue
     const created = Number(raw.create_time)
     items.push({
+      ...(raw.chat_id ? { chatId: raw.chat_id } : {}),
+      ...(raw.thread_id ? { threadId: raw.thread_id } : {}),
       messageId: raw.message_id, msgType: raw.msg_type ?? 'text', content: raw.body?.content ?? '',
       createTimeMs: Number.isFinite(created) ? created : 0,
       senderId: raw.sender?.id || undefined, senderType: raw.sender?.sender_type || undefined,
