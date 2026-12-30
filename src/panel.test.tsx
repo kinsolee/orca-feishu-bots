@@ -1296,10 +1296,14 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     await panel.select({ label: '示例群' }, '12')
     await panel.select({ label: SAMPLE_BOT.name + ' · 回调时限' }, '7200')
     await panel.press({ role: 'button', text: '已核对未送达，重试此步' })
+    await panel.press({ role: 'button', text: '已送达，继续' })
+    await panel.press({ role: 'button', text: '放弃' })
     assert.deepEqual(changes, [
       { group: 'group-key', rounds: 12 },
       { bot: SAMPLE_BOT.id, seconds: 7200 },
-      { retry: 'source', revision: 4, confirmed: true }
+      { retry: 'source', revision: 4, confirmed: true },
+      { retry: 'source', revision: 4, confirmed: true, action: 'delivered' },
+      { retry: 'source', revision: 4, confirmed: true, action: 'abandon' }
     ])
 
     await panel.toggle({ label: '群聊多机器人接力' })

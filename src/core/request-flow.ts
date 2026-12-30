@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from '../bridge/callback-server'
 import { buildNotifyCard, buildStageCard, type BuildStageCardParams } from '../feishu/cards'
+import { canFallbackReply } from '../feishu/outbound-policy'
 import type { FeishuClient, FeishuIncomingMessage, FeishuReplyResult } from '../feishu/types'
 import type { BotProfile, BridgeRequestRecord, ConversationBinding, FeishuChatType, OwnerPairingState } from '../types'
 import { buildBotScope, evaluateNotifyTarget, parseAllowedChatIds, type NotifyTargetDecision } from './guard'
@@ -187,13 +188,22 @@ async function deliverCardPatchOrNew(params: {
   const { env, client, record, effectiveOwnerDm, canPatch, patchCard, fallbackCard, uuid, usePostNewFallback } = params
   let lastError = ''
   if (canPatch && record.progressMessageId) {
-    try {
-      await client.patchCard(record.progressMessageId, patchCard)
-      return { ok: true, reply: { messageId: record.progressMessageId, repliedInThread: record.repliedInThread ?? false }, patched: true }
-    } catch (err) {
-      lastError = errText(err)
-      if (record.relayBinding) return { ok: false, error: lastError }
-      env.log(`patch card failed for ${record.requestId}, sending new card: ${lastError}`)
+    // Repeating a PATCH to the same card is idempotent. Switch to POST only
+    // after a definite rejection. An ambiguous POST must never be replayed.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await client.patchCard(record.progressMessageId, patchCard)
+        return { ok: true, reply: { messageId: record.progressMessageId, repliedInThread: record.repliedInThread ?? false }, patched: true }
+      } catch (err) {
+        lastError = errText(err)
+        const status = (err as { feishuStatus?: number } | null)?.feishuStatus
+        if (record.relayBinding && !canFallbackReply(err) && status !== 404 && status !== 410) {
+          if (!attempt) continue
+          return { ok: false, error: lastError }
+        }
+        env.log(`patch card failed for ${record.requestId}, sending new card: ${lastError}`)
+        break
+      }
     }
   }
   try {

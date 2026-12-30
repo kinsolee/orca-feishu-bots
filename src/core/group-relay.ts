@@ -386,6 +386,9 @@ export function attachGroupRelayPromptContext(params: {
       `[GroupRelay: round ${depth}/${maxRounds};${chainPart} peers: ${peerNames.join(', ')}; ` +
       `to hand off after your reply, call feishu(op="done", id="${record.requestId}", t="<your reply>", to="<peer>", msg="<task>"). ` +
       `Hand off at most 1 peer only when needed; plain @mentions in t do NOT trigger relay.]`
+  } else if (enabled && policy?.authorized) {
+    header = `[GroupRelay: round ${depth}/${maxRounds}; chain: ${relayChain.join(' -> ')}; 当前无可用交接目标。` +
+      `正常完成用 feishu(op="done", id="${record.requestId}", t="<your reply>")。确需交接时仍可传 to，插件会拒绝超限交接并提醒主人。]`
   } else {
     const stopReason =
       depth >= maxRounds
@@ -398,7 +401,7 @@ export function attachGroupRelayPromptContext(params: {
       `finish with feishu(op="done", id="${record.requestId}", t="<your reply>") WITHOUT "to".]`
   }
 
-  if (policy && canRelay) header += ' 离线目标会排队等待重连。'
+  if (policy && canRelay) header += ' 离线目标会排队等待重连。确需交给已达上限的目标时仍可传 to，插件会拒绝并提醒主人。'
   if (policy?.authorized && sourceBot.enableNeedsYou && record.targetBot === sourceBot.targetBot) {
     header += `\n如需主人决定，请将 Feishu-Request: ${record.requestId} 单独放在本次事项 ask 的 context 第一行，等待插件回读后另发正式请求。该决定不替代 Orca 原生批准。`
   }

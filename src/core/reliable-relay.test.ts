@@ -21,11 +21,12 @@ async function fixture(rounds = 8) {
   const calls: BotDispatchPayload[] = []
   const replies: Parameters<NonNullable<FeishuClient['replyMessage']>>[0][] = []
   const cards: Record<string, unknown>[] = []
-  const patches: string[] = []
+  const patches: string[] = [], rendered: string[] = []
   const clients = new Map<string, FeishuClient>()
   const behavior = {
     dispatch: async (_payload: BotDispatchPayload) => ({ accepted: true, statusCode: 200 }),
-    failReply: false, failPatch: false
+    failReply: false, failPatch: false, revoked: false, transient: false, disconnect: false,
+    failVerify: false, afterPost: () => {}
   }
   const dispatcher: BotDispatcher = { async dispatch(p) { calls.push(p); return behavior.dispatch(p) } }
   const actor = { kind: 'bot', botId: 'actor' }
@@ -47,10 +48,18 @@ async function fixture(rounds = 8) {
         botInfoStatus: 'ok', botInfoRetryCount: 0 }),
       async refreshBotInfo() { return { openId: 'bot-' + id } },
       async getMessage() { return [] }, async addReaction() { return null }, async deleteReaction() {},
-      async patchCard(mid) { patches.push(mid); if (behavior.failPatch) throw new Error('no ack') },
+      async patchCard(mid, card) {
+        patches.push(mid)
+        rendered.push(JSON.stringify(card))
+        if (behavior.revoked) throw Object.assign(new Error('revoked'), { feishuCode: 230011, feishuStatus: 400 })
+        if (behavior.transient) { behavior.transient = false; throw new Error('reset') }
+        if (behavior.failPatch) throw new Error('no ack')
+      },
       async replyCard() { return { messageId: 'initial-' + sequence, repliedInThread: true } },
       async replyMessage(p) {
         replies.push(p)
+        if (behavior.disconnect) offline.add(id)
+        behavior.afterPost()
         if (behavior.failReply) throw new Error('no ack')
         return { messageId: 'reply-' + replies.length, repliedInThread: p.replyInThread }
       },
@@ -65,7 +74,10 @@ async function fixture(rounds = 8) {
       checkDecision: (id, ref) => questions.verify(id, ref) })
     questions = new NeedsYou({ now, storage, store, dispatcher, log() {}, client: id => clients.get(id), relay: engine.reliable,
       reader: { async list() { return { botId: actor.botId, items: [structuredClone(detail.item)] } },
-        async show() { return structuredClone(detail) } } })
+        async show() {
+          if (behavior.failVerify && engine.reliable.ledger.pending().some(e => e.decision)) throw new Error('read failed')
+          return structuredClone(detail)
+        } } })
     return engine
   }
   let engine = boot()
@@ -120,7 +132,7 @@ async function fixture(rounds = 8) {
     detail.item.version++
     detail.item.question = null
   }
-  return { storage, group, settings, calls, replies, patches, cards, offline, behavior, detail, click, confirm,
+  return { storage, group, settings, calls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm,
     get store() { return store }, get engine() { return engine }, get questions() { return questions },
     control, incoming, start, done, walk, restart, advance(ms: number) { clock += ms },
     async close() { engine.dispose(); await questions.stop() } }
@@ -155,7 +167,10 @@ describe('Reliable relay', () => {
       assert.equal(last.relay?.available_peers.includes(target), false)
       assert.equal(last.relay?.max_rounds, rounds)
       if (rounds === 8 && path.length === 7) assert.ok(last.relay?.available_peers.includes('D'))
-      else assert.ok(last.text.includes('DO NOT RELAY'))
+      else {
+        assert.equal(last.relay?.can_relay, false)
+        assert.ok(last.text.includes('仍可传 to') && !last.text.includes('DO NOT RELAY'))
+      }
       assert.equal((await f.done(id, target)).relay?.code, code)
       const notice = f.replies.at(-1)!
       assert.equal(notice.messageId, 'root')
@@ -301,10 +316,13 @@ describe('Durable handoff boundaries', () => {
         await f.restart()
         await f.engine.flushPendingDeliveries()
         const row = f.control().pending[0]
+        let expectedChild = next
         if (!c.patches && !row && !f.calls.length) {
           // Intent itself was not committed. Only the caller can retry.
           assert.equal(c.key, JOURNAL)
-          assert.equal((await f.done(id, 'R')).relay?.ok, true)
+          const retried = await f.done(id, 'R')
+          assert.equal(retried.relay?.ok, true)
+          expectedChild = retried.relay!.request_id!
         } else if (row) {
           assert.equal(row.unknown, true)
           assert.equal(f.calls.length, 0)
@@ -317,8 +335,11 @@ describe('Durable handoff boundaries', () => {
           await f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true })
         }
         assert.equal(c.calls - 1 + f.calls.length, 1)
-        assert.equal(c.replies + f.replies.length, 1)
-        assert.equal(c.patches + f.patches.length, 1)
+        const recoveredAnswer = row?.label.includes('答复') ? 1 : 0
+        assert.equal(f.replies.filter(r => r.uuid === id + '-completed').length, recoveredAnswer)
+        assert.equal(c.patches + f.patches.length + recoveredAnswer, 1)
+        assert.equal(c.replies + f.replies.filter(r => r.uuid === expectedChild).length, 1)
+        assert.equal(c.replies + f.replies.length, 1 + recoveredAnswer)
         if (c.data.has(JOURNAL) && f.store.getRequest(next)) assert.equal(f.store.getRequest(next)?.status, 'dispatched')
         assert.deepEqual(f.control().pending, [])
       }
@@ -489,12 +510,15 @@ describe('Recovery with changing state', () => {
 })
 
 describe('Opt-in limits and decision persistence', () => {
-  test('one hop stops without an explicit next target and an unknown notice is not repeated', async () => {
+  test('one hop finishes silently without to and an explicit unknown notice is not repeated', async () => {
     const f = await fixture(1)
     try {
       const id = await f.walk('AR')
+      assert.equal((await f.done(id)).relay, undefined)
+      assert.equal(f.replies.filter(r => r.msgType === 'text').length, 0)
+      const next = await f.walk('AR')
       f.behavior.failReply = true
-      assert.equal((await f.done(id)).relay?.code, 'relay_unknown')
+      assert.equal((await f.done(next, 'V')).relay?.code, 'relay_unknown')
       await f.restart()
       assert.equal(f.replies.filter(r => r.msgType === 'text').length, 1)
       assert.ok(f.control().pending[0].label.includes('提醒'))
@@ -549,6 +573,238 @@ describe('Opt-in limits and decision persistence', () => {
           assert.equal(f.calls.length + w.dispatched, 1)
           if (f.calls.length) assert.equal(f.calls[0].relay?.relay_depth, 0)
         }
+      }
+    } finally { await f.close() }
+  })
+})
+
+describe('Reliable relay recovery regressions', () => {
+  for (const change of ['target revoked', 'disabled', 'crash after intent', 'group disabled', 'source revoked']) {
+    test('source reply independent of handoff: ' + change, async () => {
+      const f = await fixture()
+      try {
+        const id = await f.start()
+        if (change === 'crash after intent') {
+          await f.engine.reliable.prepare(f.store.getRequest(id)!, f.store.getBot('A')!, { answer: '完成', relayTo: 'R' })
+        } else {
+          f.offline.add('A')
+          await f.done(id, 'R')
+        }
+        if (change === 'disabled') f.settings.enableGroupRelay = false
+        else if (change === 'group disabled') await f.engine.reliable.change({ group: f.group, rounds: 0 })
+        else await f.store.saveBot({ ...f.store.getBot(change === 'source revoked' ? 'A' : 'R')!, allowedChatIds: '' })
+        f.offline.clear()
+        await f.restart()
+        await f.engine.flushPendingDeliveries()
+        const row = f.store.getRequest(id)
+        assert.equal(row?.status, 'posted')
+        if (change === 'source revoked') assert.equal(f.patches.length, 0)
+        else {
+          assert.equal(row?.outcome, 'completed')
+          assert.equal(row?.finalAnswer, '完成')
+          assert.equal(f.patches.length, 1)
+        }
+        assert.equal(f.calls.length, 1)
+        assert.deepEqual(f.control().pending, [])
+      } finally { await f.close() }
+    })
+  }
+
+  for (const location of ['main', 'new thread', 'after clear']) test('cancel from ' + location, async () => {
+    const f = await fixture()
+    try {
+      const main = { threadId: undefined, rootId: undefined }
+      const id = await f.start('A', main)
+      if (location === 'after clear') {
+        f.offline.add('R')
+        await f.done(id, 'R')
+        await f.store.clearHistoryAndStats()
+      }
+      await f.incoming('A', { text: '@mention /cancel', ...(location === 'main' ? main : { rootId: 'm-1', threadId: 'new' }) })
+      if (location !== 'after clear') {
+        assert.equal(f.store.getRequest(id)?.relayCancelled, true)
+        assert.equal((await f.done(id, 'R')).code, 'already_settled')
+      }
+      f.offline.clear()
+      await f.restart()
+      assert.equal(f.calls.length, 1)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('topic notice only once per rolling window across bots and restarts', async () => {
+    const f = await fixture()
+    try {
+      for (let window = 1; window <= 2; window++) {
+        for (let i = 0; i < 40; i++) assert.equal((await f.done(await f.start(), 'R')).relay?.ok, true)
+        for (const bot of ['A', 'D']) assert.equal((await f.done(await f.start(bot))).relay, undefined)
+        assert.equal(f.replies.filter(p => p.msgType === 'text').length, window - 1)
+        assert.equal((await f.done(await f.start(), 'R')).relay?.code, 'relay_topic_limit')
+        await f.store.clearHistoryAndStats()
+        await f.restart()
+        const a = await f.start('D', { rootId: undefined }), b = await f.start('V', { threadId: undefined })
+        const again = await Promise.all([f.done(a, 'R'), f.done(b, 'A')])
+        assert.ok(again.every(x => x.relay?.code === 'relay_topic_limit'))
+        assert.equal(f.replies.filter(p => p.msgType === 'text').length, window)
+        f.advance(DAY)
+      }
+    } finally { await f.close() }
+  })
+
+  for (const mode of ['transient', 'revoked', 'manual']) test('source card recovery: ' + mode, async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.behavior.transient = mode === 'transient'
+      f.behavior.revoked = mode === 'revoked'
+      f.behavior.failPatch = mode === 'manual'
+      if (mode === 'manual') {
+        assert.equal((await f.done(id, 'R')).relay?.code, 'relay_unknown')
+        const row = f.control().pending[0]
+        assert.equal(f.replies.length, 0)
+        const count = f.patches.length
+        await f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true })
+        assert.equal(f.patches.length, count)
+        assert.equal(f.calls.length, 2)
+      } else assert.equal((await f.done(id)).ok, true)
+      assert.equal(f.store.getRequest(id)?.status, 'posted')
+      if (mode === 'transient') {
+        assert.deepEqual(f.patches, ['initial-1', 'initial-1'])
+        assert.equal(f.replies.length, 0)
+      } else assert.equal(f.replies[0].uuid, id + '-completed')
+    } finally { await f.close() }
+  })
+
+  for (const to of [undefined, 'R']) test('lost replacement receipt waits for confirmation: ' + (to ? 'disabled relay' : 'plain reply'), async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      if (to) f.settings.enableGroupRelay = false
+      f.behavior.revoked = f.behavior.failReply = true
+      assert.equal((await f.done(id, to)).ok, false)
+      await f.restart()
+      await f.engine.flushPendingDeliveries()
+      assert.equal(f.replies.length, 1)
+      const row = f.control().pending[0]
+      assert.equal(row.unknown, true)
+      f.behavior.failReply = false
+      await f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true })
+      assert.deepEqual(f.replies.map(r => r.uuid), [id + '-completed', id + '-completed'])
+      assert.equal(f.patches.length, 1)
+      assert.equal(f.calls.length, 1)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('a superseded decision ends a pending read retry without dispatch', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      await f.questions.poll()
+      f.click()
+      await f.questions.poll()
+      f.confirm(f.calls[1])
+      f.behavior.failVerify = true
+      await f.questions.poll()
+      assert.equal(f.control().pending.length, 1)
+      f.behavior.failVerify = false
+      f.detail.item.version++
+      f.detail.item.status = 'done'
+      await f.questions.poll()
+      assert.equal(f.calls.length, 2)
+      assert.ok(f.rendered.at(-1)?.includes('未续跑'))
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('active thread keeps its original root alias beyond a day', async () => {
+    const f = await fixture()
+    try {
+      await f.done(await f.start(), 'R')
+      f.advance(DAY / 2)
+      for (let i = 0; i < 39; i++) assert.equal((await f.done(await f.start('V', { rootId: undefined }), 'D')).relay?.ok, true)
+      f.advance(DAY / 2 + 1)
+      await f.done(await f.start('D', { rootId: 'another', threadId: 'another' }), 'A')
+      await f.restart()
+      const hop = async () => (await f.done(await f.start('A', { threadId: undefined }), 'R')).relay
+      assert.equal((await hop())?.ok, true)
+      assert.equal((await hop())?.code, 'relay_topic_limit')
+    } finally { await f.close() }
+  })
+
+  for (const mode of ['disconnect', 'read failure', 'cancelled', 'version changed']) test('decision continuation: ' + mode, async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      await f.questions.poll()
+      assert.equal(f.click(), 'info')
+      await f.questions.poll()
+      f.confirm(f.calls[1])
+      f.behavior.disconnect = mode === 'disconnect'
+      f.behavior.failVerify = mode === 'read failure'
+      if (mode === 'cancelled') await f.incoming('A', { text: '@mention /cancel' })
+      if (mode === 'version changed') f.behavior.afterPost = () => { f.detail.item.version++ }
+      await f.questions.poll()
+      assert.equal(f.calls.length, 2)
+      f.offline.clear()
+      f.behavior.failVerify = f.behavior.disconnect = false
+      await f.questions.poll()
+      await f.questions.poll()
+      if (mode === 'cancelled' || mode === 'version changed') {
+        assert.equal(f.calls.length, 2)
+        assert.ok(f.rendered.at(-1)?.includes('未续跑'))
+      } else {
+        assert.equal(f.calls.length, 3)
+        assert.equal(f.calls[2].relay?.relay_depth, 0)
+        assert.equal(f.replies.length, 1)
+      }
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('ctx returns the full answer after offline history clear and restart', async () => {
+    const f = await fixture()
+    try {
+      f.offline.add('R')
+      const requestId = await f.start()
+      const answer = '正文'.repeat(4500) + '尾部'
+      await f.engine.handleBotComplete({ requestId, answer, relayTo: 'R' })
+      await f.store.clearHistoryAndStats()
+      f.offline.clear()
+      await f.restart()
+      await f.restart()
+      assert.equal(f.calls.length, 2)
+      const result = await f.engine.handleBotContext({ requestId })
+      assert.equal(result.ok, true)
+      assert.equal(result.context?.length, answer.length)
+      assert.equal(result.context, answer)
+    } finally { await f.close() }
+  })
+
+  for (const stage of ['answer', 'card', 'dispatch', 'notice', 'abandon']) test('resolve uncertain ' + stage, async () => {
+    const f = await fixture(1)
+    try {
+      const id = stage === 'notice' ? await f.walk('AR') : await f.start()
+      f.behavior.failPatch = stage === 'answer' || stage === 'abandon'
+      f.behavior.failReply = stage === 'card' || stage === 'notice'
+      if (stage === 'dispatch') f.behavior.dispatch = async () => ({ accepted: false, statusCode: 503 })
+      await f.done(id, 'D')
+      const row = f.control().pending[0], patches = f.patches.length
+      f.behavior.failPatch = f.behavior.failReply = false
+      const action = stage === 'abandon' ? 'abandon' : 'delivered'
+      const resolve = () => f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true, action })
+      await Promise.all([resolve(), resolve()])
+      await f.restart()
+      await f.engine.flushPendingDeliveries()
+      assert.equal(f.patches.length, patches)
+      assert.equal(f.replies.length, stage === 'abandon' ? 0 : stage === 'notice' ? 2 : 1)
+      assert.equal(f.calls.length, stage === 'abandon' ? 1 : 2)
+      assert.deepEqual(f.control().pending, [])
+      if (stage === 'dispatch') {
+        f.advance(11 * minute)
+        assert.deepEqual(await f.engine.sweepTimeouts(), [row.childId])
       }
     } finally { await f.close() }
   })

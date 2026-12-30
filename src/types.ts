@@ -25,7 +25,7 @@ export interface RelayControl {
   pending: { id: string; childId: string; label: string; unknown: boolean; revision: number }[]
 }
 export type RelayChange = { group: string; rounds: number } | { bot: string; seconds: number } |
-  { retry: string; revision: number; confirmed: boolean }
+  { retry: string; revision: number; confirmed: boolean; action?: 'delivered' | 'abandon' }
 
 export interface GlobalSettings {
   callbackPort: number

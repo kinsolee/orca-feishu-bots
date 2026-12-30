@@ -15,7 +15,7 @@ import { createKeyedSerialQueue } from './utils'
 
 interface Hooks {
   lookup(): RelayBotLookupEnv
-  answer(source: Row): Promise<CallbackOutcome>
+  answer(source: Row, mode?: 'new' | 'delivered'): Promise<CallbackOutcome>
   retire(id: string): Promise<void>
   dispatched(child: Row): Promise<void>
   checkDecision(bot: string, ref: DecisionRef): Promise<boolean>
@@ -49,36 +49,29 @@ export class ReliableRelay {
   async prepare(source: Row, bot: BotProfile, input: { answer: string; type?: 'text'; relayTo?: unknown; relayPrompt?: string }) {
     if (this.ledger.get(source.requestId) || this.ledger.replaced(source.requestId) || source.relayCancelled ||
         (source.outcome && (source.outcome !== 'timeout' || source.deliveredLate))) return alreadySettledOutcome(source)
-    const policy = this.ledger.policy(source, bot)
-    if (!policy?.authorized || this.env.getSettings().enableGroupRelay === false) return
-    const check = () => this.validate(source, bot, input.relayTo)
-    const initial = check()
-    let stopReason: string | undefined
-    if (input.relayTo === undefined) {
-      if ((source.relayDepth ?? 0) >= policy.max) stopReason = 'relay_max_rounds'
-      else if (policy.remaining <= 0) stopReason = 'relay_topic_limit'
-      else if ((source.relayDepth ?? 0) >= 3) {
-        const choices = this.hooks.lookup().bots.map(peer => this.validate(source, bot, peer.name))
-        if (!choices.some(c => c.ok) && choices.some(c => !c.ok && c.code === 'relay_direction_limit')) {
-          stopReason = 'relay_direction_limit'
-        }
-      }
-      if (!stopReason) return
-    } else if (!initial.ok && !limitCodes.includes(initial.code)) return
+    const answer = { ...source, usage: undefined, attachments: undefined, progressHistory: [], rawText: '',
+      finalAnswer: truncateRunes(input.answer, CARD_TEXT_LIMITS.answer), finalReplyType: input.type }
+    let rejection: RelayCallbackResult | undefined
     await this.ledger.create(source.requestId, bot, () => {
-      const result = check()
-      const reason = stopReason ?? (result.ok ? undefined : result.code)
+      const result = input.relayTo === undefined ? undefined : this.validate(source, bot, input.relayTo)
+      // Even when there is no eligible handoff, a replacement POST can lose
+      // its receipt. Journal only the reply, without reserving any quota.
+      if (!result || (!result.ok && !limitCodes.includes(result.code))) {
+        rejection = result
+        return { source: answer, replyOnly: true, childId: source.requestId, targetId: bot.id,
+          targetBinding: this.ledger.binding(bot), task: '', prompt: '' }
+      }
+      const reason = result.ok ? undefined : result.code
       const target = result.ok ? result.targetBot : bot
       const root = this.env.store.peekRequest(source.rootRequestId ?? source.requestId)
       const task = truncateRunes(input.relayPrompt?.trim() || '请基于上一位机器人的群聊回复继续接力处理。', 400)
       const clean = (s: string) => target.enableMemberAccess ? neutralizeMemberText(s) : s
-      return { source: { ...source, usage: undefined, attachments: undefined, progressHistory: [], rawText: '',
-          finalAnswer: truncateRunes(input.answer, CARD_TEXT_LIMITS.answer), finalReplyType: input.type },
+      return { source: answer,
         targetId: target.id, targetBinding: this.ledger.binding(target), childId: 'req_' + randomUUID(), task, reason,
         prompt: buildRelayHandoffPrompt({ rootPrompt: clean(root?.promptText || source.promptText), fromBotName: clean(bot.name),
           previousAnswer: clean(input.answer), previousRequestId: source.requestId, handoffTask: clean(task) }) }
     })
-    return { ok: true }
+    return { ok: true, relay: rejection }
   }
 
   bindSource(botId: string, context: string | undefined, at: number) {
@@ -91,15 +84,24 @@ export class ReliableRelay {
         !this.ledger.replaced(source.requestId) && this.env.getSettings().enableGroupRelay !== false) return source.requestId
   }
 
-  async decision(botId: string, requestId: string, ref: DecisionRef) {
+  async decision(botId: string, requestId: string, ref: DecisionRef, current: boolean) {
     await this.ledger.load()
     const id = digest([ref.uid, ref.event])
     const source = this.env.store.getRequest(requestId)
     const bot = this.env.store.getBot(botId)
-    if (this.ledger.replaced(requestId) || this.ledger.get(requestId)?.job) return
-    if (!source || !bot || source.botId !== botId || source.targetBot !== bot.targetBot || source.relayToRequestId ||
-        source.outcome === 'failed' || !this.ledger.authorized(source, bot) || this.env.getSettings().enableGroupRelay === false) return
-    if (!this.ledger.get(id)) {
+    const existing = this.ledger.get(id)
+    if (existing) {
+      if (existing.replaces !== requestId) return { stopped: '已有其他请求处理此决定' }
+      if (!existing.job) return { stopped: existing.stopped }
+    } else {
+      if (!current) return { stopped: '决定已失效或事项状态已变化' }
+      if (this.ledger.replaced(requestId) || this.ledger.get(requestId)?.job || source?.relayToRequestId) {
+        return { stopped: '原请求已交接或已有其他决定' }
+      }
+      if (!source || !bot || source.botId !== botId || source.targetBot !== bot.targetBot ||
+          source.outcome === 'failed' || !this.ledger.authorized(source, bot) || this.env.getSettings().enableGroupRelay === false) {
+        return { stopped: '原请求已取消或授权已失效' }
+      }
       await this.ledger.create(id, bot, () => ({
         source: { ...source, usage: undefined, attachments: undefined, rawText: '', finalAnswer: undefined, progressHistory: [] },
         decision: ref, childId: 'req_' + randomUUID(), targetId: botId, targetBinding: this.ledger.binding(bot),
@@ -108,7 +110,11 @@ export class ReliableRelay {
           JSON.stringify({ original: truncateRunes(source.promptText, 400), itemUid: ref.uid, ask: ref.event })
       }))
     }
-    await this.run(id)
+    // Existing intents always recheck the originally confirmed version. A
+    // later poll may retire a superseded intent but must not recreate it.
+    const result = await this.run(id)
+    const entry = this.ledger.get(id)
+    return entry?.job ? { pending: result.message || '等待恢复' } : { stopped: entry?.stopped }
   }
 
   // A callback proves receipt even when the webhook response was lost.
@@ -155,12 +161,16 @@ export class ReliableRelay {
 
   private async stop(e: Entry, message: string) {
     const job = e.job!
-    await this.env.store.updateRequest(job.source.requestId, r => ({ ...r, relayError: message }), { flush: true })
+    const undelivered = e.stage === 'prepared' || e.stage === 'replying'
+    await this.env.store.updateRequest(job.source.requestId, r => ({ ...r, relayError: message,
+      ...(undelivered && r.status !== 'posted' ? { status: 'posted' as const, outcome: 'failed' as const,
+        deliveryBlocked: true, errorMessage: message, completedAt: this.env.now() } : {})
+    }), { flush: true })
     const child = this.env.store.peekRequest(job.childId)
     if (child && !child.outcome && child.status === 'received') {
       await this.env.store.updateRequest(job.childId, r => ({ ...r, status: 'posted', outcome: 'failed', errorMessage: message }))
     }
-    await this.ledger.move(e, 'done', { charged: e.charged && e.stage === 'sending' })
+    await this.ledger.move(e, 'done', { charged: e.charged && e.stage === 'sending', stopped: message })
     return failure('relay_unauthorized', message)
   }
 
@@ -171,7 +181,9 @@ export class ReliableRelay {
     const message = `交接停在 ${bot.name.replace(/[<>]/g, '')}，${reason} 已走路线：${route}`
     await this.env.store.updateRequest(source.requestId, r => ({ ...r, relayError: message }))
     if (!client || !this.hooks.lookup().isBotOnline(bot.id)) return failure('relay_target_offline', message)
-    e = await this.ledger.move(e, 'notice', { charged: false })
+    const code = e.job!.reason!
+    e = await this.ledger.reserveNotice(e)
+    if (!e.job) return failure(code, message)
     if (!this.authorized(e.job!)) return this.stop(e, '原请求授权失效')
     const text = `<at user_id="${source.senderOpenId}">主人</at> ${message}`
     const params = { messageId: source.rootId || source.messageId, replyInThread: true, uuid: 'stop-' + source.requestId }
@@ -197,9 +209,48 @@ export class ReliableRelay {
     if (source.relayCancelled) return this.stop(e, '交接已取消')
     const posted = store.peekRequest(source.requestId)
     if (e.stage === 'replying' && posted?.status === 'posted' && posted.outcome === 'completed' && !posted.deliveryBlocked) {
+      if (job.replyOnly) {
+        await this.ledger.move(e, 'done')
+        return { ok: true }
+      }
       e = await this.ledger.move(e, 'ready')
     }
-    if (uncertain(e) && manual?.confirmed !== true) return failure('relay_unknown', '结果未知，请先核对后在设置中重试')
+    const answering = e.stage === 'prepared' || e.stage === 'replying'
+    if (answering && (!bot || !this.ledger.sourceAuthorized(source, bot) || posted?.relayCancelled ||
+        posted?.deliveryBlocked || posted?.outcome === 'failed')) return this.stop(e, '来源已取消或授权失效')
+    if (uncertain(e)) {
+      if (manual?.confirmed !== true) return failure('relay_unknown', '结果未知，请先核对后在设置中处理')
+      if (manual.action === 'abandon') return this.stop(e, '已人工放弃')
+      if (manual.action === 'delivered') {
+        if (e.stage === 'notice') {
+          await this.ledger.move(e, 'done')
+          return { ok: true }
+        }
+        if (e.stage === 'sending' && child) return this.finish(await this.ledger.move(e, 'accepted'))
+        if (e.stage === 'posting') {
+          await this.ledger.move(e, 'card', { job: { ...job, cardConfirmed: true } })
+          return this.resume(id)
+        }
+      }
+    }
+    // The owner's reply is independent of permission to launch the next hop.
+    if (answering) {
+      const mode = manual?.action === 'delivered' ? 'delivered' : e.stage === 'replying' ? 'new' : undefined
+      if (mode !== 'delivered' && !this.hooks.lookup().isBotOnline(source.botId)) {
+        return failure('relay_source_offline', '等待来源机器人连接')
+      }
+      e = await this.ledger.move(e, 'replying')
+      const result = await this.hooks.answer(source, mode)
+      if (!result.ok) {
+        if (result.code === 'forbidden' || result.code === 'already_settled') return this.stop(e, '来源已取消或授权失效')
+        return failure('relay_unknown', '来源答复待核对')
+      }
+      if (job.replyOnly) {
+        await this.ledger.move(e, 'done')
+        return result
+      }
+      e = await this.ledger.move(e, 'ready')
+    }
     if (bot && target && e.stage === 'retry' && !job.decision && this.hooks.lookup().isBotOnline(target.id)) {
       // The last slot may have been taken while offline. Reserve it again
       // under the journal lock or replace this attempt with a stop notice.
@@ -224,18 +275,13 @@ export class ReliableRelay {
       if (!check.ok && limitCodes.includes(check.code)) return failure('relay_target_offline', '等待目标重连后复核额度')
     }
     if (!bot || !target || !this.authorized(job)) return this.stop(e, '交接授权已失效或已取消')
-    if (job.decision && !this.hooks.lookup().isBotOnline(target.id)) return failure('relay_target_offline', '等待连接')
-    if (job.decision && !await this.hooks.checkDecision(target.id, job.decision)) return this.stop(e, '决定已失效')
-    if (job.decision) await this.hooks.retire(source.requestId)
-    if (e.stage === 'prepared' || e.stage === 'replying') {
-      if (!this.hooks.lookup().isBotOnline(bot.id)) return failure('relay_source_offline', '等待来源机器人连接')
-      e = await this.ledger.move(e, 'replying')
-      if (!this.authorized(job)) return this.stop(e, '来源已失效')
-      const result = await this.hooks.answer(source)
-      if (!result.ok) return failure('relay_unknown', '来源答复待核对')
-      e = await this.ledger.move(e, 'ready')
+    if (job.decision) {
+      const blocked = await this.checkDecision(e, target.id, job.decision)
+      if (blocked) return blocked
+      await this.hooks.retire(source.requestId)
     }
     if (job.reason) {
+      if (!limitCodes.includes(job.reason)) return this.stop(e, '交接授权已失效')
       const reason = job.reason === 'relay_direction_limit' ? '本链同方向已达 3 次。' :
         job.reason === 'relay_topic_limit' ? '话题滚动 24 小时已达 40 次。' : `本链已达 ${this.ledger.limit(bot, source.chatId)} 次。`
       return this.notice(e, bot, reason)
@@ -266,6 +312,10 @@ export class ReliableRelay {
       ...(!job.decision ? { relayParentRequestId: source.requestId, relayFromBotName: bot.name, relayFromBotId: bot.id } : {}),
       createdAt: now(), updatedAt: now(), deadlineAt: now() + this.timeout(target.id)
     }
+    if (!job.decision && !store.peekRequest(source.requestId)) {
+      // Restore the authorized source for the handoff's lazy ctx pointer.
+      await store.saveRequest({ ...source, status: 'posted', outcome: 'completed', postedAt: now(), completedAt: now() })
+    }
     if (!child) await store.saveRequest(record)
     if (!job.decision) await store.updateRequest(source.requestId, r => ({ ...r, relayToRequestId: record.requestId,
       relayToBotName: target.name, relayError: undefined }), { flush: true })
@@ -275,7 +325,8 @@ export class ReliableRelay {
       createdAt: store.getBinding(conv.conversationKey)?.createdAt ?? now(), updatedAt: now() })
 
     await store.flush()
-    if (!job.receipt) {
+    if (e.stage === 'sending' && manual?.action === 'delivered') return this.finish(await this.ledger.move(e, 'accepted'))
+    if (!job.receipt && !job.cardConfirmed) {
       e = await this.ledger.move(e, 'posting')
       if (!this.authorized(job)) return this.stop(e, '交接授权失效')
       const card = buildRecordCard(record, target, { stage: 'received' })
@@ -288,14 +339,17 @@ export class ReliableRelay {
         e = await this.ledger.move(e, 'card', { job: { ...job, receipt } })
       } catch { return failure('relay_unknown', '进度卡待核对') }
     }
-    const receipt = e.job!.receipt!
-    const updated = await store.updateRequest(record.requestId, r => ({ ...r, progressMessageId: receipt.messageId,
-      repliedInThread: receipt.repliedInThread, threadId: receipt.threadId ?? r.threadId }), { flush: true })
+    const receipt = e.job!.receipt
+    const updated = await store.updateRequest(record.requestId, r => ({ ...r, progressMessageId: receipt?.messageId,
+      repliedInThread: receipt?.repliedInThread ?? true, threadId: receipt?.threadId ?? r.threadId }), { flush: true })
     if (!updated || updated.outcome) return this.stop(e, '请求已取消')
     await this.ledger.observe(updated, target)
     const prompt = attachGroupRelayPromptContext({ record: updated, sourceBot: target, sourceOwnerState: owner,
       promptBody: job.prompt, settings: this.env.getSettings(), env: this.hooks.lookup() })
-    if (job.decision && !await this.hooks.checkDecision(target.id, job.decision)) return this.stop(e, '决定已失效')
+    if (job.decision) {
+      const blocked = await this.checkDecision(e, target.id, job.decision)
+      if (blocked) return blocked
+    }
     e = await this.ledger.move(e, 'sending')
     if (!this.authorized(job)) return this.stop(e, '交接授权失效')
     if (!this.hooks.lookup().isBotOnline(target.id)) {
@@ -317,6 +371,15 @@ export class ReliableRelay {
       return failure('relay_unknown', '派发待核对，请在设置中处理')
     }
     return this.finish(await this.ledger.move(e, 'accepted'))
+  }
+
+  private async checkDecision(e: Entry, botId: string, ref: DecisionRef) {
+    if (!this.hooks.lookup().isBotOnline(botId)) return failure('relay_target_offline', '等待连接')
+    const valid = await this.hooks.checkDecision(botId, ref).catch(() => undefined)
+    if (valid === undefined || !this.hooks.lookup().isBotOnline(botId)) {
+      return failure('relay_target_offline', '等待重新核对决定')
+    }
+    if (!valid) return this.stop(e, '决定已失效或事项版本已变化')
   }
 
   private async finish(e: Entry) {

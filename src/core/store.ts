@@ -182,7 +182,7 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
     : []
   const { finalAnswer: rawFinal, errorMessage: rawError, deliveryError: rawDelivery, relayError: rawRelayError, ...rest } = record
   const isDeepCompact = Boolean(record.compacted)
-  const finalAnswer = preview(rawFinal, isDeepCompact ? 48 : posted ? STORED_POSTED_TEXT_LIMIT : CARD_TEXT_LIMITS.answer)
+  const finalAnswer = preview(rawFinal, isDeepCompact ? 48 : posted && !record.relayBinding ? STORED_POSTED_TEXT_LIMIT : CARD_TEXT_LIMITS.answer)
   const errorMessage = preview(rawError, isDeepCompact ? 80 : posted ? 200 : CARD_TEXT_LIMITS.error)
   const deliveryError = preview(rawDelivery, isDeepCompact ? 120 : 240)
   const relayError = preview(rawRelayError, isDeepCompact ? 120 : 240)

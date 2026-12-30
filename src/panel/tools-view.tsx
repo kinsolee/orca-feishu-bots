@@ -183,6 +183,18 @@ export function ToolsView(props: { snapshot: BridgeSnapshot }) {
                   onPress={() => void changeRelay({ retry: row.id, revision: row.revision, confirmed: row.unknown })}>
                   {row.unknown ? '已核对未送达，重试此步' : '继续交接'}
                 </Button>
+                {row.unknown ? (
+                  <Row gap="xs" wrap>
+                    <Button size="xs" variant="outline" disabled={busy}
+                      onPress={() => void changeRelay({ retry: row.id, revision: row.revision, confirmed: true, action: 'delivered' })}>
+                      已送达，继续
+                    </Button>
+                    <Button size="xs" variant="outline" disabled={busy}
+                      onPress={() => void changeRelay({ retry: row.id, revision: row.revision, confirmed: true, action: 'abandon' })}>
+                      放弃
+                    </Button>
+                  </Row>
+                ) : null}
               </Stack>
             ))}
           </Stack>

@@ -19,6 +19,8 @@ export interface Job {
   prompt: string
   decision?: DecisionRef
   reason?: string
+  replyOnly?: boolean
+  cardConfirmed?: boolean
   receipt?: { messageId: string; threadId?: string; repliedInThread: boolean }
 }
 export interface Entry {
@@ -31,11 +33,13 @@ export interface Entry {
   job?: Job
   replaces?: string
   decision?: boolean
+  stopped?: string
+  topicNoticeAt?: number
 }
 
 export const uncertain = (e: Entry) => ['replying', 'posting', 'sending', 'notice'].includes(e.stage)
 const keyFor = (bot: BotProfile, chat: string) => digest([bot.domain, chat])
-const topics = (r: RecordRow, bot: BotProfile) => {
+const topics = (r: Pick<RecordRow, 'chatId' | 'messageId' | 'rootId' | 'threadId'>, bot: BotProfile) => {
   const group = keyFor(bot, r.chatId)
   return [digest([group, 'root', r.rootId || r.messageId]), ...(r.threadId ? [digest([group, 'thread', r.threadId])] : [])]
 }
@@ -83,7 +87,7 @@ export class RelayLedger {
     const pending = this.pending().map(e => ({
       id: e.id, childId: e.job!.childId, revision: e.revision, unknown: uncertain(e),
       label: (e.job!.source.relayChain ?? [e.job!.source.targetBot]).join(' → ') + ' · ' +
-        (this.store.getBot(e.job!.targetId)?.name ?? '已移除') + ' · ' +
+        (e.job!.replyOnly ? '' : (this.store.getBot(e.job!.targetId)?.name ?? '已移除') + ' · ') +
         ({ replying: '来源答复待核对', posting: '进度卡待核对', sending: '派发待核对', notice: '提醒待核对',
           retry: '未受理', ready: '等待连接', accepted: '已受理，待保存', prepared: '待答复', card: '待派发', done: '完成' })[e.stage]
     }))
@@ -120,11 +124,20 @@ export class RelayLedger {
     const owner = this.store.peekOwnerState(bot.id)
     return digest([bot.id, bot.domain, bot.appId, owner.ownerOpenId, owner.pairedAt, bot.targetBot, bot.webhookUrl, bot.botRoutes])
   }
-  authorized(r: RecordRow, bot: BotProfile) {
+  sourceAuthorized(r: RecordRow, bot: BotProfile) {
     return !!r.relayBinding && r.relayBinding === this.binding(bot) && !r.relayCancelled && !r.denialReason &&
       r.kind !== 'notify' && r.chatType === 'group' && !r.ownerDm && bot.groupReplyMode !== 'owner-dm' &&
       (!r.senderRole || r.senderRole === 'owner') && !!r.senderOpenId && this.store.peekOwnerState(bot.id).ownerOpenId === r.senderOpenId &&
-      parseAllowedChatIds(bot.allowedChatIds).includes(r.chatId) && !!this.limit(bot, r.chatId)
+      parseAllowedChatIds(bot.allowedChatIds).includes(r.chatId)
+  }
+  authorized(r: RecordRow, bot: BotProfile) {
+    return this.sourceAuthorized(r, bot) && !!this.limit(bot, r.chatId)
+  }
+
+  topicMatcher(msg: Parameters<typeof topics>[0], bot: BotProfile) {
+    const keys = msg.threadId || msg.rootId ? this.aliases(topics(msg, bot)) : undefined
+    return (r: RecordRow) => r.botId === bot.id && r.chatId === msg.chatId &&
+      (keys ? topics(r, bot).some(k => keys.has(k)) : !r.threadId && !r.rootId)
   }
 
   policy(r: RecordRow, bot: BotProfile, except?: string) {
@@ -134,21 +147,21 @@ export class RelayLedger {
     let remaining = 40
     for (const e of this.entries.values()) {
       if (e.id !== except && e.charged && (e.stage !== 'done' || e.at > this.now() - DAY) &&
-          e.topics.some(t => aliases.includes(t))) remaining--
+          e.topics.some(t => aliases.has(t))) remaining--
     }
     return { max, remaining, authorized: this.authorized(r, bot) }
   }
 
-  private aliases(ids: string[]) {
+  private aliases(ids: string[], entries = this.entries) {
     const keys = new Set(ids)
     let size
     do {
       size = keys.size
-      for (const e of this.entries.values()) {
+      for (const e of entries.values()) {
         if (e.topics.some(k => keys.has(k))) for (const k of e.topics) keys.add(k)
       }
     } while (size !== keys.size)
-    return [...keys]
+    return keys
   }
 
   get(id: string) { return this.entries.get(id) }
@@ -178,10 +191,20 @@ export class RelayLedger {
     return this.serial(async () => {
       const e = build()
       const next = new Map(this.entries)
-      for (const [key, row] of next) {
-        if (!row.job && row.at <= this.now() - (row.decision ? 30 : 1) * DAY) next.delete(key)
-      }
       next.set(e.id, e)
+      const now = this.now(), cutoff = now - DAY
+      // Retain every alias edge in a live component, even when its own
+      // observation is older than the charges that depend on it.
+      let live: Set<string> | undefined
+      for (const [key, row] of next) {
+        if (row.job || row.at > cutoff || (row.decision && row.at > now - 30 * DAY)) continue
+        if (key.startsWith('alias-')) {
+          live ??= this.aliases([...next.values()].flatMap(r =>
+            r.job || (r.charged && r.at > cutoff) || (r.topicNoticeAt ?? -Infinity) > cutoff ? r.topics : []), next)
+          if (row.topics.some(k => live?.has(k))) continue
+        }
+        next.delete(key)
+      }
       await this.journal.save([...next.values()])
       this.entries = next
       return e
@@ -196,7 +219,8 @@ export class RelayLedger {
         throw new Error('Source already claimed')
       }
       return { id, job, stage: job.decision ? 'ready' : 'prepared', at: this.now(), revision: 1,
-        ...(job.decision ? { replaces: job.source.requestId } : {}), topics: topics(job.source, bot), charged: !job.decision && !job.reason, decision: !!job.decision }
+        ...(job.decision ? { replaces: job.source.requestId } : {}), topics: topics(job.source, bot),
+        charged: !job.decision && !job.replyOnly && !job.reason, decision: !!job.decision }
     })
   }
 
@@ -206,6 +230,28 @@ export class RelayLedger {
       const next = { ...e, ...changes, stage, revision: e.revision + 1 }
       if (stage === 'done') { delete next.job; next.at = this.now() }
       return next
+    })
+  }
+
+  // Reserve the notice before sending, under the same lock as quota writes.
+  // A manual retry of this exact uncertain send may reuse its reservation.
+  reserveNotice(e: Entry) {
+    return this.write(() => {
+      if (this.get(e.id) !== e) throw new Error('Relay state changed')
+      const now = this.now()
+      const next = { ...e, revision: e.revision + 1, charged: false }
+      if (e.job?.reason === 'relay_topic_limit') {
+        const keys = this.aliases(e.topics)
+        for (const other of this.entries.values()) {
+          if (other.id !== e.id && other.topicNoticeAt !== undefined && other.topicNoticeAt > now - DAY &&
+              other.topics.some(k => keys.has(k))) {
+            delete next.job
+            return { ...next, stage: 'done', at: now }
+          }
+        }
+        next.topicNoticeAt = now
+      }
+      return { ...next, stage: 'notice' }
     })
   }
 

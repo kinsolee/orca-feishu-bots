@@ -119,10 +119,25 @@ export class RequestEngine {
     this.reliable = new ReliableRelay(env, {
       lookup: () => this.relayLookupEnv(),
       checkDecision: (id, ref) => env.checkDecision?.(id, ref) ?? Promise.resolve(false),
-      answer: source => this.withRequestLock(source.requestId, async () => {
-        const current = env.store.getRequest(source.requestId)
+      answer: (source, mode) => this.withRequestLock(source.requestId, async () => {
+        const id = source.requestId
+        let current = env.store.getRequest(id)
         if (current?.relayCancelled) return alreadySettledOutcome(current)
-        if (!current) await env.store.saveRequest(source)
+        const bot = env.store.getBot(source.botId)
+        if (!bot || !this.reliable.ledger.sourceAuthorized(source, bot)) return { ok: false, code: 'forbidden' }
+        if (!current) current = await env.store.saveRequest(source)
+        if (mode === 'delivered') {
+          this.clearTimer(id)
+          this.lazyContexts.delete(id)
+          const at = env.now()
+          await env.store.updateRequest(id, r => ({ ...r, status: 'posted', outcome: 'completed',
+            finalAnswer: source.finalAnswer, finalReplyType: source.finalReplyType, deliveryError: undefined,
+            deliveredLate: r.outcome === 'timeout' || r.deliveredLate, completedAt: at, postedAt: at, updatedAt: at }), { flush: true })
+          return { ok: true }
+        }
+        if (mode === 'new') {
+          current = await env.store.updateRequest(id, r => ({ ...r, progressMessageId: undefined }), { flush: true }) ?? undefined
+        }
         if (current?.outcome === 'completed' && current.status !== 'posted') return deliverTerminalCard(this.deliveryEnv(), current)
         return this.transitionTerminalLocked(source.requestId, 'completed', () => ({
           finalAnswer: source.finalAnswer, finalReplyType: source.finalReplyType
@@ -595,22 +610,19 @@ export class RequestEngine {
     await this.reliable.ledger.load()
     const beforeSettle = this.env.store.peekRequest(input.requestId)
     if (beforeSettle?.relayBinding) {
-      const result = await this.withRequestLock(input.requestId, async (): Promise<CallbackOutcome | undefined> => {
+      const prepared = await this.withRequestLock(input.requestId, async (): Promise<CallbackOutcome> => {
         const row = this.env.store.getRequest(input.requestId)
         const bot = row && this.env.store.getBot(row.botId)
         if (!row || !bot) return { ok: false, code: 'not_found' }
         if (!this.reliable.ledger.canRespond(row.requestId)) return alreadySettledOutcome(row)
-        const prepared = await this.reliable.prepare(row, bot, input)
-        if (prepared) return prepared.ok ? undefined : prepared
-        const settled = await this.transitionTerminalLocked(input.requestId, 'completed', () => ({ finalAnswer: input.answer, finalReplyType: input.type }))
-        if (!settled.ok || input.relayTo === undefined) return settled
-        const check = validateGroupRelayRequest({ sourceRecord: row, sourceBot: bot, sourceOwnerState: this.env.store.getOwnerState(bot.id),
-          rawTo: input.relayTo, settings: this.env.getSettings(), env: this.relayLookupEnv() })
-        return { ...settled, relay: check.ok ? { ok: false, code: 'relay_skipped_late', message: '不再允许交接' } : check }
+        return this.reliable.prepare(row, bot, input)
       })
-      const outcome = result ?? { ok: true, relay: await this.reliable.run(input.requestId) }
+      if (!prepared.ok) return prepared
+      const result = await this.reliable.run(input.requestId)
       await this.reliable.acknowledge(input.requestId)
-      return outcome
+      if (input.relayTo !== undefined && !prepared.relay) return { ok: true, relay: result }
+      if (!result.ok) return { ok: false, code: result.code === 'relay_unauthorized' ? 'forbidden' : 'delivery_failed', message: result.message }
+      return { ...prepared, ...('delivery' in result && result.delivery === 'new_message' ? { delivery: 'new_message' as const } : {}) }
     }
     const rootPromptHint = (() => {
       if (!beforeSettle) return undefined
@@ -1083,20 +1095,26 @@ export class RequestEngine {
       markdown = lines.join('\n')
     } else if (cmd === 'cancel') {
       title = '取消请求'
-      const sameTopic = (r: BridgeRequestRecord) => msg.threadId ? r.threadId === msg.threadId
-        : !!msg.rootId && msg.rootId === (r.rootId || r.messageId)
-      const targets = this.findActiveConversationRequests(bot.id, msg).filter(r => !r.relayBinding || sameTopic(r))
-      for (const r of this.env.store.peekAllRequests()) {
-        if (!r.relayBinding || r.botId !== bot.id || r.chatId !== msg.chatId || r.relayCancelled ||
-            !(r.outcome === 'timeout' || this.reliable.ledger.owns(r.requestId)) ||
-            targets.some(t => t.requestId === r.requestId)) continue
-        if (sameTopic(r)) targets.push(r)
+      const ledger = this.reliable.ledger
+      const sameTopic = ledger.topicMatcher(msg, bot)
+      const targets = this.findActiveConversationRequests(bot.id, msg).filter(r => !r.relayBinding)
+      const seen = new Set(targets.map(r => r.requestId))
+      // A new thread can refer to a main-stream request by root alone.
+      // The journal may be its only surviving copy after history cleanup.
+      for (const r of [...this.env.store.peekAllRequests(), ...ledger.pending().map(e => e.job!.source)]) {
+        if (!r.relayBinding || r.relayCancelled || seen.has(r.requestId) || !sameTopic(r)) continue
+        if ((r.outcome || r.status === 'posted') && r.outcome !== 'timeout' && !ledger.owns(r.requestId)) continue
+        seen.add(r.requestId)
+        targets.push(r)
       }
       const cancelledIds: string[] = []
       for (const req of targets) {
         const cancelled = await this.withRequestLock(req.requestId, async () => {
           const cur = this.env.store.getRequest(req.requestId)
-          if (cur?.relayBinding) await this.reliable.ledger.cancel(req.requestId)
+          if (req.relayBinding) {
+            await ledger.cancel(req.requestId)
+            if (!cur) return true
+          }
           if (cur?.relayBinding && cur.outcome && (cur.outcome === 'timeout' || this.reliable.ledger.owns(req.requestId))) {
             await this.env.store.updateRequest(req.requestId, r => ({ ...r, relayCancelled: true }), { flush: true })
             return true

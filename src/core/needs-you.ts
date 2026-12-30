@@ -36,6 +36,7 @@ interface Binding {
 interface Entry {
   scope: string; since: number; uid: string; number: number; bot: string; event: string; version: number
   sourceRequestId?: string
+  resumePending?: string
   createdAt?: number; submittedAt?: number; patchFailures?: number; nextPatchAt?: number; restore?: boolean
   nonce: string; messageId?: string; commentHash?: string; waiting?: boolean; oversizeNotice?: boolean
 }
@@ -355,6 +356,7 @@ export class NeedsYou {
   }
 
   async verify(botId: string, ref: DecisionRef) {
+    if (this.stopped || this.env.client(botId)?.getStatus().state !== 'connected') throw new Error('Connection unavailable')
     const b = this.binding(botId)
     if (!b || b.scope !== ref.scope || b.since !== ref.since) return false
     const detail = await this.detail(b, { ...ref, nonce: '' })
@@ -373,15 +375,25 @@ export class NeedsYou {
     const matched = !item.people?.length && item.owner.botId === e.bot && item.owner.name === b.target
       ? resolveOutcome(detail, e.event, e.commentHash) : undefined
     const answer = matched?.answer
-    if (e.sourceRequestId && e.commentHash && !e.restore && matched?.feishuConfirmed && e.since === b.since &&
-        item.status === 'in_progress' && !item.question && item.version > e.version && currentDecision(detail, e.event, e.commentHash)) {
+    let stopped: string | undefined
+    if (e.sourceRequestId && e.commentHash && !e.restore) {
+      const current = !!matched?.feishuConfirmed && e.since === b.since && item.status === 'in_progress' &&
+        !item.question && item.version > e.version && currentDecision(detail, e.event, e.commentHash)
       const { bot, uid, number, event, scope, since } = e
-      await this.env.relay?.decision(b.botId, e.sourceRequestId, {
+      const result = await this.env.relay?.decision(b.botId, e.sourceRequestId, {
         bot, uid, number, event, scope, since, version: item.version, hash: e.commentHash
-      })
+      }, current)
+      if (result?.pending) {
+        if (e.resumePending !== result.pending && await this.patch(b, e, statusCard(e.number, '已选，暂未续跑。' + result.pending))) {
+          await this.save({ ...e, resumePending: result.pending })
+        }
+        return
+      }
+      stopped = result?.stopped
     }
     if (answer || e.since !== b.since || !this.current(b, e, item)) {
-      if (!await this.patch(b, e, statusCard(e.number, answer ? '已选 ✓\n' + answer : '卡片已失效'))) return
+      const summary = answer ? '已选 ✓\n' + answer : '卡片已失效'
+      if (!await this.patch(b, e, statusCard(e.number, summary + (stopped ? '\n未续跑。' + stopped : '')))) return
       await this.save(e, 'done', matched?.feishuConfirmed === true)
       return
     }
