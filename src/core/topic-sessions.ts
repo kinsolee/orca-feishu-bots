@@ -17,6 +17,12 @@ const permissionText = '缺少读群消息权限 im:message.group_msg，无法�
 function originalBody(content: string) {
   let card: unknown
   try { card = JSON.parse(content) } catch { return }
+  if (isPlainObject(card)) {
+    const dsl = card.user_dsl ?? card.json_card
+    if (dsl !== undefined) {
+      try { card = typeof dsl === 'string' ? JSON.parse(dsl) : dsl } catch { return }
+    }
+  }
   if (!isPlainObject(card) || card.schema !== '2.0' || !isPlainObject(card.body)) return
   const parts: string[] = []
   const visit = (node: unknown, depth: number) => {
@@ -40,7 +46,7 @@ function originalBody(content: string) {
 const liveCard = (item: FeishuMessageItem) => item.msgType === 'interactive' && !item.deleted
 
 export function topicPrompt(row: Row, prompt: string) {
-  return row.topicSession && (row.threadId || row.repliedInThread)
+  return row.topicSession && row.repliedInThread !== false && (row.threadId || row.repliedInThread)
     ? `[RefContext: 按需读取本话题历史，调用 feishu(op="ctx", id="${row.requestId}")，仅作参考]\n${prompt}`
     : prompt
 }
@@ -50,12 +56,9 @@ export class TopicSessions {
 
   // Reserve both identities before any reply/webhook. A collision on the server
   // timestamp is deliberately lossy, even when two apps report different IDs.
-  async claim(bot: BotProfile, msg: FeishuIncomingMessage) {
+  async claim(bot: BotProfile, msg: FeishuIncomingMessage, valid: () => boolean, accept: () => Promise<boolean>, mention?: Row, relayBinding?: string) {
     if (msg.inferredTime || !Number.isSafeInteger(msg.createTimeMs) || msg.createTimeMs <= 0 || !msg.messageId) return false
-    const scope = 'topic-' + digest([bot.domain, msg.chatId])
-    const now = this.env.now()
-    return await this.env.store.claimMessageId(scope, 'id-' + digest(msg.messageId), now) &&
-      await this.ledger.claimTopicTime(bot, msg)
+    return this.ledger.claimTopic(bot, msg, valid, accept, mention, relayBinding)
   }
 
   async resolveThread(client: FeishuClient, chatId: string, progressId: string, signal: AbortSignal) {
@@ -67,13 +70,14 @@ export class TopicSessions {
   // deliver a follow-up, so waiting for an unmentioned event cannot warn users.
   async readable(bot: BotProfile, row: Pick<Row, 'chatId' | 'threadId' | 'messageId'>, client: FeishuClient) {
     try {
-      if (!client.recentMessages) return false
+      if (!client.recentMessages) return true
       // If the receipt omitted the new thread ID, probe permission only.
       // Never use the returned chat item as history.
       await client.recentMessages(row.threadId || row.chatId, !!row.threadId, 1, AbortSignal.timeout(2000))
       return true
     } catch (err) {
-      if (permissionDenied(err)) await this.warn(bot, row, client)
+      if (!permissionDenied(err)) return true
+      await this.warn(bot, row, client).catch(() => this.env.log('Topic permission notice unavailable'))
       return false
     }
   }
@@ -90,7 +94,8 @@ export class TopicSessions {
   // timeline, a caller-supplied anchor, or a cursor from a previous request.
   async history(row: Row, bot: BotProfile) {
     const client = this.env.getClient(bot.id)
-    if (!client?.recentMessages) return
+    if (row.repliedInThread === false) return
+    if (!client?.recentMessages) return null
     const authorized = () => {
       const current = this.env.store.getBot(bot.id)
       return current && this.ledger.sessionAuthorized(row, current) && this.env.getClient(bot.id) === client
@@ -145,7 +150,8 @@ export class TopicSessions {
       }
       return this.renderHistory(row, bot, thread, items, originals)
     } catch (err) {
-      if (permissionDenied(err)) await this.warn(bot, row, client)
+      if (!permissionDenied(err)) return null
+      await this.warn(bot, row, client).catch(() => this.env.log('Topic permission notice unavailable'))
       return
     }
   }
@@ -183,7 +189,10 @@ export class TopicSessions {
         original.senderType === item.senderType && original.senderId === item.senderId && originalBody(original.content)
       let text = withdrawn ? '[消息已撤回]' : replaceMentionKeys(body || describeMessageContent(item.msgType, item.content), item.mentions)
       const answer = answers.get(item.messageId)
-      if (!withdrawn && answer && !text.includes(answer)) text += '\n' + answer
+      const unavailable = text === '[卡片]' || /请升级.{0,20}客户端|upgrade (?:your |the )?(?:client|app)/i.test(text)
+      if (!withdrawn && liveCard(item) && unavailable) {
+        text = answer || '[卡片内容未取到]'
+      } else if (!withdrawn && answer && !text.includes(answer)) text += '\n' + answer
       return sender + ': ' + neutralizeMemberText(text).replace(/\n/g, '\n  ')
     })
     return [UNTRUSTED_CONTEXT_OPEN, '[Topic history]', ...lines, UNTRUSTED_CONTEXT_CLOSE].join('\n')

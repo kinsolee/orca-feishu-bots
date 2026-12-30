@@ -225,7 +225,9 @@ export function evaluateIncomingMessage(msg: FeishuIncomingMessage, ctx: GuardCo
   const mentioned = Boolean(ctx.botOpenId && msg.mentions?.some((m) => m.openId === ctx.botOpenId))
   if (!mentioned && ctx.topicFollowupRoute && msg.threadId && !msg.mentions.length && !msg.inferredSender &&
       msg.senderType === 'user' && ownerState.ownerOpenId && msg.senderOpenId === ownerState.ownerOpenId &&
-      msg.text.trim() && !/(?:^|\s)@|@_user_\d+|<at\b/i.test(msg.text)) {
+      msg.text.trim() && !/@所有人|@_all\b|@_user_\d+|<at\b/i.test(msg.text)) {
+    const command = extractLocalCommand(msg.text, { stripMentions: false })
+    if (command) return { action: 'local_command', command, replyInThreadPreferred: true }
     const route = ctx.topicFollowupRoute
     const identity = ctx.enableMemberAccess ? resolveMemberIdentity({ senderOpenId: msg.senderOpenId,
       ownerOpenId: ownerState.ownerOpenId, ownerName: ownerState.ownerName }) : undefined

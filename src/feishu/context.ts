@@ -200,10 +200,14 @@ async function renderForwardTranscript(client: Pick<FeishuClient, 'getMessage'>,
   return finishTranscript(FORWARDED_HEADER, state)
 }
 
-async function renderQuotedTranscript(client: Pick<FeishuClient, 'getMessage'>, parentId: string, shared: SharedBudget): Promise<string> {
+async function renderQuotedTranscript(client: Pick<FeishuClient, 'getMessage'>, parentId: string, shared: SharedBudget, topic?: FeishuIncomingMessage): Promise<string> {
   throwIfAborted(shared.signal)
   const items = await client.getMessage(parentId, shared.signal)
   const parent = items.find((i) => i.messageId === parentId) ?? items[0]
+  if (topic && (!parent || parent.messageId !== parentId || parent.upperMessageId ||
+      parent.chatId !== topic.chatId || parent.threadId !== topic.threadId)) {
+    return QUOTED_HEADER + '\n(引用消息未带入，无法确认属于当前群和话题)'
+  }
   if (!parent) throw new Error('quoted message not found')
   const state: RenderState = { lines: [], visited: new Set(), shared }
   const label = shared.labeler.label(parent)
@@ -218,6 +222,7 @@ async function renderQuotedTranscript(client: Pick<FeishuClient, 'getMessage'>, 
 }
 
 export async function buildMessageContext(params: {
+  verifyTopicQuote?: boolean
   client: Pick<FeishuClient, 'getMessage'>; msg: FeishuIncomingMessage; ownerOpenId?: string; roster?: ReadonlyMap<string, string>; timeoutMs?: number; log?: (msg: string) => void
 }): Promise<MessageContext> {
   const { client, msg, log } = params
@@ -233,7 +238,7 @@ export async function buildMessageContext(params: {
   const result: MessageContext = {}
   const work = (async () => {
     if (wantQuoted) {
-      try { result.quoted = await renderQuotedTranscript(sharedClient, msg.parentId!, shared) }
+      try { result.quoted = await renderQuotedTranscript(sharedClient, msg.parentId!, shared, params.verifyTopicQuote ? msg : undefined) }
       catch (err) { if (!controller.signal.aborted) { log?.(`quoted message lookup failed for ${msg.messageId}: ${errText(err)}`); result.quoted = `${QUOTED_HEADER}\n(无法获取引用消息内容)` } }
     }
     if (wantForwarded && !controller.signal.aborted) {

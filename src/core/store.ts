@@ -1075,6 +1075,18 @@ export class BridgeStore {
     })
   }
 
+  async bindTopic(row: BridgeRequestRecord): Promise<void> {
+    if (!row.topicSession) return
+    await this.enqueue(async () => {
+      const binding = this.bindingsMap.get(row.conversationKey)
+      if (binding?.lastRequestId !== row.requestId) return
+      const anchor = row.rootId || row.messageId
+      const threadOrRootId = row.repliedInThread === false ? 'root:' + anchor : 'thread:' + (row.threadId || anchor)
+      this.applyBindingInMemory({ ...binding, threadOrRootId })
+      this.scheduleFlush()
+    })
+  }
+
   async touchBinding(conversationKey: string, updatedAt: number): Promise<void> {
     return this.enqueue(async () => {
       await this.load()

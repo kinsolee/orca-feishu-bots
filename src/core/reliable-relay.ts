@@ -430,10 +430,14 @@ export class ReliableRelay {
     }
     const receipt = e.job!.receipt
     const updated = await store.updateRequest(record.requestId, r => ({ ...r, progressMessageId: receipt?.messageId,
-      repliedInThread: receipt?.repliedInThread ?? true, threadId: r.topicSession ? r.threadId ?? receipt?.threadId : receipt?.threadId ?? r.threadId }), { flush: true })
+      repliedInThread: r.topicSession && source.repliedInThread === false ? false : receipt?.repliedInThread ?? true,
+      threadId: r.topicSession ? r.threadId ?? receipt?.threadId : receipt?.threadId ?? r.threadId }), { flush: true })
     if (!updated || updated.outcome) return this.stop(e, '请求已取消')
     await this.ledger.observe(updated, target)
-    if (updated.topicSession) await this.hooks.probeTopic(target, updated, client)
+    if (updated.topicSession) {
+      await store.bindTopic(updated)
+      if (updated.repliedInThread !== false) await this.hooks.probeTopic(target, updated, client)
+    }
     const prompt = attachGroupRelayPromptContext({ record: updated, sourceBot: target, sourceOwnerState: owner,
       promptBody: topicPrompt(updated, job.prompt), settings: this.env.getSettings(), env: this.hooks.lookup() })
     if (job.decision) {
@@ -451,16 +455,30 @@ export class ReliableRelay {
       thread_id: updated.threadId, message_id: anchor, received_at: new Date(now()).toISOString(),
       ...(prompt.relay ? { relay: prompt.relay } : {}), conversation_key: updated.conversationKey, request_id: updated.requestId,
       text: identity ? senderHeader(identity) + '\n' + prompt.text : prompt.text
-    }, { webhookUrl: route.webhookUrl, singleAttempt: true }).catch(() => undefined)
+    }, { webhookUrl: route.webhookUrl, ...(updated.topicSession ? { retryRejectedOnly: true } : { singleAttempt: true }) }).catch(() => undefined)
     const current = store.peekRequest(job.childId)
+    const latest = this.ledger.get(e.id)
+    if (latest?.job?.source.relayCancelled) return this.stop(latest, '交接已取消')
     if (!result?.accepted && !current?.outcome && current?.status !== 'dispatched') {
-      if (result?.statusCode && [400, 401, 403, 404, 405, 410, 413, 415, 422].includes(result.statusCode)) {
+      if (result?.statusCode && ([400, 401, 403, 404, 405, 410, 413, 415, 422].includes(result.statusCode) ||
+          (updated.topicSession && [429, 503].includes(result.statusCode)))) {
         await this.ledger.move(e, 'retry', { charged: false })
         return failure('relay_rejected', '明确未受理，可在设置中重试')
       }
       return failure('relay_unknown', '派发待核对，请在设置中处理')
     }
-    return this.finish(await this.ledger.move(e, 'accepted'))
+    if (!updated.topicSession) return this.finish(await this.ledger.move(e, 'accepted'))
+    try {
+      e = await this.ledger.move(e, 'accepted')
+    } catch {
+      // The webhook already returned success (or the child called back).
+      // Keep that evidence so recovery can finish without another POST.
+      const pending = this.ledger.get(e.id)
+      if (pending?.job?.source.relayCancelled) return this.stop(pending, '交接已取消')
+      if (current && !current.outcome && current.status !== 'dispatched') await this.hooks.dispatched(current)
+      return failure('relay_unknown', '目标已受理，接手状态待恢复')
+    }
+    return this.finish(e)
   }
 
   private async checkDecision(e: Entry, botId: string, ref: DecisionRef) {

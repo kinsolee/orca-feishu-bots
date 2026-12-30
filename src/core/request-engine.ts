@@ -109,6 +109,7 @@ export class RequestEngine {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly lazyContexts = new Map<string, string>()
   private readonly withRequestLock = createKeyedSerialQueue()
+  private readonly withFollowupLock = createKeyedSerialQueue()
   private readonly withAttachmentLock = createKeyedSerialQueue()
   private readonly withAttachmentThreadLock = createKeyedSerialQueue()
   private attachmentCleanupTimer?: ReturnType<typeof setInterval>
@@ -294,11 +295,7 @@ export class RequestEngine {
     const groupSession = msg.chatType === 'group' ? ledger.session(bot, msg.chatId) : undefined
     const session = msg.senderType === 'user' && !msg.inferredSender &&
       msg.senderOpenId && ownerStateBeforeGate.ownerOpenId === msg.senderOpenId ? groupSession : undefined
-    const route = session && !msg.mentions.length && ledger.currentRoute(msg, bot)
-    const followup = route && client && await this.topics.readable(bot, msg, client)
-      ? routes.find(r => r.name === route) : undefined
-
-    const gate = await this.env.serializeGuard(botId, async () => {
+    const admit = (followup?: typeof defaultRoute) => this.env.serializeGuard(botId, async () => {
       const ownerState = this.env.store.peekOwnerState(botId)
       let decision = evaluateIncomingMessage(msg, {
         topicFollowupRoute: followup && ledger.currentRoute(msg, bot) === followup.name ? followup : undefined,
@@ -309,21 +306,44 @@ export class RequestEngine {
       if (decision.action === 'ignore' || this.env.store.hasMessageId(botId, msg.messageId) || this.env.store.hasRequestForMessage(botId, msg.messageId)) {
         return { decision, ownerState, claimed: false }
       }
-      if (groupSession && (session || decision.action === 'dispatch')) {
-        if (session && (decision.action === 'dispatch' || decision.action === 'local_command')) decision.replyInThreadPreferred = true
-        const claimed = await this.topics.claim(bot, msg)
-        const current = this.env.store.getBot(botId)
-        const active = current && ledger.session(current, msg.chatId)
-        if (!claimed || !current || !active || active.epoch !== groupSession.epoch || active.binding !== groupSession.binding ||
-            this.env.getClient(botId) !== client || (followup && ledger.currentRoute(msg, current) !== followup.name)) {
-          return { decision, ownerState, claimed: false }
-        }
-      }
-      if (!(await this.env.store.claimMessageId(botId, msg.messageId, currentNow))) return { decision, ownerState, claimed: false }
-
       if (decision.action === 'dispatch' && decision.identity && decision.identity.role !== 'owner' && !this.memberRateLimiter.allows(botId, msg.senderOpenId, currentNow)) {
         decision = { action: 'reply_only', reason: 'member_rate_limited', replyText: '请求太频繁，请稍后再试（每分钟最多 5 次）。' }
       }
+
+      if (session && (decision.action === 'dispatch' || decision.action === 'local_command')) decision.replyInThreadPreferred = true
+      const accepted = decision.action === 'dispatch' ? this.buildRequestRecord(msg, decision, bot, ownerState, currentNow) : undefined
+      if (accepted && session) {
+        accepted.record.topicSession = session
+        if (!msg.threadId) accepted.record.rootId = msg.messageId
+      }
+      const emptyMention = session && msg.threadId && decision.action === 'reply_only' && decision.reason === 'empty_prompt'
+      const mention = emptyMention ? { ...this.buildRequestRecord(msg, { action: 'dispatch', targetBot: defaultRoute.name,
+        webhookUrl: defaultRoute.webhookUrl, promptText: '', replyInThreadPreferred: true }, bot, ownerState, currentNow).record,
+        topicSession: session } : session && msg.threadId && !followup ? accepted?.record : undefined
+
+      const persist = async () => {
+        try {
+          if (!await this.env.store.claimMessageId(botId, msg.messageId, currentNow)) return false
+          if (accepted) {
+            this.preparingRequestIds.add(accepted.record.requestId)
+            await this.env.store.saveRequest(accepted.record)
+          }
+          return true
+        } catch (err) {
+          if (accepted) this.preparingRequestIds.delete(accepted.record.requestId)
+          await this.env.store.releaseMessageId(botId, msg.messageId).catch(() => undefined)
+          throw err
+        }
+      }
+      const claimed = groupSession && (session || accepted)
+        ? await this.topics.claim(bot, msg, () => {
+          const current = this.env.store.getBot(botId)
+          const active = current && ledger.session(current, msg.chatId)
+          return !!current && active?.epoch === groupSession.epoch && active.binding === groupSession.binding &&
+            this.env.getClient(botId) === client && (!followup || ledger.currentRoute(msg, current) === followup.name)
+        }, persist, mention, accepted?.record.relayBinding)
+        : await persist()
+      if (!claimed) return { decision, ownerState, claimed: false }
 
       if (decision.action === 'reply_only' && decision.reason.startsWith('member_') && !this.memberNoticeThrottle.consume(botId, msg.senderOpenId, currentNow, decision.reason)) {
         decision = { action: 'reply_only', reason: 'member_notice_throttled', replyText: '' }
@@ -342,22 +362,8 @@ export class RequestEngine {
         await this.env.store.saveMemberRejection({ botId, appId: bot.appId, chatId: msg.chatId, openId: msg.senderOpenId, label, messageId: msg.messageId, at: currentNow, reason: decision.reason }).catch((err) => this.env.log(`member rejection history failed: ${errText(err)}`))
       }
 
-      if (decision.action === 'dispatch') {
-        const accepted = this.buildRequestRecord(msg, decision, bot, ownerState, currentNow)
-        if (session) {
-          accepted.record.topicSession = session
-          if (!msg.threadId) accepted.record.rootId = msg.messageId
-        }
-        this.preparingRequestIds.add(accepted.record.requestId)
-        try {
-          await this.env.store.saveRequest(accepted.record)
-          if (session && msg.threadId && !followup) await ledger.takeOver(accepted.record)
-          if (decision.identity && decision.identity.role !== 'owner') this.memberRateLimiter.consume(botId, msg.senderOpenId, currentNow)
-        } catch (err) {
-          this.preparingRequestIds.delete(accepted.record.requestId)
-          await this.env.store.releaseMessageId(botId, msg.messageId).catch(() => undefined)
-          throw err
-        }
+      if (decision.action === 'dispatch' && accepted) {
+        if (decision.identity && decision.identity.role !== 'owner') this.memberRateLimiter.consume(botId, msg.senderOpenId, currentNow)
         this.scheduleTimeout(accepted.record.requestId, CONTEXT_LIMITS.timeoutMs + accepted.timeoutMs)
         if (msg.senderUnionId && !ownerState.ownerUnionId && msg.senderOpenId === ownerState.ownerOpenId) {
           await this.env.store.saveOwnerState(botId, { ...ownerState, ownerUnionId: msg.senderUnionId }).catch(() => undefined)
@@ -372,6 +378,14 @@ export class RequestEngine {
       return { decision, ownerState, claimed: true }
     })
 
+    // Copies of one follow-up must re-evaluate the handler after an earlier
+    // copy's probe. Unrelated messages never wait for this network call.
+    const gate = session && msg.threadId && !msg.mentions.length && client
+      ? await this.withFollowupLock(JSON.stringify([session.epoch, msg.threadId, msg.createTimeMs]), async () => {
+        const route = ledger.currentRoute(msg, bot)
+        return admit(route && await this.topics.readable(bot, msg, client) ? routes.find(r => r.name === route) : undefined)
+      })
+      : await admit()
     const { decision, ownerState } = gate
     if (decision.action === 'ignore') return done({ handled: false, reason: decision.reason })
     if (!gate.claimed) return done({ handled: false, reason: 'duplicate_message' })
@@ -525,16 +539,14 @@ export class RequestEngine {
 
       if (record.topicSession) {
         const updated = this.env.store.getRequest(requestId) ?? record
-        if (!msg.threadId && updated.repliedInThread !== false) await this.reliable.ledger.takeOver(updated)
-        if (msg.mentions.length && updated.repliedInThread !== false) await this.topics.readable(bot, updated, client)
-        const binding = this.env.store.getBinding(record.conversationKey)
-        if (binding?.lastRequestId === requestId && updated.repliedInThread !== false) {
-          await this.env.store.upsertBinding({ ...binding, threadOrRootId: 'thread:' + (updated.threadId || msg.messageId) })
+        if (!msg.threadId && updated.repliedInThread !== false) {
+          await this.reliable.ledger.takeOver(updated, msg.createTimeMs).catch(() => this.env.log('Topic handler update failed'))
         }
+        if (msg.mentions.length && updated.repliedInThread !== false) await this.topics.readable(bot, updated, client)
+        await this.env.store.bindTopic(updated).catch(() => this.env.log('Topic binding update failed'))
       }
-      // Thread history is fetched through ctx. Do not inline an unchecked parent from a different topic.
-      const contextMsg = record.topicSession ? { ...msg, parentId: undefined } : msg
-      const context = await buildMessageContext({ client, msg: contextMsg, ownerOpenId: this.env.store.peekOwnerState(bot.id).ownerOpenId, roster: rosterLabels(bot, msg.chatId), log: this.env.log })
+      const context = await buildMessageContext({ client, msg, verifyTopicQuote: !!record.topicSession && !!msg.threadId,
+        ownerOpenId: this.env.store.peekOwnerState(bot.id).ownerOpenId, roster: rosterLabels(bot, msg.chatId), log: this.env.log })
       const prepared = preparePromptWithContext({
         promptText: decision.promptText,
         ctx: context,
@@ -587,7 +599,7 @@ export class RequestEngine {
         return { handled: true, reason: 'topic_forbidden', requestId }
       }
     }
-    if (latest.relayBinding) await this.reliable.ledger.observe(latest, bot)
+    if (latest.relayBinding && !latest.topicSession) await this.reliable.ledger.observe(latest, bot)
     const withRelay = attachGroupRelayPromptContext({
       record: latest,
       sourceBot: bot,
@@ -602,7 +614,7 @@ export class RequestEngine {
       thread_id: latest.topicSession ? latest.threadId : msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
       ...(withRelay.relay ? { relay: withRelay.relay } : {}),
       conversation_key: record.conversationKey, request_id: requestId, text: decision.identity ? `${senderHeader(decision.identity)}\n${withRelay.text}` : withRelay.text
-    }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl, ...(msg.chatType === 'group' && this.reliable.ledger.session(bot, msg.chatId) ? { singleAttempt: true } : {}) })
+    }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl, ...(msg.chatType === 'group' && this.reliable.ledger.session(bot, msg.chatId) ? { retryRejectedOnly: true } : {}) })
 
     if (!dispatchRes.accepted) {
       return this.withRequestLock(requestId, async (): Promise<IncomingResult> => {
@@ -929,7 +941,7 @@ export class RequestEngine {
           ...cur,
           progressMessageId: sentReply.messageId,
           threadId: cur.topicSession ? cur.threadId ?? sentReply.threadId : sentReply.threadId ?? cur.threadId,
-          repliedInThread: sentReply.repliedInThread,
+          repliedInThread: cur.topicSession && sourceRecord.repliedInThread === false ? false : sentReply.repliedInThread,
           updatedAt: this.env.now()
         }))
       })
@@ -942,7 +954,11 @@ export class RequestEngine {
         handoffTask: targetBot.enableMemberAccess && input.handoffPrompt ? neutralizeMemberText(input.handoffPrompt) : input.handoffPrompt
       })
       const updated = this.env.store.getRequest(relayRecord.requestId) ?? relayRecord
-      if (updated.topicSession) await this.topics.readable(targetBot, updated, targetClient)
+      if (updated.topicSession) {
+        await this.env.store.bindTopic(updated)
+        if (updated.repliedInThread !== false) await this.topics.readable(targetBot, updated, targetClient)
+        if (this.isSettled(updated.requestId)) return { ok: false, code: 'already_settled', ...meta }
+      }
       const withRelay = attachGroupRelayPromptContext({
         record: updated,
         sourceBot: targetBot,
@@ -966,7 +982,7 @@ export class RequestEngine {
           request_id: relayRecord.requestId,
           text: relayRecord.senderRole ? `${senderHeader({ role: relayRecord.senderRole, label: relayRecord.senderLabel! })}\n${withRelay.text}` : withRelay.text
         },
-        { webhookUrl: targetWebhookUrl, ...(updated.topicSession ? { singleAttempt: true } : {}) }
+        { webhookUrl: targetWebhookUrl, ...(updated.topicSession ? { retryRejectedOnly: true } : {}) }
       )
 
       if (!dispatchRes.accepted) {
@@ -997,7 +1013,9 @@ export class RequestEngine {
         this.env.emitSnapshot()
       }
 
-      await this.reliable.ledger.takeOver(updated)
+      if (updated.topicSession) {
+        await this.reliable.ledger.takeOver(updated).catch(() => this.env.log('Relay handler update skipped'))
+      }
       this.env.log(
         `group relay dispatched: ${sourceBot.name} (${sourceRecord.requestId}) -> ${targetBot.name} (${relayRecord.requestId}) ` +
           `[depth=${nextDepth}/${maxRounds}, root=${rootRequestId}, chain=${nextChain.join(' -> ')}]`
@@ -1075,6 +1093,7 @@ export class RequestEngine {
       const auth = authorizeRecordDelivery(this.deliveryEnv(), req)
       if (!auth.ok || !this.reliable.ledger.sessionAuthorized(req, auth.bot)) return { ok: false, code: 'forbidden' }
       const history = await this.topics.history(req, auth.bot)
+      if (history === null) return { ok: false, code: 'unavailable', message: '话题历史暂时不可用，请重试 ctx' }
       if (history) context = [context, history].filter(Boolean).join('\n')
     }
     if (!req || req.kind === 'notify' || !context) {
@@ -1121,6 +1140,7 @@ export class RequestEngine {
       if (r.botId !== botId || r.kind === 'notify' || r.outcome || r.status === 'posted') return false
       if (r.chatId !== msg.chatId) return false
       if (msg.chatType === 'p2p') return true
+      if (r.topicSession && r.repliedInThread !== false && !r.threadId && msg.threadId) return !!msg.rootId && r.rootId === msg.rootId
       return msg.threadId ? r.threadId === msg.threadId : !r.threadId
     })
   }
