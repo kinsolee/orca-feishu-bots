@@ -4,7 +4,9 @@ import { CARD_TEXT_LIMITS, MAX_CARD_BYTES, runeLength, truncateRunes, utf8ByteLe
 import { fileContent, type OutboundFile } from './outbound-message'
 
 export interface RelayDelivery {
-  ref: string
+  ref?: string
+  beforePatch(id: string): Promise<void>
+  beforePost(): Promise<void>
   uuid: string
   fileUuid: string
   part?: 'summary' | 'file'
@@ -28,6 +30,7 @@ async function post(destination: Destination, content: { msgType: string; conten
   const uuid = destination.relay
     ? (content.msgType === 'file' ? destination.relay.fileUuid : destination.relay.uuid)
     : randomUUID()
+  await destination.relay?.beforePost()
   check()
   if (anchor ? !client.replyMessage : !target || !client.sendMessage) throw new MessageNotStarted()
   let result: FeishuReplyResult | undefined
@@ -45,6 +48,12 @@ export async function postFile(destination: Destination, file: OutboundFile) {
   return post(destination, fileContent(file, key))
 }
 
+export function needsAttachment(text: string, card: Record<string, unknown>) {
+  const elements = (card.body as { elements: { content?: string }[] }).elements
+  return utf8ByteLength(text) > MAX_CARD_BYTES || runeLength(text) > CARD_TEXT_LIMITS.answer ||
+    !elements.some((element) => element.content?.startsWith(text.trim()))
+}
+
 export async function postAnswer(destination: Destination, text: string, plain: boolean,
   render: (body: string) => Record<string, unknown>, progressId?: string, inThread = false) {
   const { relay } = destination
@@ -52,9 +61,7 @@ export async function postAnswer(destination: Destination, text: string, plain: 
   if (relay?.part === 'file') return sendFile()
   // Measure the actual fitted card including metadata, escaping and any balanced fences.
   let card = render(text)
-  const elements = (card.body as { elements: { content?: string }[] }).elements
-  const long = utf8ByteLength(text) > MAX_CARD_BYTES || runeLength(text) > CARD_TEXT_LIMITS.answer ||
-    !elements.some((element) => element.content?.startsWith(text.trim()))
+  const long = needsAttachment(text, card)
   if (long) card = render('**摘要 · 全文见 reply.md**\n\n' + truncateRunes(text.trim(), 500))
   if (long && relay && !relay.part) await relay.beforePart('summary')
   let result: FeishuReplyResult
@@ -67,6 +74,7 @@ export async function postAnswer(destination: Destination, text: string, plain: 
       } catch { /* The text was already delivered. */ }
     }
   } else if (progressId) {
+    await relay?.beforePatch(progressId)
     const patch = async () => {
       destination.check()
       await destination.client.patchCard(progressId, card, destination.check, 'active')
@@ -95,7 +103,7 @@ export async function postAnswer(destination: Destination, text: string, plain: 
       await sendFile()
     } catch (error) {
       // The summary is already visible, even if the upload never started.
-      if (error instanceof MessageNotStarted) throw new Error(uncertainMessage)
+      if (!relay && error instanceof MessageNotStarted) throw new Error(uncertainMessage)
       throw error
     }
   }

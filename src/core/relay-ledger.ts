@@ -20,7 +20,12 @@ export interface Job {
   decision?: DecisionRef
   reason?: string
   replyOnly?: boolean
-  active?: { ref: string; part?: 'summary' | 'file'; newCard?: boolean }
+  patch?: { id: string; attempts: number }
+  retryAt?: number
+  unsent?: number
+  waitingForActive?: boolean
+  newCard?: boolean
+  active?: { ref: string; ownerDmScope?: string; part?: 'summary' | 'file'; newCard?: boolean }
   cardConfirmed?: boolean
   receipt?: { messageId: string; threadId?: string; repliedInThread: boolean }
 }
@@ -38,6 +43,8 @@ export interface Entry {
   topicNoticeAt?: number
 }
 
+// Initial round plus three recoveries. Each round permits two identical PATCH calls.
+export const MAX_PATCH_ROUNDS = 4
 export const uncertain = (e: Entry) => ['replying', 'posting', 'sending', 'notice'].includes(e.stage)
 const keyFor = (bot: BotProfile, chat: string) => digest([bot.domain, chat])
 const topics = (r: Pick<RecordRow, 'chatId' | 'messageId' | 'rootId' | 'threadId'>, bot: BotProfile) => {
@@ -89,9 +96,11 @@ export class RelayLedger {
       id: e.id, childId: e.job!.childId, revision: e.revision, unknown: uncertain(e),
       label: (e.job!.source.relayChain ?? [e.job!.source.targetBot]).join(' → ') + ' · ' +
         (e.job!.replyOnly ? '' : (this.store.getBot(e.job!.targetId)?.name ?? '已移除') + ' · ') +
-        ({ replying: e.job!.active?.part === 'file' ? '全文附件待核对' :
+        (e.job!.waitingForActive ? '全文待发送，请恢复主动收发' :
+          { replying: e.job!.patch ? (e.job!.patch.attempts < MAX_PATCH_ROUNDS ? '原卡更新待重试，可核对' : '原卡更新待核对') :
+            e.job!.active?.part === 'file' ? '全文附件待核对' :
             e.job!.active?.part === 'summary' ? '摘要卡待核对' : '来源答复待核对', posting: '进度卡待核对', sending: '派发待核对', notice: '提醒待核对',
-          retry: '未受理', ready: '等待连接', accepted: '已受理，待保存', prepared: '待答复', card: '待派发', done: '完成' })[e.stage]
+          retry: '未受理', ready: '等待连接', accepted: '已受理，待保存', prepared: '待答复', card: '待派发', done: '完成' }[e.stage])
     }))
     return { groups: [...groups.values()], timeouts: { ...this.prefs.timeouts }, pending }
   }
@@ -168,6 +177,11 @@ export class RelayLedger {
 
   get(id: string) { return this.entries.get(id) }
   replaced(id: string) { return [...this.entries.values()].some(e => e.replaces === id) }
+  decisionConflict(id: string) {
+    if (this.replaced(id)) return 'claimed'
+    const pending = this.get(id)?.job
+    if (pending) return pending.replyOnly ? 'waiting' : 'claimed'
+  }
   pending() { return [...this.entries.values()].filter(e => !!e.job) }
   canRespond(id: string) {
     const parent = this.pending().find(e => e.job!.childId === id)
@@ -217,7 +231,7 @@ export class RelayLedger {
     return this.write(() => {
       if (this.get(id)) throw new Error('Already recorded')
       const job = build()
-      if (this.replaced(job.source.requestId) || (job.decision && this.get(job.source.requestId)?.job)) {
+      if (job.decision ? this.decisionConflict(job.source.requestId) : this.replaced(job.source.requestId)) {
         throw new Error('Source already claimed')
       }
       return { id, job, stage: job.decision ? 'ready' : 'prepared', at: this.now(), revision: 1,

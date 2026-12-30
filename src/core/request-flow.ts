@@ -19,6 +19,7 @@ import { errText } from './utils'
 export { errText } from './utils'
 
 export interface DeliveryEnv {
+  relay?: RelayDelivery
   managedRelay?: (requestId: string) => boolean
   store: BridgeStore
   getBot: (botId: string) => BotProfile | undefined
@@ -188,10 +189,11 @@ async function deliverCardPatchOrNew(params: {
   fallbackCard: Record<string, unknown>
   uuid: string
   usePostNewFallback: boolean
-}): Promise<{ ok: true; reply: FeishuReplyResult; patched: boolean } | { ok: false; error: string }> {
+}): Promise<{ ok: true; reply: FeishuReplyResult; patched: boolean } | { ok: false; error: string; retryable?: boolean }> {
   const { env, client, record, effectiveOwnerDm, canPatch, patchCard, fallbackCard, uuid, usePostNewFallback } = params
   let lastError = ''
   if (canPatch && record.progressMessageId) {
+    await env.relay?.beforePatch(record.progressMessageId)
     // Repeating a PATCH to the same card is idempotent. Switch to POST only
     // after a definite rejection. An ambiguous POST must never be replayed.
     for (let attempt = 0; ; attempt++) {
@@ -199,6 +201,7 @@ async function deliverCardPatchOrNew(params: {
         await client.patchCard(record.progressMessageId, patchCard)
         return { ok: true, reply: { messageId: record.progressMessageId, repliedInThread: record.repliedInThread ?? false }, patched: true }
       } catch (err) {
+        if (env.relay && !attempt && err instanceof MessageNotStarted) return { ok: false, retryable: true, error: 'not started' }
         lastError = errText(err)
         const status = (err as { feishuStatus?: number } | null)?.feishuStatus
         if (record.relayBinding && !canFallbackReply(err) && status !== 404 && status !== 410) {
@@ -210,6 +213,7 @@ async function deliverCardPatchOrNew(params: {
       }
     }
   }
+  await env.relay?.beforePost()
   try {
     if (record.relayBinding && !effectiveOwnerDm && client.replyMessage) {
       const reply = await client.replyMessage({ messageId: record.rootId || record.messageId, replyInThread: true,
@@ -224,7 +228,7 @@ async function deliverCardPatchOrNew(params: {
     if (!reply.messageId) return { ok: false, error: 'Feishu returned no message_id' }
     return { ok: true, reply, patched: false }
   } catch (err) {
-    return { ok: false, error: errText(err) || lastError }
+    return { ok: false, error: errText(err) || lastError, retryable: !!env.relay && err instanceof MessageNotStarted }
   }
 }
 
@@ -282,7 +286,7 @@ export async function deliverTerminalCard(env: DeliveryEnv, staged: BridgeReques
   const auth = authorizeRecordDelivery(env, staged)
   if (!auth.ok) return markDeliveryBlocked(env, staged, auth.message)
   const client = env.getClient(auth.bot.id)
-  if (!client) return active ? retryDone : recordDeliveryFailure(env, staged, 'Feishu transport not connected')
+  if (!client) return active || env.relay ? retryDone : recordDeliveryFailure(env, staged, 'Feishu transport not connected')
 
   const effectiveOwnerDm = resolveEffectiveOwnerDm(staged, auth.bot, auth.ownerState)
   let sent
@@ -305,6 +309,7 @@ export async function deliverTerminalCard(env: DeliveryEnv, staged: BridgeReques
       })
   }
   if (!sent.ok) {
+    if (env.relay && 'retryable' in sent && sent.retryable) return retryDone
     if (!active) return recordDeliveryFailure(env, staged, sent.error)
     await env.store.updateRequest(staged.requestId, cur => ({ ...cur, status: 'posted', deliveryError: sent.error, updatedAt: env.now() }))
     return { ok: false, code: 'delivery_failed', message: sent.error }
@@ -358,6 +363,7 @@ export async function deliverLateResult(
       uuid: `${requestId}-late`, usePostNewFallback: !existing.relayBinding
     })
     if (!sent.ok) {
+      if (env.relay && 'retryable' in sent && sent.retryable) return retryDone
       env.log(`late ${outcome} for ${requestId} could not be posted: ${sent.error}`)
       return { ok: false, code: 'delivery_failed', message: `Request ${requestId} timed out and posting late result failed: ${sent.error}` }
     }

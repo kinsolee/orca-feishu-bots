@@ -137,16 +137,17 @@ export class RequestEngine {
             deliveredLate: r.outcome === 'timeout' || r.deliveredLate, completedAt: at, postedAt: at, updatedAt: at }), { flush: true })
           return { ok: true }
         }
-        if (relay && relay.ref !== activeRef(bot, env.store.getOwnerState(bot.id))) return { ok: false, code: 'forbidden' }
-        if (relay && current.outcome === 'completed') {
-          return deliverTerminalCard(this.deliveryEnv(), current, {
-            answer: source.finalAnswer ?? '', canPatch: false, ref: relay.ref, relay
-          })
-        }
+        // The group is still authorized. A switch change while waiting for
+        // this lock only invalidates the transport selected for this attempt.
+        if (relay?.ref && relay.ref !== activeRef(bot, env.store.getOwnerState(bot.id))) return retryDone
         if (mode === 'new') {
           current = await env.store.updateRequest(id, r => ({ ...r, progressMessageId: undefined }), { flush: true }) ?? undefined
         }
-        if (current?.outcome === 'completed' && current.status !== 'posted') return deliverTerminalCard(this.deliveryEnv(), current)
+        if (current?.outcome === 'completed' && (current.status !== 'posted' || current.deliveryBlocked)) {
+          return deliverTerminalCard(this.deliveryEnv(relay), current, relay?.ref ? {
+            answer: source.finalAnswer ?? '', canPatch: mode !== 'new', ref: relay.ref, relay
+          } : undefined)
+        }
         return this.transitionTerminalLocked(source.requestId, 'completed', () => ({
           finalAnswer: source.finalAnswer, finalReplyType: source.finalReplyType
         }), relay)
@@ -184,8 +185,9 @@ export class RequestEngine {
   hasLazyContext = (requestId: string): boolean => this.lazyContexts.has(requestId)
   lazyContextCount = (): number => this.lazyContexts.size
 
-  private deliveryEnv(): DeliveryEnv {
+  private deliveryEnv(relay?: RelayDelivery): DeliveryEnv {
     return {
+      relay,
       managedRelay: id => this.reliable.ledger.owns(id),
       store: this.env.store, getBot: (id) => this.env.store.getBot(id), getClient: this.env.getClient,
       emitSnapshot: this.env.emitSnapshot, now: this.env.now, log: this.env.log,
@@ -1204,6 +1206,7 @@ export class RequestEngine {
   async sweepTimeouts(nowOverride?: number): Promise<string[]> {
     await this.env.store.load()
     const checkNow = nowOverride ?? this.env.now(), timedOut: string[] = []
+    await this.reliable.recover(checkNow)
     for (const req of this.env.store.peekActiveRequests()) {
       if ((req.status === 'received' || req.status === 'dispatched') && req.deadlineAt <= checkNow) {
         if (await this.handleTimeout(req.requestId, checkNow)) timedOut.push(req.requestId)
@@ -1246,14 +1249,15 @@ export class RequestEngine {
     const details = detail(existing)
     const bot = this.env.store.getBot(existing.botId)
     if (!bot?.enableOutboundMessages) details.finalReplyType = undefined
-    if (relay && (!bot || relay.ref !== activeRef(bot, this.env.store.getOwnerState(bot.id)))) return { ok: false, code: 'forbidden' }
-    const active = outcome === 'completed' && bot?.enableActiveMessaging ? {
+    if (relay?.ref && (!bot || relay.ref !== activeRef(bot, this.env.store.getOwnerState(bot.id)))) return retryDone
+    // A queued reliable reply must not opt into active delivery on reconnect.
+    const active = outcome === 'completed' && bot && (existing.relayBinding ? relay?.ref : bot.enableActiveMessaging) ? {
       answer: details.finalAnswer ?? '', canPatch: existing.status !== 'posted', relay,
       ref: activeRef(bot, this.env.store.getOwnerState(bot.id))
     } : undefined
     const late = existing.outcome === 'timeout' && outcome !== 'timeout' && !existing.deliveredLate
     if (late && !active) {
-      return deliverLateResult(this.deliveryEnv(), this.lateDeliveries, existing, outcome, details)
+      return deliverLateResult(this.deliveryEnv(relay), this.lateDeliveries, existing, outcome, details)
     }
     if (!late && (existing.status === 'posted' || existing.outcome)) return alreadySettledOutcome(existing)
     if (active && !this.env.getClient(existing.botId)) return retryDone
@@ -1267,7 +1271,7 @@ export class RequestEngine {
       ...(late ? { deliveredLate: true } : {})
     }))
     if (!staged) return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }
-    const activeResult = active ? await deliverTerminalCard(this.deliveryEnv(), staged, active) : undefined
+    const activeResult = active ? await deliverTerminalCard(this.deliveryEnv(relay), staged, active) : undefined
     if (activeResult === retryDone) {
       // Under the request lock, undo only a provably unsent intent. Keep the timer and context.
       await this.env.store.updateRequest(requestId, cur => {
@@ -1288,7 +1292,7 @@ export class RequestEngine {
     if (outcome === 'timeout' || outcome === 'failed') {
       this.env.onNotify?.(`Feishu Bots 请求${outcome === 'timeout' ? '超时' : '失败'}`, `${staged.requestId}: ${staged.errorMessage ?? ''}`.slice(0, 140))
     }
-    const result = activeResult ?? await deliverTerminalCard(this.deliveryEnv(), staged)
+    const result = activeResult ?? await deliverTerminalCard(this.deliveryEnv(relay), staged)
     this.env.onRequestSettled?.(requestId)
     this.env.emitSnapshot()
     return result

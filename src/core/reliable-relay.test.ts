@@ -337,7 +337,11 @@ describe('Durable handoff boundaries', () => {
         assert.equal(c.calls - 1 + f.calls.length, 1)
         const recoveredAnswer = row?.label.includes('答复') ? 1 : 0
         assert.equal(f.replies.filter(r => r.uuid === id + '-completed').length, recoveredAnswer)
-        assert.equal(c.patches + f.patches.length + recoveredAnswer, 1)
+        if (c.patches && f.patches.length) {
+          assert.equal(c.patches, 1)
+          assert.deepEqual(f.patches, ['initial-1'])
+          assert.equal(recoveredAnswer, 0)
+        } else assert.equal(c.patches + f.patches.length + recoveredAnswer, 1)
         assert.equal(c.replies + f.replies.filter(r => r.uuid === expectedChild).length, 1)
         assert.equal(c.replies + f.replies.length, 1 + recoveredAnswer)
         if (c.data.has(JOURNAL) && f.store.getRequest(next)) assert.equal(f.store.getRequest(next)?.status, 'dispatched')
@@ -362,8 +366,8 @@ describe('Durable handoff boundaries', () => {
     const f = await fixture()
     try {
       const id = await f.start()
-      f.behavior.failPatch = stage === 'answer'
-      f.behavior.failReply = stage === 'card'
+      f.behavior.revoked = stage === 'answer'
+      f.behavior.failReply = stage === 'card' || stage === 'answer'
       if (stage === 'dispatch') f.behavior.dispatch = async () => ({ accepted: false, statusCode: 503 })
       assert.equal((await f.done(id, 'R')).relay?.code, 'relay_unknown')
       const row = f.control().pending[0]
@@ -373,7 +377,7 @@ describe('Durable handoff boundaries', () => {
       await f.engine.flushPendingDeliveries()
       await f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: false })
       assert.deepEqual(counts(), before)
-      f.behavior.failPatch = f.behavior.failReply = false
+      f.behavior.revoked = f.behavior.failReply = false
       f.behavior.dispatch = async () => ({ accepted: true, statusCode: 200 })
       const retry = () => f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true })
       await Promise.all([retry(), retry()])
@@ -910,11 +914,13 @@ describe('Active messaging with reliable relay', () => {
     } finally { await f.close() }
   })
 
-  test('crash during summary PATCH retains the complete intent and never auto-replays', async () => {
+  test('crash during summary PATCH retries the same card without posting another summary', async () => {
     const { f, client, requestId, files, done } = await setup()
     try {
       let snapshot: typeof f.storage.data | undefined
-      client.patchCard = async () => {
+      const ids: string[] = []
+      client.patchCard = async id => {
+        ids.push(id)
         snapshot = structuredClone(f.storage.data)
         throw new Error('lost receipt')
       }
@@ -928,6 +934,7 @@ describe('Active messaging with reliable relay', () => {
       assert.equal(row?.unknown, true)
       assert.equal(f.calls.length, 1)
       assert.equal(f.replies.length, 0)
+      assert.deepEqual(ids, Array(6).fill('initial-1'))
       assert.ok(f.engine.reliable.ledger.get(requestId)?.job?.source.finalAnswer === answer)
       await f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true })
       assert.ok(files[0] === answer)
@@ -999,6 +1006,12 @@ describe('Active messaging with reliable relay', () => {
       await f.restart()
       assert.equal(f.calls.length, 1)
       assert.equal(files.length + f.patches.length + f.replies.length, 0)
+      assert.match(f.control().pending[0].label, /恢复主动收发/)
+      await f.store.saveBot({ ...f.store.getBot('A')!, enableActiveMessaging: true, activeNonce: 'renewed' })
+      f.advance(minute)
+      await f.engine.sweepTimeouts()
+      assert.ok(files[0] === answer)
+      assert.equal(f.calls.length, 2)
       assert.deepEqual(f.control().pending, [])
     } finally { await f.close() }
   })
@@ -1018,6 +1031,273 @@ describe('Active messaging with reliable relay', () => {
       assert.equal(restored?.outcome, undefined)
       assert.equal(restored?.reactionId, 'reaction')
       assert.deepEqual(restored?.usage, usage)
+    } finally { await f.close() }
+  })
+})
+
+describe('Reliable reply recovery', () => {
+  async function toggle(f: Awaited<ReturnType<typeof fixture>>, enabled: boolean) {
+    await f.store.saveBot({ ...f.store.getBot('A')!, enableActiveMessaging: enabled, activeNonce: enabled ? 'example' : undefined })
+  }
+
+  for (const trigger of ['restart', 'reconnect', 'sweep', 'crash']) for (const to of [undefined, 'R']) {
+    test('same-card recovery ' + trigger + (to ? ' with handoff' : ' without to'), async () => {
+      const f = await fixture()
+      try {
+        const id = await f.start()
+        const client = f.clients.get('A')!, patch = client.patchCard
+        let snapshot: typeof f.storage.data | undefined
+        client.patchCard = async (...args) => {
+          snapshot ??= structuredClone(f.storage.data)
+          return patch(...args)
+        }
+        f.behavior.failPatch = true
+        await f.done(id, to)
+        assert.equal(f.patches.length, 2)
+        f.behavior.failPatch = false
+        if (trigger === 'crash') {
+          f.storage.data.clear()
+          for (const [k, v] of snapshot!) f.storage.data.set(k, v)
+        }
+        if (trigger === 'sweep') {
+          await f.engine.sweepTimeouts()
+          assert.equal(f.patches.length, 2)
+          f.advance(minute)
+          await f.engine.sweepTimeouts()
+        } else if (trigger === 'reconnect') await f.engine.flushPendingDeliveries()
+        else await f.restart()
+        assert.equal(f.store.getRequest(id)?.status, 'posted')
+        assert.deepEqual(f.patches, ['initial-1', 'initial-1', 'initial-1'])
+        await f.restart()
+        assert.equal(f.replies.length, to ? 1 : 0)
+        assert.equal(f.calls.length, to ? 2 : 1)
+        assert.deepEqual(f.control().pending, [])
+      } finally { await f.close() }
+    })
+  }
+
+  test('PATCH recovery has a durable bound and never repeats an uncertain fallback POST', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.behavior.failPatch = true
+      await f.done(id, 'R')
+      for (let i = 0; i < 8; i++) { f.advance(DAY); await f.restart(); await f.engine.sweepTimeouts() }
+      assert.equal(f.patches.length, 8)
+      const row = f.control().pending[0]
+      assert.equal(row.unknown, true)
+      f.behavior.failReply = true
+      await f.engine.reliable.change({ retry: id, revision: row.revision, confirmed: true })
+      f.advance(DAY)
+      await f.restart()
+      await f.engine.sweepTimeouts()
+      assert.equal(f.replies.length, 1)
+      assert.equal(f.calls.length, 1)
+    } finally { await f.close() }
+  })
+
+  test('prepared token failure backs off on periodic sweep without disconnect', async () => {
+    const f = await fixture()
+    try {
+      await toggle(f, true)
+      const id = await f.start()
+      const client = f.clients.get('A')!, patch = client.patchCard
+      let attempts = 0
+      client.patchCard = async (...args) => {
+        if (++attempts < 3) throw new MessageNotStarted()
+        return patch(...args)
+      }
+      await f.done(id)
+      await f.engine.sweepTimeouts()
+      assert.equal(attempts, 1)
+      f.advance(minute)
+      await Promise.all([f.engine.sweepTimeouts(), f.engine.sweepTimeouts()])
+      assert.equal(attempts, 2)
+      f.advance(minute)
+      await f.engine.sweepTimeouts()
+      assert.equal(attempts, 2)
+      f.advance(minute)
+      await f.engine.sweepTimeouts()
+      assert.equal(f.store.getRequest(id)?.status, 'posted')
+      assert.equal(attempts, 3)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('replyOnly pending receipt does not consume a decision', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      await f.questions.poll()
+      f.behavior.revoked = f.behavior.failReply = true
+      await f.done(id)
+      f.behavior.revoked = f.behavior.failReply = false
+      const row = f.control().pending[0]
+      assert.equal(f.click(), 'info')
+      await f.questions.poll()
+      f.confirm(f.calls[1])
+      await f.questions.poll()
+      await f.engine.reliable.change({ retry: id, revision: row.revision, confirmed: true, action: 'delivered' })
+      await f.restart()
+      await f.questions.poll()
+      await f.questions.poll()
+      assert.equal(f.calls.length, 3)
+      assert.equal(f.calls[2].relay?.relay_depth, 0)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  for (const enabled of [true, false]) for (const action of ['auto', 'retry', 'delivered']) {
+    test('queued short reply switches ' + (enabled ? 'off' : 'on') + ' then ' + action, async () => {
+      const f = await fixture()
+      try {
+        await toggle(f, enabled)
+        const id = await f.start()
+        f.offline.add('A')
+        await f.done(id, 'R')
+        await toggle(f, !enabled)
+        f.offline.clear()
+        const client = f.clients.get('A')!, patch = client.patchCard
+        const modes: unknown[] = []
+        client.patchCard = async (...args) => { modes.push(args[3]); return patch(...args) }
+        f.behavior.failPatch = true
+        await f.restart()
+        const row = f.control().pending[0]
+        f.behavior.failPatch = false
+        if (action === 'auto') await f.engine.flushPendingDeliveries()
+        else if (row) await f.engine.reliable.change({ retry: id, revision: row.revision, confirmed: true,
+          action: action === 'delivered' ? 'delivered' : undefined })
+        await f.restart()
+        assert.equal(f.calls.length, 2)
+        assert.equal(f.store.getRequest(id)?.status, 'posted')
+        assert.equal(f.store.getRequest(id)?.deliveryBlocked, undefined)
+        assert.equal(f.replies.length, action === 'retry' ? 2 : 1)
+        assert.deepEqual(modes, action === 'auto' ? [undefined, undefined, undefined] : [undefined, undefined])
+        assert.deepEqual(f.control().pending, [])
+      } finally { await f.close() }
+    })
+  }
+
+  test('reactivation while queued keeps the original reply and handoff', async () => {
+    const f = await fixture()
+    try {
+      await toggle(f, true)
+      const id = await f.start()
+      f.offline.add('A')
+      await f.done(id, 'R')
+      await toggle(f, false)
+      await f.store.saveBot({ ...f.store.getBot('A')!, enableActiveMessaging: true, activeNonce: 'renewed' })
+      f.offline.clear()
+      await f.restart()
+      assert.deepEqual(f.patches, ['initial-1'])
+      assert.equal(f.calls.length, 2)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('token failure during uncertain PATCH recovery cannot reset the retry bound', async () => {
+    const f = await fixture()
+    try {
+      await toggle(f, true)
+      const id = await f.start()
+      const client = f.clients.get('A')!, patch = client.patchCard
+      f.behavior.failPatch = true
+      await f.done(id, 'R')
+      client.patchCard = async () => { throw new MessageNotStarted() }
+      await f.restart()
+      client.patchCard = patch
+      for (let i = 0; i < 6; i++) await f.restart()
+      assert.ok(f.patches.length <= 8)
+      assert.equal(f.control().pending[0].unknown, true)
+      assert.equal(f.calls.length, 1)
+      assert.equal(f.replies.length, 0)
+    } finally { await f.close() }
+  })
+
+  test('disabled active delivery keeps a manual retry of the missing attachment', async () => {
+    const f = await fixture()
+    try {
+      await toggle(f, true)
+      const id = await f.start()
+      const client = f.clients.get('A')!
+      client.uploadMessageFile = async () => 'file-key'
+      f.behavior.failReply = true
+      await f.engine.handleBotComplete({ requestId: id, answer: 'x'.repeat(14000), relayTo: 'R' })
+      const row = f.control().pending[0]
+      await toggle(f, false)
+      await f.engine.reliable.change({ retry: id, revision: row.revision, confirmed: true })
+      assert.match(f.control().pending[0].label, /恢复主动收发/)
+      f.behavior.failReply = false
+      await toggle(f, true)
+      f.advance(minute)
+      await f.engine.sweepTimeouts()
+      assert.deepEqual(f.patches, ['initial-1'])
+      assert.deepEqual(f.replies.map(r => r.msgType), ['file', 'file', 'interactive'])
+      assert.equal(f.calls.length, 2)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('failed uploads back off before file POST without replaying the summary', async () => {
+    const f = await fixture()
+    try {
+      await toggle(f, true)
+      const id = await f.start()
+      let uploads = 0
+      f.clients.get('A')!.uploadMessageFile = async () => {
+        if (++uploads < 3) throw new Error('upload unavailable')
+        return 'file-key'
+      }
+      await f.engine.handleBotComplete({ requestId: id, answer: 'x'.repeat(14000), relayTo: 'R' })
+      for (let i = 0; i < 2; i++) { f.advance(minute); await f.engine.sweepTimeouts() }
+      assert.equal(uploads, 2)
+      assert.equal(f.replies.length, 0)
+      f.advance(minute)
+      await f.engine.sweepTimeouts()
+      assert.deepEqual(f.patches, ['initial-1'])
+      assert.deepEqual(f.replies.map(r => r.msgType), ['file', 'interactive'])
+      assert.equal(f.calls.length, 2)
+    } finally { await f.close() }
+  })
+
+  test('a switch change while acquiring the reply lock preserves the intent', async () => {
+    const f = await fixture()
+    try {
+      await toggle(f, true)
+      const id = await f.start()
+      const ledger = f.engine.reliable.ledger, move = ledger.move.bind(ledger)
+      ledger.move = async (...args) => {
+        const saved = await move(...args)
+        ledger.move = move
+        await toggle(f, false)
+        return saved
+      }
+      await f.done(id, 'R')
+      f.advance(minute)
+      await f.engine.sweepTimeouts()
+      assert.deepEqual(f.patches, ['initial-1'])
+      assert.equal(f.calls.length, 2)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('manual resolution and concurrent recovery cannot duplicate a handoff', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.behavior.failPatch = true
+      await f.done(id, 'R')
+      f.behavior.failPatch = false
+      const row = f.control().pending[0]
+      f.advance(minute)
+      await Promise.all([f.engine.sweepTimeouts(), f.engine.flushPendingDeliveries(),
+        f.engine.reliable.change({ retry: id, revision: row.revision, confirmed: true, action: 'delivered' })])
+      await f.restart()
+      assert.equal(f.calls.length, 2)
+      assert.equal(f.replies.length, 1)
+      assert.equal(f.replies[0].uuid, row.childId)
+      assert.deepEqual(f.control().pending, [])
     } finally { await f.close() }
   })
 })

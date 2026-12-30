@@ -2,13 +2,13 @@ import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { CARD_TEXT_LIMITS, truncateRunes } from '../feishu/cards'
 import type { BotProfile, BridgeRequestRecord as Row, RelayChange } from '../types'
-import type { RelayDelivery } from './active-delivery'
+import { needsAttachment, type RelayDelivery } from './active-delivery'
 import { activeRef } from './active-scope'
 import { attachGroupRelayPromptContext, buildRelayHandoffPrompt, validateGroupRelayRequest, type RelayBotLookupEnv } from './group-relay'
 import { buildConversationKey } from './guard'
 import { memberPayload, neutralizeMemberText, resolveMemberIdentity, senderHeader } from './member-access'
 import { digest } from './needs-you-items'
-import { RelayLedger, uncertain, type Entry, type Job, type DecisionRef } from './relay-ledger'
+import { MAX_PATCH_ROUNDS, RelayLedger, uncertain, type Entry, type Job, type DecisionRef } from './relay-ledger'
 import type { RequestEngineEnv } from './request-engine'
 import { alreadySettledOutcome, buildRecordCard } from './request-flow'
 import { resolveBotRoutes } from './routes'
@@ -51,8 +51,9 @@ export class ReliableRelay {
   async prepare(source: Row, bot: BotProfile, input: { answer: string; type?: 'text'; relayTo?: unknown; relayPrompt?: string }) {
     if (this.ledger.get(source.requestId) || this.ledger.replaced(source.requestId) || source.relayCancelled ||
         (source.outcome && (source.outcome !== 'timeout' || source.deliveredLate))) return alreadySettledOutcome(source)
+    const owner = this.env.store.getOwnerState(bot.id)
     const active = bot.enableActiveMessaging
-      ? { ref: activeRef(bot, this.env.store.getOwnerState(bot.id)) ?? '' } : undefined
+      ? { ref: activeRef(bot, owner) ?? '', ownerDmScope: digest([owner.ownerDmChatId]) } : undefined
     const answer = { ...source, usage: undefined, attachments: undefined, progressHistory: [], rawText: '',
       finalAnswer: active ? input.answer : truncateRunes(input.answer, CARD_TEXT_LIMITS.answer), finalReplyType: input.type }
     let rejection: RelayCallbackResult | undefined
@@ -99,7 +100,9 @@ export class ReliableRelay {
       if (!existing.job) return { stopped: existing.stopped }
     } else {
       if (!current) return { stopped: '决定已失效或事项状态已变化' }
-      if (this.ledger.replaced(requestId) || this.ledger.get(requestId)?.job || source?.relayToRequestId) {
+      const conflict = this.ledger.decisionConflict(requestId)
+      if (conflict === 'waiting') return { pending: '等待来源答复送达或核对' }
+      if (conflict || source?.relayToRequestId) {
         return { stopped: '原请求已交接或已有其他决定' }
       }
       if (!source || !bot || source.botId !== botId || source.targetBot !== bot.targetBot ||
@@ -128,10 +131,16 @@ export class ReliableRelay {
     if (entry && !this.running.has(entry.id)) await this.run(entry.id)
   }
 
-  async recover() {
+  async recover(scanAt?: number) {
     await this.ledger.load()
     for (const e of this.ledger.pending()) {
-      await this.run(e.id).catch(() => this.env.log('Relay recovery deferred'))
+      if (scanAt !== undefined) {
+        const { patch, retryAt } = e.job!
+        const pendingPatch = e.stage === 'replying' && patch && patch.attempts < MAX_PATCH_ROUNDS
+        if (e.stage !== 'prepared' && !pendingPatch) continue
+        if ((retryAt ?? e.at + 60_000) > scanAt || this.running.has(e.id)) continue
+      }
+      await this.run(e.id, undefined, e.revision).catch(() => this.env.log('Relay recovery deferred'))
     }
   }
 
@@ -141,8 +150,11 @@ export class ReliableRelay {
     this.env.emitSnapshot()
   }
 
-  run(id: string, manual?: Extract<RelayChange, { retry: string }>): Promise<RelayCallbackResult> {
+  run(id: string, manual?: Extract<RelayChange, { retry: string }>, expectedRevision?: number): Promise<RelayCallbackResult> {
     return this.serial(id, async () => {
+      if (expectedRevision !== undefined && this.ledger.get(id)?.revision !== expectedRevision) {
+        return failure('already_settled', '状态已更新')
+      }
       this.running.add(id)
       try { return await this.resume(id, manual) }
       finally { this.running.delete(id); this.env.emitSnapshot() }
@@ -221,8 +233,9 @@ export class ReliableRelay {
     }
     const answering = e.stage === 'prepared' || e.stage === 'replying'
     if (answering && (!bot || !this.ledger.sourceAuthorized(source, bot) || posted?.relayCancelled ||
-        (posted?.deliveryBlocked && !(job.active && posted.outcome === 'completed')) || posted?.outcome === 'failed')) return this.stop(e, '来源已取消或授权失效')
-    if (uncertain(e)) {
+        (posted?.deliveryBlocked && posted.outcome !== 'completed') || posted?.outcome === 'failed')) return this.stop(e, '来源已取消或授权失效')
+    const retryPatch = !manual && e.stage === 'replying' && job.patch && job.patch.attempts < MAX_PATCH_ROUNDS
+    if (uncertain(e) && !retryPatch) {
       if (manual?.confirmed !== true) return failure('relay_unknown', '结果未知，请先核对后在设置中处理')
       if (manual.action === 'abandon') return this.stop(e, '已人工放弃')
       if (manual.action === 'delivered') {
@@ -241,29 +254,79 @@ export class ReliableRelay {
     if (answering) {
       const confirmed = manual?.action === 'delivered'
       const confirmSummary = confirmed && job.active?.part === 'summary'
-      const mode = confirmed && !confirmSummary ? 'delivered' : e.stage === 'replying' || job.active?.newCard ? 'new' : undefined
-      if (mode !== 'delivered' && job.active && (!bot || !job.active.ref ||
-          activeRef(bot, store.getOwnerState(bot.id)) !== job.active.ref)) return this.stop(e, '来源主动发送授权已失效')
-      if (mode !== 'delivered' && !this.hooks.lookup().isBotOnline(source.botId)) {
+      const mode = confirmed && !confirmSummary ? 'delivered' :
+        (e.stage === 'replying' && !retryPatch) || job.newCard || job.active?.newCard ? 'new' : undefined
+      const active = job.active && { ...job.active, part: confirmSummary ? 'file' as const : job.active.part }
+      let ref: string | undefined
+      if (mode !== 'delivered' && active && bot) {
+        const owner = store.getOwnerState(bot.id)
+        ref = activeRef(bot, owner)
+        if (!ref) {
+          const text = source.finalAnswer ?? ''
+          if (active.part || needsAttachment(text, buildRecordCard(source, bot, { stage: 'completed', finalAnswer: text }))) {
+            // Never truncate an attachment to fit the ordinary card path.
+            if (!job.waitingForActive || manual?.confirmed) {
+              await this.ledger.move(e, manual?.confirmed ? 'prepared' : e.stage, { job: { ...job, active,
+                newCard: mode === 'new', patch: manual?.confirmed ? undefined : job.patch, waitingForActive: true } })
+            }
+            return failure('relay_source_offline', '全文待发送，请恢复主动收发')
+          }
+        } else if (ref !== active.ref) {
+          // Re-enabling rotates the nonce. The original group binding was
+          // checked above, and the paired DM must not have changed either.
+          if (active.ownerDmScope && active.ownerDmScope !== digest([owner.ownerDmChatId])) {
+            return this.stop(e, '来源主动发送授权已失效')
+          }
+          active.ref = ref
+        }
+      }
+      // Save a manual resolution before waiting for transport. A crash before
+      // the first send leaves a prepared intent, not an ambiguous POST.
+      const online = this.hooks.lookup().isBotOnline(source.botId)
+      if (manual || job.waitingForActive || (online && e.stage === 'prepared')) {
+        const stage = mode === 'delivered' || retryPatch ? 'replying' : 'prepared'
+        e = await this.ledger.move(e, stage, { job: { ...job, active, newCard: mode === 'new',
+          waitingForActive: undefined, patch: retryPatch ? job.patch : undefined, retryAt: now() + 60_000 } })
+      }
+      if (mode !== 'delivered' && !online) {
         return failure('relay_source_offline', '等待来源机器人连接')
       }
-      const active = job.active && { ...job.active, newCard: mode === 'new',
-        part: confirmSummary ? 'file' as const : job.active.part }
-      e = await this.ledger.move(e, 'replying', { job: { ...job, active } })
-      const result = await this.hooks.answer(source, mode, active && {
-        ref: active.ref, uuid: source.requestId + (source.outcome === 'timeout' ? '-late' : '-completed'),
-        fileUuid: source.requestId + '-file', part: active.part,
+      const record = async (changes: Partial<Job>, stage: 'prepared' | 'replying' = 'replying') => {
+        const current = e!
+        e = await this.ledger.move(current, stage, { job: { ...current.job!, ...changes } })
+      }
+      const result = await this.hooks.answer(source, mode, {
+        ref, uuid: source.requestId + (source.outcome === 'timeout' ? '-late' : '-completed'),
+        fileUuid: source.requestId + '-file', part: active?.part,
+        beforePatch: async cardId => {
+          if (retryPatch && job.patch?.id !== cardId) {
+            await record({ patch: undefined })
+            throw new Error('原卡已变化，请核对')
+          }
+          const attempts = (job.patch?.attempts ?? 0) + 1
+          await record({ patch: { id: cardId, attempts }, retryAt: now() + 60_000 * 2 ** (attempts - 1) })
+        },
+        beforePost: async () => {
+          const changed = retryPatch && e!.job!.patch === job.patch
+          await record({ patch: undefined })
+          if (changed) throw new Error('原卡已变化，请核对')
+        },
         beforePart: async part => {
-          const current = e!
-          e = await this.ledger.move(current, 'replying', { job: { ...current.job!, active: { ...active, part } } })
+          await record({ active: { ...active!, part }, patch: undefined }, 'prepared')
         }
       })
       if (!result.ok) {
-        if (active && result.code === 'unavailable') {
-          await this.ledger.move(e, 'prepared')
+        if (result.code === 'forbidden' || result.code === 'already_settled') return this.stop(e, '来源已取消或授权失效')
+        // Uploading the file does not publish it. Only beforePost enters
+        // replying, so failures before that point can safely back off.
+        if (result.code === 'unavailable' || e.stage === 'prepared') {
+          // A failed token lookup cannot make an earlier PATCH unambiguous.
+          if (retryPatch && e.job!.patch) return failure('relay_source_offline', '原卡更新待核对')
+          const unsent = (job.unsent ?? 0) + 1
+          await this.ledger.move(e, 'prepared', { job: { ...e.job!, patch: undefined, unsent,
+            retryAt: now() + 60_000 * 2 ** Math.min(unsent - 1, 4) } })
           return failure('relay_source_offline', '答复尚未发出，等待来源机器人连接')
         }
-        if (result.code === 'forbidden' || result.code === 'already_settled') return this.stop(e, '来源已取消或授权失效')
         return failure('relay_unknown', '来源答复待核对')
       }
       if (job.replyOnly) {
