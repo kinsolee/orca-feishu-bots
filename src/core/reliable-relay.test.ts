@@ -1,5 +1,6 @@
 import { assert, describe, test } from 'orca/testing'
 import { MemoryStorage } from '../../tests/helpers'
+import { FeishuOpenApiClient } from '../feishu/openapi'
 import { MessageNotStarted, type FeishuClient, type FeishuIncomingMessage } from '../feishu/types'
 import type { QuestionAction } from '../feishu/needs-you'
 import { DEFAULT_GLOBAL_SETTINGS } from '../types'
@@ -1312,6 +1313,82 @@ async function topicFixture(rounds = 8) {
 const follow = { text: '继续', mentions: [] }
 
 describe('Topic sessions', () => {
+  test('ctx reads original cards by message and thread, retaining visible text on partial results', async () => {
+    const f = await topicFixture()
+    try {
+      const id = await f.start()
+      const calls: string[] = []
+      const api = new FeishuOpenApiClient({
+        appId: 'example', appSecret: 'test', domain: 'https://example.invalid',
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = new URL(String(input))
+          if (url.pathname.includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test', expire: 7200 })
+          const single = url.pathname.endsWith('/messages/root')
+          const original = url.searchParams.get('card_msg_content_type') === 'user_card_content'
+          if (!single) {
+            assert.equal(url.searchParams.get('container_id_type'), 'thread')
+            assert.equal(url.searchParams.get('container_id'), 'topic')
+          }
+          if (original) calls.push(single ? 'single' : 'list')
+          const card = (message_id: string, text: string, thread_id = 'topic') => ({
+            message_id, thread_id, chat_id: 'group', sender: { id: 'app-R', sender_type: 'app' }, msg_type: 'interactive',
+            body: { content: JSON.stringify(original ? { schema: '2.0', body: { elements: [
+              { tag: 'markdown', content: text }, { tag: 'button', value: { text: '隐藏操作' } }
+            ] } } : { title: '普通' + message_id }) }
+          })
+          const items = single ? [card('root', '首卡正文')] : [
+            card('answer', '答复全文'), card('empty', ''), card('wrong', '跨话题', original ? 'other' : 'topic'),
+            { ...card('removed', '撤回原文'), deleted: true },
+            { ...card('revoked', '撤回原文'), deleted: original }
+          ]
+          return Response.json({ code: 0, data: { items } })
+        }) as typeof fetch
+      })
+      const client = f.clients.get('A')!
+      client.getMessage = api.getMessage.bind(api)
+      client.recentMessages = api.recentMessages.bind(api)
+      const text = (await f.engine.handleBotContext({ requestId: id })).context ?? ''
+      assert.deepEqual(calls.sort(), ['list', 'single'])
+      assert.ok(text.includes('首卡正文') && text.includes('答复全文') && text.includes('普通empty'))
+      assert.ok(!text.includes('跨话题') && !text.includes('撤回原文') && !text.includes('隐藏操作'))
+      assert.ok(!text.includes('普通revoked'))
+      const [normal, raw] = await Promise.all([api.getMessage('root'), api.getMessage('root', undefined, 'user_card_content')])
+      assert.ok(normal[0].content.includes('普通root') && raw[0].content.includes('首卡正文'))
+    } finally { await f.close() }
+  })
+
+  test('ctx completes visible bot cards from confirmed local answers after restart only within their topic', async () => {
+    const f = await topicFixture()
+    try {
+      const prior = await f.start('R')
+      const answer = '已确认的长答复'.repeat(800) + '结束'
+      assert.ok((await f.engine.handleBotComplete({ requestId: prior, answer })).ok)
+      const saved = f.store.getRequest(prior)!
+      assert.ok(saved.replyMessageId)
+      f.advance(1)
+      const id = await f.start('A')
+      await f.restart()
+      const card = { messageId: saved.replyMessageId!, chatId: 'group', threadId: 'topic', createTimeMs: 2,
+        senderType: 'app', senderId: 'bot-R', msgType: 'interactive', content: '{}' }
+      const client = f.clients.get('A')!
+      let current = card
+      client.recentMessages = async (_thread, _isThread, limit, _signal, _order, original) => {
+        if (original) throw new Error('original unavailable')
+        return limit === 1 ? [] : [current]
+      }
+      const read = async () => (await f.engine.handleBotContext({ requestId: id })).context ?? ''
+      assert.ok((await read()).includes(answer))
+      for (const change of [{ deleted: true }, { senderId: 'app-A' }, { threadId: 'other' },
+        { chatId: 'other' }, { messageId: 'unrelated' }]) {
+        current = { ...card, ...change }
+        assert.ok(!(await read()).includes('已确认的长答复'))
+      }
+      current = card
+      await f.store.updateRequest(prior, r => ({ ...r, deliveryBlocked: true }))
+      assert.ok(!(await read()).includes('已确认的长答复'))
+    } finally { await f.close() }
+  })
+
   test('opens a thread on the first owner mention and anchors later replies there', async () => {
     const f = await topicFixture()
     try {

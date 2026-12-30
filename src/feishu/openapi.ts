@@ -216,11 +216,13 @@ export class FeishuOpenApiClient {
     return { messageId: data.message_id }
   }
 
-  async getMessage(messageId: string, signal?: AbortSignal): Promise<FeishuMessageItem[]> {
+  async getMessage(messageId: string, signal?: AbortSignal, cardContent?: 'user_card_content'): Promise<FeishuMessageItem[]> {
     signal?.throwIfAborted()
-    return coalesceWithSignal(this.messageInFlight, messageId, signal, async (upstreamSignal) => {
+    const path = `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}` +
+      (cardContent ? '?card_msg_content_type=' + cardContent : '')
+    return coalesceWithSignal(this.messageInFlight, path, signal, async (upstreamSignal) => {
       const data = await this.apiRequest<{ items?: unknown }>(
-        'GET', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, undefined, upstreamSignal
+        'GET', path, undefined, upstreamSignal
       )
       return parseRawMessageItems(data.items)
     })
@@ -233,9 +235,10 @@ export class FeishuOpenApiClient {
     return data.name
   }
 
-  async recentMessages(containerId: string, thread: boolean, limit: number, signal: AbortSignal, order?: 'asc'): Promise<FeishuMessageItem[]> {
+  async recentMessages(containerId: string, thread: boolean, limit: number, signal: AbortSignal, order?: 'asc', cardContent?: 'user_card_content'): Promise<FeishuMessageItem[]> {
     const query = new URLSearchParams({ container_id_type: thread ? 'thread' : 'chat', container_id: containerId,
       sort_type: order === 'asc' ? 'ByCreateTimeAsc' : 'ByCreateTimeDesc', page_size: String(limit) })
+    if (cardContent) query.set('card_msg_content_type', cardContent)
     const data = await this.apiRequest<{ items?: unknown }>('GET', `/open-apis/im/v1/messages?${query}`, undefined, signal)
     if (!Array.isArray(data.items)) throw new Error('Missing history')
     const items = parseRawMessageItems(data.items)

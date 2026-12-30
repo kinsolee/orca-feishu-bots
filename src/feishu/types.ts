@@ -99,9 +99,9 @@ export interface FeishuClient {
     card: Record<string, unknown>
     uuid?: string
   }, check?: () => void): Promise<{ messageId: string }>
-  getMessage(messageId: string, signal?: AbortSignal): Promise<FeishuMessageItem[]>
+  getMessage(messageId: string, signal?: AbortSignal, cardContent?: 'user_card_content'): Promise<FeishuMessageItem[]>
   getGroupName?(chatId: string, signal: AbortSignal): Promise<string>
-  recentMessages?(containerId: string, thread: boolean, limit: number, signal: AbortSignal, order?: 'asc'): Promise<FeishuMessageItem[]>
+  recentMessages?(containerId: string, thread: boolean, limit: number, signal: AbortSignal, order?: 'asc', cardContent?: 'user_card_content'): Promise<FeishuMessageItem[]>
   listAttachmentMessages?(params: { containerId: string; thread: boolean; after: number; before: number }, signal?: AbortSignal): Promise<{ items: FeishuMessageItem[]; incomplete: boolean }>
   downloadAttachment?(ref: AttachmentRef, signal?: AbortSignal): Promise<Uint8Array>
   getChatMemberName?(chatId: string, openId: string, signal?: AbortSignal): Promise<string | undefined>
