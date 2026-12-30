@@ -1,0 +1,555 @@
+import { assert, describe, test } from 'orca/testing'
+import { MemoryStorage } from '../../tests/helpers'
+import type { FeishuClient, FeishuIncomingMessage } from '../feishu/types'
+import type { QuestionAction } from '../feishu/needs-you'
+import { DEFAULT_GLOBAL_SETTINGS } from '../types'
+import { NeedsYou } from './needs-you'
+import type { Detail } from './needs-you-items'
+import { DAY, JOURNAL } from './relay-ledger'
+import { RequestEngine } from './request-engine'
+import { BridgeStore } from './store'
+import { OrcaWebhookDispatcher, type BotDispatchPayload, type BotDispatcher } from './webhook'
+
+const minute = 60_000
+async function fixture(rounds = 8) {
+  const storage = new MemoryStorage()
+  let store = new BridgeStore(storage)
+  let clock = 1_800_000_000_000, sequence = 0
+  const now = () => clock
+  const offline = new Set<string>()
+  const settings = { ...DEFAULT_GLOBAL_SETTINGS }
+  const calls: BotDispatchPayload[] = []
+  const replies: Parameters<NonNullable<FeishuClient['replyMessage']>>[0][] = []
+  const cards: Record<string, unknown>[] = []
+  const patches: string[] = []
+  const clients = new Map<string, FeishuClient>()
+  const behavior = {
+    dispatch: async (_payload: BotDispatchPayload) => ({ accepted: true, statusCode: 200 }),
+    failReply: false, failPatch: false
+  }
+  const dispatcher: BotDispatcher = { async dispatch(p) { calls.push(p); return behavior.dispatch(p) } }
+  const actor = { kind: 'bot', botId: 'actor' }
+  const detail: Detail = {
+    item: { uid: 'item', number: 9, title: '示例', owner: { botId: actor.botId, name: 'A' },
+      version: 2, status: 'needs_you', question: { eventId: 'e2', text: '确认',
+        decisions: [{ question: '是否继续', replies: [{ label: '批准' }, { label: '退回' }] }] } },
+    events: [{ id: 'e2', kind: 'commented', actor, at: now(), data: { ask: { context: '' } } }]
+  }
+  for (const id of 'ARVD') {
+    await store.saveBot({ id, name: id, appId: 'app-' + id, targetBot: id, domain: 'feishu',
+      allowedChatIds: 'group', webhookUrl: 'https://example.invalid/' + id, botRoutes: '', groupReplyMode: 'in-place',
+      allowGroupPrefixWithoutMention: false, autoConnect: true, createdAt: 1, updatedAt: 1,
+      enableNeedsYou: id === 'A', needsYouSince: 1 })
+    await store.saveOwnerState(id, { ownerOpenId: 'owner-' + id, ownerUnionId: 'shared', pairedAt: 2, ownerDmChatId: 'dm' })
+    clients.set(id, {
+      async start() {}, async stop() {},
+      getStatus: () => ({ state: offline.has(id) ? 'offline' : 'connected', since: 1, botOpenId: 'bot-' + id,
+        botInfoStatus: 'ok', botInfoRetryCount: 0 }),
+      async refreshBotInfo() { return { openId: 'bot-' + id } },
+      async getMessage() { return [] }, async addReaction() { return null }, async deleteReaction() {},
+      async patchCard(mid) { patches.push(mid); if (behavior.failPatch) throw new Error('no ack') },
+      async replyCard() { return { messageId: 'initial-' + sequence, repliedInThread: true } },
+      async replyMessage(p) {
+        replies.push(p)
+        if (behavior.failReply) throw new Error('no ack')
+        return { messageId: 'reply-' + replies.length, repliedInThread: p.replyInThread }
+      },
+      async replyText() { return { messageId: 'guard', repliedInThread: false } },
+      async sendCard(p) { cards.push(p.card); return { messageId: 'dm-card' } }
+    })
+  }
+  let questions: NeedsYou
+  function boot() {
+    const engine = new RequestEngine({ store, dispatcher, getSettings: () => settings, getClient: id => clients.get(id)!,
+      now, log() {}, emitSnapshot() {}, updateClientStatus() {}, serializeGuard: (_, fn) => fn(),
+      checkDecision: (id, ref) => questions.verify(id, ref) })
+    questions = new NeedsYou({ now, storage, store, dispatcher, log() {}, client: id => clients.get(id), relay: engine.reliable,
+      reader: { async list() { return { botId: actor.botId, items: [structuredClone(detail.item)] } },
+        async show() { return structuredClone(detail) } } })
+    return engine
+  }
+  let engine = boot()
+  const control = () => engine.reliable.ledger.snapshot()
+  const group = control().groups[0].key
+  await engine.reliable.change({ group, rounds })
+  const incoming = async (id = 'A', changes: Partial<FeishuIncomingMessage> = {}) =>
+    (await engine.acceptIncomingMessage(id, {
+      messageId: 'm-' + ++sequence, rootId: 'root', threadId: 'topic', chatType: 'group', chatId: 'group',
+      senderType: 'user', senderOpenId: 'owner-' + id, senderUnionId: 'shared', createTimeMs: now(),
+      messageType: 'text', rawContent: '{}', text: '@mention 开始', mentions: [{ key: '@mention', openId: 'bot-' + id }],
+      ...changes
+    })).completion
+  const start = async (id = 'A', changes?: Partial<FeishuIncomingMessage>) => {
+    const result = await incoming(id, changes)
+    assert.ok(result.requestId)
+    return result.requestId!
+  }
+  const done = (requestId: string, relayTo?: string) => engine.handleBotComplete({ requestId, answer: '完成', relayTo })
+  const walk = async (path: string) => {
+    const root = await start(path[0])
+    let id = root
+    for (let i = 1; i < path.length; i++) {
+      const result = await done(id, path[i])
+      assert.equal(result.relay?.ok, true)
+      assert.equal(result.relay?.root_request_id, root)
+      assert.equal(result.relay?.relay_depth, i)
+      id = result.relay!.request_id!
+    }
+    return id
+  }
+  const restart = async () => {
+    engine.dispose()
+    await questions.stop()
+    store = new BridgeStore(storage)
+    await store.load()
+    engine = boot()
+    await engine.reliable.recover()
+  }
+  const click = (operator = 'owner-A') => {
+    const body = cards[0].body as { elements: { tag: string; behaviors: { value: QuestionAction }[] }[] }
+    const button = body.elements.find(e => e.tag === 'button')!
+    return questions.click('A', clients.get('A')!, { ...button.behaviors[0].value,
+      appId: 'app-A', operator, chatId: 'dm', messageId: 'dm-card' }).type
+  }
+  const confirm = (p: BotDispatchPayload) => {
+    const text = Buffer.from(/printf %s (\S+) /.exec(p.text)![1], 'base64').toString('utf8')
+    assert.ok(text.includes('批准'))
+    detail.events.push({ id: 'e3', kind: 'commented', at: clock, actor, data: { text } },
+      { id: 'e4', kind: 'status', at: clock, actor, data: { from: 'needs_you', to: 'in_progress' } })
+    detail.item.status = 'in_progress'
+    detail.item.version++
+    detail.item.question = null
+  }
+  return { storage, group, settings, calls, replies, patches, cards, offline, behavior, detail, click, confirm,
+    get store() { return store }, get engine() { return engine }, get questions() { return questions },
+    control, incoming, start, done, walk, restart, advance(ms: number) { clock += ms },
+    async close() { engine.dispose(); await questions.stop() } }
+}
+
+describe('Reliable relay', () => {
+  test('four peers walk 6, 7 and 1 in one topic with fresh owner requests', async () => {
+    const f = await fixture()
+    try {
+      for (const path of ['ARARARA', 'AVRVRVRD', 'DA']) {
+        const id = await f.walk(path)
+        assert.deepEqual(f.store.getRequest(id)?.relayChain, [...path])
+        assert.equal((await f.done(id)).ok, true)
+      }
+      assert.equal(f.calls.length, 17)
+      assert.equal((await f.incoming('A', { senderType: 'app' })).handled, false)
+      assert.equal((await f.incoming('A', { senderOpenId: 'stranger' })).requestId, undefined)
+      assert.equal(f.calls.length, 17)
+      const inferred = await f.start('A', { inferredSender: true })
+      assert.equal((await f.done(inferred, 'R')).relay?.ok, false)
+    } finally { await f.close() }
+  })
+
+  for (const [path, rounds, target, code] of [
+    ['ARARARA', 8, 'R', 'relay_direction_limit'], ['ARVDARVDA', 8, 'R', 'relay_max_rounds'],
+    ['ARVDARVDARVDA', 12, 'R', 'relay_max_rounds']
+  ] as const) test('refuses step ' + path.length + ' and mentions owner in original topic', async () => {
+    const f = await fixture(rounds)
+    try {
+      const id = await f.walk(path)
+      const last = f.calls.at(-1)!
+      assert.equal(last.relay?.available_peers.includes(target), false)
+      assert.equal(last.relay?.max_rounds, rounds)
+      if (rounds === 8 && path.length === 7) assert.ok(last.relay?.available_peers.includes('D'))
+      else assert.ok(last.text.includes('DO NOT RELAY'))
+      assert.equal((await f.done(id, target)).relay?.code, code)
+      const notice = f.replies.at(-1)!
+      assert.equal(notice.messageId, 'root')
+      assert.equal(notice.replyInThread, true)
+      assert.ok(notice.content.includes('owner-A') && notice.content.includes([...path].join(' → ')))
+      assert.ok(notice.content.includes('停在 A') && notice.content.includes('已达'))
+      assert.equal(f.calls.length, path.length)
+      assert.equal((await f.done(id, target)).code, 'already_settled')
+      assert.equal(f.replies.filter(p => p.msgType === 'text').length, 1)
+    } finally { await f.close() }
+  })
+
+  test('shared rolling 40 survives clear and restart, serializes last slot, expires at 24 hours', async () => {
+    const f = await fixture()
+    try {
+      for (let i = 0; i < 39; i++) {
+        const id = await f.start(i % 2 ? 'A' : 'V', i % 2 ? { threadId: undefined } : { rootId: undefined })
+        assert.equal((await f.done(id, 'R')).relay?.ok, true)
+      }
+      await f.store.clearHistoryAndStats()
+      await f.restart()
+      const a = await f.start(), b = await f.start('D')
+      const results = await Promise.all([f.done(a, 'R'), f.done(b, 'V')])
+      assert.equal(results.filter(x => x.relay?.ok).length, 1)
+      assert.equal(results.filter(x => x.relay?.code === 'relay_topic_limit').length, 1)
+      assert.ok(f.replies.at(-1)?.content.includes('40') || f.replies.some(p => p.msgType === 'text' && p.content.includes('40')))
+      const other = await f.start('A', { rootId: 'other', threadId: 'other' })
+      assert.equal((await f.done(other, 'R')).relay?.ok, true)
+      f.advance(DAY)
+      assert.equal((await f.done(await f.start(), 'V')).relay?.ok, true)
+    } finally { await f.close() }
+  })
+
+  test('restart at five retains path, next depth is six', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.walk('ARARAR')
+      await f.restart()
+      const result = await f.done(id, 'A')
+      assert.equal(result.relay?.relay_depth, 6)
+      assert.equal((await f.done(result.relay!.request_id!, 'R')).relay?.code, 'relay_direction_limit')
+    } finally { await f.close() }
+  })
+
+  test('90 minutes with progress, durable renewal, late result once and cancellation', async () => {
+    const f = await fixture()
+    try {
+      await f.engine.reliable.change({ bot: 'A', seconds: 3600 })
+      const id = await f.start()
+      f.advance(50 * minute)
+      await f.engine.handleBotProgress({ requestId: id, text: '进行中' })
+      await f.restart()
+      f.advance(40 * minute)
+      assert.deepEqual(await f.engine.sweepTimeouts(), [])
+      const next = (await f.done(id, 'R')).relay!.request_id!
+      f.advance(11 * minute)
+      assert.deepEqual(await f.engine.sweepTimeouts(), [next])
+      const results = await Promise.all([f.done(next, 'V'), f.done(next, 'D')])
+      assert.equal(results.filter(x => x.relay?.ok).length, 1)
+      assert.equal(f.store.getRequest(next)?.deliveredLate, true)
+      const cancel = await f.start()
+      f.advance(61 * minute)
+      await f.engine.sweepTimeouts()
+      await f.incoming('A', { text: '@mention /cancel' })
+      assert.equal((await f.done(cancel, 'D')).code, 'already_settled')
+    } finally { await f.close() }
+  })
+
+  test('offline target recovers once, revoked target never receives work', async () => {
+    const f = await fixture()
+    try {
+      f.offline.add('R')
+      const id = await f.start()
+      assert.equal((await f.done(id, 'R')).relay?.code, 'relay_target_offline')
+      await f.restart()
+      assert.equal(f.calls.length, 1)
+      f.offline.clear()
+      await Promise.all([f.engine.flushPendingDeliveries(), f.engine.flushPendingDeliveries()])
+      assert.equal(f.calls.length, 2)
+      f.offline.add('V')
+      await f.done(f.calls[1].request_id, 'V')
+      await f.store.saveBot({ ...f.store.getBot('V')!, allowedChatIds: '' })
+      f.offline.clear()
+      await f.restart()
+      assert.equal(f.calls.length, 2)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('approved current card creates one formal depth-zero request and can hand off', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.walk('ARA')
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      await f.questions.poll()
+      assert.equal(f.click('other'), 'error')
+      f.behavior.dispatch = async p => {
+        if (p.chat_type === 'p2p') f.confirm(p)
+        return { accepted: true, statusCode: 200 }
+      }
+      assert.equal(f.click(), 'info')
+      assert.equal(f.click(), 'error')
+      await f.questions.poll()
+      await f.restart()
+      await f.questions.poll()
+      assert.equal(f.click(), 'error')
+      const resume = f.calls.at(-1)!
+      assert.equal(f.store.getRequest(id)?.outcome, 'completed')
+      assert.equal(resume.relay?.relay_depth, 0)
+      assert.equal(resume.relay?.root_request_id, resume.request_id)
+      assert.equal(f.store.getRequest(resume.request_id)?.threadId, 'topic')
+      assert.equal(f.calls.length, 5)
+      assert.ok(f.calls[3].text.includes('不替代 Orca 原生批准'))
+      assert.equal((await f.done(id, 'D')).code, 'already_settled')
+      assert.equal((await f.done(resume.request_id, 'D')).relay?.relay_depth, 1)
+    } finally { await f.close() }
+  })
+})
+
+describe('Durable handoff boundaries', () => {
+  test('inject a process loss before every storage write, including journal, history, child, binding and receipts', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      await f.store.flush()
+      // Freeze the exact durable image before each write. Later writes from the
+      // simulated old process are absent in the recovered instance.
+      const crashes: { data: typeof f.storage.data; key: string; calls: number; replies: number; patches: number }[] = []
+      f.storage.onSet = key => {
+        crashes.push({ data: structuredClone(f.storage.data), key, calls: f.calls.length,
+          replies: f.replies.length, patches: f.patches.length })
+      }
+      const next = (await f.done(id, 'R')).relay!.request_id!
+      f.storage.onSet = undefined
+      assert.ok(crashes.filter(c => c.key === JOURNAL).length >= 7)
+      assert.ok(crashes.some(c => c.key.includes('bindings')))
+      assert.ok(crashes.some(c => c.key.includes(':active')))
+      assert.ok(crashes.some(c => c.key.includes(':h:')))
+      for (const c of crashes) {
+        f.storage.data.clear()
+        for (const [k, v] of c.data) f.storage.data.set(k, v)
+        f.calls.length = f.replies.length = f.patches.length = 0
+        await f.restart()
+        await f.engine.flushPendingDeliveries()
+        const row = f.control().pending[0]
+        if (!c.patches && !row && !f.calls.length) {
+          // Intent itself was not committed. Only the caller can retry.
+          assert.equal(c.key, JOURNAL)
+          assert.equal((await f.done(id, 'R')).relay?.ok, true)
+        } else if (row) {
+          assert.equal(row.unknown, true)
+          assert.equal(f.calls.length, 0)
+          assert.equal(row.childId, next)
+          if (c.calls === 2 || (c.replies && row.label.includes('进度卡')) || (c.patches && row.label.includes('答复'))) {
+            // In these windows a side effect really happened. No blind retry.
+            assert.equal(f.patches.length + f.replies.length, 0)
+            continue
+          }
+          await f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true })
+        }
+        assert.equal(c.calls - 1 + f.calls.length, 1)
+        assert.equal(c.replies + f.replies.length, 1)
+        assert.equal(c.patches + f.patches.length, 1)
+        if (c.data.has(JOURNAL) && f.store.getRequest(next)) assert.equal(f.store.getRequest(next)?.status, 'dispatched')
+        assert.deepEqual(f.control().pending, [])
+      }
+    } finally { await f.close() }
+  })
+
+  test('disk rejection at intent prevents all effects and permits caller retry', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.storage.onSet = key => { if (key === JOURNAL) throw new Error('disk full') }
+      await assert.rejects(() => f.done(id, 'R'), /disk full/)
+      assert.deepEqual([f.patches.length, f.replies.length, f.calls.length], [0, 0, 1])
+      f.storage.onSet = undefined
+      assert.equal((await f.done(id, 'R')).relay?.ok, true)
+    } finally { await f.close() }
+  })
+
+  for (const stage of ['answer', 'card', 'dispatch'] as const) test('unknown ' + stage + ' waits for manual check, stale buttons cannot replay', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.behavior.failPatch = stage === 'answer'
+      f.behavior.failReply = stage === 'card'
+      if (stage === 'dispatch') f.behavior.dispatch = async () => ({ accepted: false, statusCode: 503 })
+      assert.equal((await f.done(id, 'R')).relay?.code, 'relay_unknown')
+      const row = f.control().pending[0]
+      const counts = () => [f.calls.length, f.replies.length, f.patches.length]
+      const before = counts()
+      await f.restart()
+      await f.engine.flushPendingDeliveries()
+      await f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: false })
+      assert.deepEqual(counts(), before)
+      f.behavior.failPatch = f.behavior.failReply = false
+      f.behavior.dispatch = async () => ({ accepted: true, statusCode: 200 })
+      const retry = () => f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true })
+      await Promise.all([retry(), retry()])
+      assert.equal(f.calls.at(-1)?.request_id, row.childId)
+      assert.equal(f.calls.length, before[0] + 1)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('explicit rejection retries same id, webhook never retries ambiguous network errors internally', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.behavior.dispatch = async () => ({ accepted: false, statusCode: 403 })
+      assert.equal((await f.done(id, 'D')).relay?.code, 'relay_rejected')
+      f.behavior.dispatch = async () => ({ accepted: true, statusCode: 200 })
+      await f.restart()
+      assert.equal(f.calls[1].request_id, f.calls[2].request_id)
+      assert.equal(f.replies.length, 1)
+      let count = 0
+      const sender = new OrcaWebhookDispatcher({ fetchImpl: async () => { count++; throw new Error('socket') }, sleepImpl: async () => {} })
+      await sender.dispatch(f.calls[1], { singleAttempt: true, webhookUrl: 'https://example.invalid' })
+      assert.equal(count, 1)
+    } finally { await f.close() }
+  })
+
+  test('legacy group stays at three, disabled and invalid settings cannot lift limits', async () => {
+    const f = await fixture(0)
+    try {
+      await assert.rejects(() => f.engine.reliable.change({ group: f.group, rounds: 13 }))
+      const id = await f.walk('ARVD')
+      assert.equal((await f.done(id, 'A')).relay?.code, 'relay_max_rounds')
+      assert.equal(f.replies.length, 0)
+      const late = await f.start()
+      f.advance(11 * minute)
+      await f.engine.sweepTimeouts()
+      assert.equal((await f.done(late, 'R')).relay?.code, 'relay_skipped_late')
+      assert.equal(f.storage.data.has(JOURNAL), false)
+    } finally { await f.close() }
+  })
+
+  test('stale card, unconfirmed write and superseded decision never start a chain', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      await f.questions.poll()
+      f.detail.item.version++
+      f.click()
+      await f.questions.poll()
+      assert.equal(f.calls.length, 1)
+      const g = await fixture()
+      try {
+        const other = await g.start()
+        g.detail.events[0].data.ask!.context = 'Feishu-Request: ' + other
+        await g.questions.poll()
+        g.click()
+        await g.questions.poll()
+        assert.equal(g.calls.length, 2)
+        g.confirm(g.calls[1])
+        g.detail.item.status = 'needs_you'
+        g.detail.item.question = { eventId: 'e5', text: '新问题' }
+        await g.questions.poll()
+        assert.equal(g.calls.length, 2)
+      } finally { await g.close() }
+    } finally { await f.close() }
+  })
+})
+
+describe('Recovery with changing state', () => {
+  test('cancellation is topic scoped and survives history clearing while offline', async () => {
+    const f = await fixture()
+    try {
+      f.offline.add('D')
+      const id = await f.start('A', { threadId: undefined })
+      await f.done(id, 'D')
+      await f.incoming('A', { text: '@mention /cancel', threadId: undefined, rootId: 'another' })
+      assert.ok(!f.store.getRequest(id)?.relayCancelled)
+      await f.incoming('A', { text: '@mention /cancel', threadId: undefined })
+      assert.equal(f.store.getRequest(id)?.relayCancelled, true)
+      await f.store.clearHistoryAndStats()
+      f.offline.clear()
+      await f.restart()
+      assert.deepEqual(f.control().pending, [])
+      assert.equal(f.calls.length, 1)
+    } finally { await f.close() }
+  })
+
+  test('offline recovery rechecks the rolling quota and notifies the owner', async () => {
+    const f = await fixture()
+    try {
+      f.offline.add('D')
+      await f.done(await f.start(), 'D')
+      for (let i = 0; i < 40; i++) assert.equal((await f.done(await f.start(), 'R')).relay?.ok, true)
+      await f.restart()
+      f.offline.clear()
+      await f.engine.flushPendingDeliveries()
+      assert.ok(!f.calls.some(p => p.target_bot === 'D'))
+      assert.ok(f.replies.at(-1)?.content.includes('40'))
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('progress after a lost webhook receipt clears uncertainty and restores timeout', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.behavior.dispatch = async () => ({ accepted: false, statusCode: 503 })
+      await f.done(id, 'R')
+      const child = f.control().pending[0].childId
+      await f.engine.handleBotProgress({ requestId: child, text: '准备中' })
+      assert.deepEqual(f.control().pending, [])
+      f.advance(11 * minute)
+      assert.deepEqual(await f.engine.sweepTimeouts(), [child])
+      assert.equal(f.calls.length, 2)
+    } finally { await f.close() }
+  })
+
+  test('later status changes invalidate an older answer even after returning to in-progress', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      await f.questions.poll()
+      f.click()
+      await f.questions.poll()
+      f.confirm(f.calls[1])
+      const last = f.detail.events.at(-1)!
+      f.detail.events.push({ ...last, id: 'e5', data: { from: 'in_progress', to: 'needs_you' } }, { ...last, id: 'e6' })
+      await f.questions.poll()
+      assert.equal(f.calls.length, 2)
+    } finally { await f.close() }
+  })
+})
+
+describe('Opt-in limits and decision persistence', () => {
+  test('one hop stops without an explicit next target and an unknown notice is not repeated', async () => {
+    const f = await fixture(1)
+    try {
+      const id = await f.walk('AR')
+      f.behavior.failReply = true
+      assert.equal((await f.done(id)).relay?.code, 'relay_unknown')
+      await f.restart()
+      assert.equal(f.replies.filter(r => r.msgType === 'text').length, 1)
+      assert.ok(f.control().pending[0].label.includes('提醒'))
+    } finally { await f.close() }
+  })
+
+  test('explicitly rejected child cannot originate a handoff and global disable blocks recovery', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.behavior.dispatch = async () => ({ accepted: false, statusCode: 403 })
+      await f.done(id, 'R')
+      const child = f.control().pending[0].childId
+      assert.equal((await f.done(child, 'D')).ok, false)
+      assert.equal((await f.engine.handleBotProgress({ requestId: child, text: '进度' })).ok, false)
+      f.settings.enableGroupRelay = false
+      await f.restart()
+      assert.equal(f.calls.length, 2)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('confirmed decision survives a crash before intent and every later journal commit', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      await f.questions.poll()
+      f.click()
+      await f.questions.poll()
+      f.confirm(f.calls[1])
+      const windows: { data: typeof f.storage.data; dispatched: number }[] = []
+      f.storage.onSet = key => {
+        if (key === JOURNAL) windows.push({ data: structuredClone(f.storage.data), dispatched: f.calls.length - 2 })
+      }
+      await f.questions.poll()
+      f.storage.onSet = undefined
+      assert.ok(windows.length >= 6)
+      for (const w of windows) {
+        f.storage.data.clear()
+        for (const [k, v] of w.data) f.storage.data.set(k, v)
+        f.calls.length = 0
+        await f.restart()
+        await f.questions.poll()
+        await f.engine.flushPendingDeliveries()
+        assert.equal(f.calls.filter(c => c.chat_type === 'p2p').length, 0)
+        const pending = f.control().pending[0]
+        if (pending) {
+          assert.equal(pending.unknown, true)
+          assert.equal(f.calls.length, 0)
+        } else {
+          assert.equal(f.calls.length + w.dispatched, 1)
+          if (f.calls.length) assert.equal(f.calls[0].relay?.relay_depth, 0)
+        }
+      }
+    } finally { await f.close() }
+  })
+})

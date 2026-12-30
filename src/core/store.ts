@@ -69,6 +69,7 @@ const cloneBinding = (b: ConversationBinding): ConversationBinding => ({ ...b })
 const cloneRequest = (r: BridgeRequestRecord): BridgeRequestRecord => ({
   ...r,
   ...(r.ownerDm ? { ownerDm: { ...r.ownerDm } } : {}),
+  ...(r.relayPath ? { relayPath: [...r.relayPath] } : {}),
   ...(r.relayChain ? { relayChain: [...r.relayChain] } : {}),
   ...(r.usage ? { usage: structuredClone(r.usage) } : {}),
   progressHistory: r.progressHistory.length ? r.progressHistory.map((e) => ({ ...e })) : []
@@ -320,6 +321,8 @@ export class BridgeStore {
   private dirtyBindingsRoot = false
   private dirtyRequestsRoot = false
   private requestsRootIsV2 = false
+
+  collection(key: string) { return new BoundedCollection(this.storage, key) }
 
   constructor(private readonly storage: KeyValueStorage) {
     this.attachmentCursorsCol = new BoundedCollection(storage, 'feishu-bots:attachment-cursors:v1')
@@ -1397,7 +1400,7 @@ export class BridgeStore {
   async updateRequest(
     requestId: string,
     updater: (current: BridgeRequestRecord) => BridgeRequestRecord,
-    opts?: { keepOnWriteFailure?: boolean }
+    opts?: { keepOnWriteFailure?: boolean; flush?: boolean }
   ): Promise<BridgeRequestRecord | null> {
     return this.enqueue(async () => {
       await this.load()
@@ -1405,7 +1408,7 @@ export class BridgeStore {
       if (!current) return null
       const updated = compactRequest(updater(cloneRequest(current)))
       // Snapshot only when this call awaits a flush (superset of the branches below); coalesced writes never throw here.
-      const syncFlush = updated.status === 'posted' || current.status === 'posted' || updated.deliveryBlocked ||
+      const syncFlush = opts?.flush || updated.status === 'posted' || current.status === 'posted' || updated.deliveryBlocked ||
         updated.outcome || updated.deliveryError || this.dirtyHistoryShards.size > 0
       const snap = syncFlush ? this.snapshotRequestState() : undefined
       this.syncRequestRollupInMemory(updated, true)
@@ -1418,7 +1421,7 @@ export class BridgeStore {
         if (updated.status === 'posted' || updated.deliveryBlocked || this.dirtyHistoryShards.size > 0) {
           this.cancelFlushTimer()
           await this.flushLocked()
-        } else if (updated.outcome || updated.deliveryError) {
+        } else if (opts?.flush || updated.outcome || updated.deliveryError) {
           await this.flushActiveOnly()
           if (this.hasPendingRollupFlush()) this.scheduleFlush()
         } else {

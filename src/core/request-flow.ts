@@ -14,6 +14,7 @@ import { errText } from './utils'
 export { errText } from './utils'
 
 export interface DeliveryEnv {
+  managedRelay?: (requestId: string) => boolean
   store: BridgeStore
   getBot: (botId: string) => BotProfile | undefined
   getClient: (botId: string) => FeishuClient | null
@@ -191,10 +192,16 @@ async function deliverCardPatchOrNew(params: {
       return { ok: true, reply: { messageId: record.progressMessageId, repliedInThread: record.repliedInThread ?? false }, patched: true }
     } catch (err) {
       lastError = errText(err)
+      if (record.relayBinding) return { ok: false, error: lastError }
       env.log(`patch card failed for ${record.requestId}, sending new card: ${lastError}`)
     }
   }
   try {
+    if (record.relayBinding && !effectiveOwnerDm && client.replyMessage) {
+      const reply = await client.replyMessage({ messageId: record.rootId || record.messageId, replyInThread: true,
+        uuid: uuid.slice(0, 50), msgType: 'interactive', content: JSON.stringify(fallbackCard) })
+      return reply.messageId ? { ok: true, reply, patched: false } : { ok: false, error: 'Missing receipt' }
+    }
     const reply = effectiveOwnerDm
       ? { ...(await sendOwnerDmCard(client, effectiveOwnerDm, fallbackCard, uuid.slice(0, 50), env.log)), repliedInThread: false }
       : usePostNewFallback
@@ -215,7 +222,8 @@ async function markDeliveryBlocked(env: DeliveryEnv, staged: BridgeRequestRecord
 }
 
 async function recordDeliveryFailure(env: DeliveryEnv, staged: BridgeRequestRecord, reason: string): Promise<CallbackOutcome> {
-  const message = `结果已记录，但投递到飞书失败（重连后自动重试）：${summarizeText(reason, 200)}`
+  const next = env.managedRelay?.(staged.requestId) ? '请在可靠交接面板核对' : '重连后自动重试'
+  const message = `结果已记录，但投递到飞书失败（${next}）：${summarizeText(reason, 200)}`
   env.log(`terminal delivery failed for ${staged.requestId}: ${reason}`)
   await env.store.updateRequest(staged.requestId, (cur) => ({ ...cur, deliveryError: message, updatedAt: env.now() }))
   return { ok: false, code: 'delivery_failed', message }
@@ -288,7 +296,7 @@ export async function deliverLateResult(
       canPatch: Boolean(existing.status !== 'posted' && existing.progressMessageId && (!effectiveOwnerDm || existing.ownerDm)),
       patchCard: buildRecordCard(existing, auth.bot, base, effectiveOwnerDm),
       fallbackCard: buildRecordCard(existing, auth.bot, { ...base, note: '该请求此前已等待超时，以下是 Bot 稍后回传的结果。' }, effectiveOwnerDm),
-      uuid: `${requestId}-late`, usePostNewFallback: true
+      uuid: `${requestId}-late`, usePostNewFallback: !existing.relayBinding
     })
     if (!sent.ok) {
       env.log(`late ${outcome} for ${requestId} could not be posted: ${sent.error}`)

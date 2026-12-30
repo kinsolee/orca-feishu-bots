@@ -135,11 +135,8 @@ export class BotManager {
     this.getSetupSnapshot = opts.getSetupSnapshot ?? (() => UNRESOLVED_SETUP)
     this.onSnapshotChanged = opts.onSnapshotChanged; this.now = opts.now ?? Date.now; this.log = opts.log ?? (() => undefined)
     this.clientFactory = opts.clientFactory ?? ((bot, appSecret) => new FeishuWsClient({ appId: bot.appId, appSecret, domain: bot.domain, log: this.log }))
-    if (opts.questions) this.questions = new NeedsYou({
-      now: this.now, ...opts.questions, store: this.store, log: this.log,
-      client: id => this.getSettings().autoConnect ? this.runtimes.get(id)?.client : undefined
-    })
     this.engine = new RequestEngine({
+      checkDecision: (id, ref) => this.questions?.verify(id, ref) ?? Promise.resolve(false),
       store: this.store, dispatcher: opts.dispatcher, getSettings: this.getSettings,
       getClient: (id) => this.runtimes.get(id)?.client ?? null,
       updateClientStatus: (id, status) => { const rt = this.runtimes.get(id); if (rt) rt.status = status },
@@ -147,12 +144,18 @@ export class BotManager {
       onRequestSettled: (requestId) => this.scheduleUsageAttribution(requestId),
       onNotify: opts.onNotify, now: this.now, log: this.log, attachmentDirectory: opts.attachmentDirectory
     })
+    if (opts.questions) this.questions = new NeedsYou({
+      relay: this.engine.reliable,
+      now: this.now, ...opts.questions, store: this.store, log: this.log,
+      client: id => this.getSettings().autoConnect ? this.runtimes.get(id)?.client : undefined
+    })
   }
 
   async initialize(): Promise<void> {
     await this.store.load()
     const bots = this.store.listBots()
     await Promise.all(bots.map((bot) => this.refreshSecretPresence(bot.id)))
+    await this.engine.reliable.ledger.load()
     this.questions?.start()
     await this.engine.reconcileTimers()
     await this.refreshLocalOrcaBots({ emit: false })
@@ -842,13 +845,18 @@ export class BotManager {
     this.emitSnapshot({ immediate: true })
   }
 
+  async changeRelay(input: import('../types').RelayChange) {
+    await this.engine.reliable.change(input)
+    return this.getSnapshot()
+  }
+
   getSnapshot(): BridgeSnapshot {
-    return buildBridgeSnapshot({
+    return { relayControl: this.engine.reliable.ledger.snapshot(), ...buildBridgeSnapshot({
       store: this.store, bots: this.store.listBots(), localOrcaBots: this.localOrcaBots,
       getConnectionStatus: (bot) => this.runtimes.get(bot.id)?.status ?? offlineStatus(bot.updatedAt),
       hasAppSecret: (id) => Boolean(this.secretPresence.get(id)), settings: this.getSettings(),
       registration: this.getRegistrationSnapshot(), setup: this.getSetupSnapshot()
-    })
+    }) }
   }
 
   emitSnapshot(options?: { immediate?: boolean }): void {

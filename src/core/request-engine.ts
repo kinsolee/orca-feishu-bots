@@ -38,6 +38,8 @@ import {
   sendOwnerDmCard,
   type DeliveryEnv
 } from './request-flow'
+import { ReliableRelay } from './reliable-relay'
+import type { DecisionRef } from './relay-ledger'
 import { resolveBotRoutes } from './routes'
 import { displaySenderName, offlineStatus } from './snapshot'
 import type { BridgeStore } from './store'
@@ -90,6 +92,7 @@ export interface RequestEngineEnv {
   onNotify?: (title: string, body: string) => void
   now: () => number
   log: (msg: string) => void
+  checkDecision?: (id: string, ref: DecisionRef) => Promise<boolean>
   attachmentDirectory?: string
 }
 type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
@@ -111,7 +114,33 @@ export class RequestEngine {
   private readonly backgroundTasks = new Set<Promise<unknown>>()
   private disposed = false
 
-  constructor(private readonly env: RequestEngineEnv) {}
+  readonly reliable: ReliableRelay
+  constructor(private readonly env: RequestEngineEnv) {
+    this.reliable = new ReliableRelay(env, {
+      lookup: () => this.relayLookupEnv(),
+      checkDecision: (id, ref) => env.checkDecision?.(id, ref) ?? Promise.resolve(false),
+      answer: source => this.withRequestLock(source.requestId, async () => {
+        const current = env.store.getRequest(source.requestId)
+        if (current?.relayCancelled) return alreadySettledOutcome(current)
+        if (!current) await env.store.saveRequest(source)
+        if (current?.outcome === 'completed' && current.status !== 'posted') return deliverTerminalCard(this.deliveryEnv(), current)
+        return this.transitionTerminalLocked(source.requestId, 'completed', () => ({
+          finalAnswer: source.finalAnswer, finalReplyType: source.finalReplyType
+        }))
+      }),
+      retire: id => this.withRequestLock(id, async () => {
+        const row = env.store.getRequest(id)
+        if (!row || row.outcome) return
+        this.clearTimer(id)
+        const at = env.now()
+        await env.store.updateRequest(id, r => ({ ...r, status: 'posted', outcome: 'completed',
+          completedAt: at, postedAt: at, updatedAt: at, finalAnswer: '已由主人决定，另建请求继续。' }))
+      }),
+      dispatched: child => this.withRequestLock(child.requestId, async () => {
+        if (!this.isSettled(child.requestId)) await this.markDispatchedLocked(child.requestId, this.reliable.timeout(child.botId), env.now())
+      })
+    })
+  }
 
   private trackBackground(task: Promise<unknown>): void {
     this.backgroundTasks.add(task)
@@ -134,6 +163,7 @@ export class RequestEngine {
 
   private deliveryEnv(): DeliveryEnv {
     return {
+      managedRelay: id => this.reliable.ledger.owns(id),
       store: this.env.store, getBot: (id) => this.env.store.getBot(id), getClient: this.env.getClient,
       emitSnapshot: this.env.emitSnapshot, now: this.env.now, log: this.env.log,
       trackBackground: (t) => this.trackBackground(t), getPendingReaction: (id) => this.pendingReactions.get(id)
@@ -142,6 +172,7 @@ export class RequestEngine {
 
   private relayLookupEnv(): RelayBotLookupEnv {
     return {
+      policy: (r, bot) => this.reliable.ledger.policy(r, bot),
       bots: this.env.store.listBots(),
       getOwnerState: (botId) => this.env.store.getOwnerState(botId),
       isBotOnline: (botId) => {
@@ -152,6 +183,7 @@ export class RequestEngine {
   }
 
   async reconcileTimers(): Promise<void> {
+    await this.reliable.recover()
     if (!this.attachmentCleanupTimer && !this.disposed) {
       const cleanup = () => this.trackBackground(cleanupAttachments(this.env.attachmentDirectory, this.env.now()).catch(() => this.env.log('附件临时目录清理失败')))
       cleanup()
@@ -160,6 +192,7 @@ export class RequestEngine {
     }
     const now = this.env.now()
     for (const req of this.env.store.peekActiveRequests()) {
+      if (this.reliable.ledger.owns(req.requestId)) continue
       if (req.status !== 'dispatched' && req.status !== 'received') continue
       if (req.deadlineAt <= now) await this.handleTimeout(req.requestId)
       else this.scheduleTimeout(req.requestId, req.deadlineAt - now)
@@ -177,6 +210,7 @@ export class RequestEngine {
 
   async acceptIncomingMessage(botId: string, msg: FeishuIncomingMessage): Promise<{ completion: Promise<IncomingResult> }> {
     await this.env.store.load()
+    await this.reliable.ledger.load()
     const currentNow = this.env.now(), bot = this.env.store.getBot(botId)
     const done = (result: IncomingResult) => ({ completion: Promise.resolve(result) })
     if (!bot) return done({ handled: false, reason: 'bot_not_found' })
@@ -340,7 +374,7 @@ export class RequestEngine {
   private buildRequestRecord(
     msg: FeishuIncomingMessage, decision: DispatchDecision, bot: BotProfile, ownerState: OwnerPairingState, currentNow: number
   ) {
-    const timeoutMs = Math.max(5, this.env.getSettings().requestTimeoutSec) * 1000
+    const timeoutMs = this.reliable.timeout(bot.id)
     const conv = buildConversationKey({
       domain: bot.domain, botId: bot.id, appId: bot.appId, targetBot: decision.targetBot,
       chatId: msg.chatId, chatType: msg.chatType, threadId: msg.threadId, rootId: msg.rootId, messageId: msg.messageId
@@ -359,17 +393,22 @@ export class RequestEngine {
         ...(decision.identity ? { senderRole: decision.identity.role, senderLabel: decision.identity.label } : {}),
         promptText: decision.promptText, targetBot: decision.targetBot, status: 'received' as const,
         ...(ownerDm !== undefined ? { ownerDm } : {}), progressHistory: [],
+        ...(msg.chatType === 'group' && msg.senderType === 'user' && !msg.inferredSender && msg.senderOpenId === ownerState.ownerOpenId &&
+          bot.groupReplyMode !== 'owner-dm' && this.reliable.ledger.limit(bot, msg.chatId) && this.env.getSettings().enableGroupRelay !== false
+          ? { relayBinding: this.reliable.ledger.binding(bot), relayPath: [bot.appId], relayDepth: 0 } : {}),
         createdAt: currentNow, updatedAt: currentNow, deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
       }
     }
   }
 
   private async markDispatchedLocked(requestId: string, timeoutMs: number, dispatchedAt: number): Promise<void> {
-    await this.env.store.updateRequest(requestId, (cur) => ({
+    const reliable = this.env.store.peekRequest(requestId)?.relayBinding
+    const row = await this.env.store.updateRequest(requestId, (cur) => ({
       ...cur, status: 'dispatched', dispatchedAt: cur.dispatchedAt ?? dispatchedAt,
-      deadlineAt: (cur.dispatchedAt ?? dispatchedAt) + timeoutMs, updatedAt: this.env.now()
-    }))
-    this.scheduleTimeout(requestId, timeoutMs)
+      deadlineAt: Math.max(cur.dispatchedAt ?? dispatchedAt, (reliable || this.reliable.ledger.timeout(cur.botId))
+        ? cur.progressHistory.at(-1)?.at ?? 0 : 0) + timeoutMs, updatedAt: this.env.now()
+    }), { flush: !!reliable })
+    this.scheduleTimeout(requestId, row ? row.deadlineAt - this.env.now() : timeoutMs)
     this.preparingRequestIds.delete(requestId)
     await this.advanceAttachmentCursor(this.env.store.peekRequest(requestId))
   }
@@ -471,8 +510,10 @@ export class RequestEngine {
     const useFastRoute = Boolean(
       fastUrl && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && !hasAttachments && isLightweightTextMessage(msg, decision.promptText)))
     )
+    const latest = this.env.store.getRequest(requestId) ?? record
+    if (latest.relayBinding) await this.reliable.ledger.observe(latest, bot)
     const withRelay = attachGroupRelayPromptContext({
-      record,
+      record: latest,
       sourceBot: bot,
       sourceOwnerState: this.env.store.peekOwnerState(bot.id),
       promptBody: promptForBot,
@@ -512,18 +553,22 @@ export class RequestEngine {
 
   async handleBotProgress(input: { requestId: string; text: string; stage?: string }): Promise<CallbackOutcome> {
     await this.env.store.load()
+    await this.reliable.ledger.load()
     const result = await this.withRequestLock(input.requestId, async (): Promise<CallbackOutcome> => {
       const existing = this.env.store.getRequest(input.requestId)
       if (!existing || existing.kind === 'notify') return { ok: false, code: 'not_found', message: `Unknown request_id: ${input.requestId}` }
-      if (existing.status === 'posted' || existing.outcome) return alreadySettledOutcome(existing)
+      if (existing.status === 'posted' || existing.outcome || !this.reliable.ledger.canRespond(input.requestId)) return alreadySettledOutcome(existing)
 
       const auth = authorizeRecordDelivery(this.deliveryEnv(), existing)
       if (!auth.ok) return { ok: false, code: 'forbidden', message: auth.message }
 
       const at = this.env.now()
+      const extend = !!existing.relayBinding || !!this.reliable.ledger.timeout(existing.botId)
       const updated = await this.env.store.updateRequest(input.requestId, (cur) => ({
-        ...cur, status: 'dispatched', progressHistory: [...cur.progressHistory, { at, stage: input.stage, text: input.text }], updatedAt: at
-      }))
+        ...cur, ...(extend ? { deadlineAt: at + this.reliable.timeout(existing.botId) } : {}),
+        status: 'dispatched', progressHistory: [...cur.progressHistory, { at, stage: input.stage, text: input.text }], updatedAt: at
+      }), { flush: extend })
+      if (extend && updated) this.scheduleTimeout(input.requestId, updated.deadlineAt - at)
       const client = this.env.getClient(existing.botId)
       const blockedGroupPatch = existing.chatType === 'group' && auth.bot.groupReplyMode === 'owner-dm' && !existing.ownerDm
       if (updated?.progressMessageId && client && !blockedGroupPatch) {
@@ -532,7 +577,10 @@ export class RequestEngine {
       }
       return { ok: true }
     })
-    if (result.ok) this.env.emitSnapshot()
+    if (result.ok) {
+      await this.reliable.acknowledge(input.requestId)
+      this.env.emitSnapshot()
+    }
     return result
   }
 
@@ -544,7 +592,26 @@ export class RequestEngine {
     relayPrompt?: string
   }): Promise<CallbackOutcome> {
     await this.env.store.load()
+    await this.reliable.ledger.load()
     const beforeSettle = this.env.store.peekRequest(input.requestId)
+    if (beforeSettle?.relayBinding) {
+      const result = await this.withRequestLock(input.requestId, async (): Promise<CallbackOutcome | undefined> => {
+        const row = this.env.store.getRequest(input.requestId)
+        const bot = row && this.env.store.getBot(row.botId)
+        if (!row || !bot) return { ok: false, code: 'not_found' }
+        if (!this.reliable.ledger.canRespond(row.requestId)) return alreadySettledOutcome(row)
+        const prepared = await this.reliable.prepare(row, bot, input)
+        if (prepared) return prepared.ok ? undefined : prepared
+        const settled = await this.transitionTerminalLocked(input.requestId, 'completed', () => ({ finalAnswer: input.answer, finalReplyType: input.type }))
+        if (!settled.ok || input.relayTo === undefined) return settled
+        const check = validateGroupRelayRequest({ sourceRecord: row, sourceBot: bot, sourceOwnerState: this.env.store.getOwnerState(bot.id),
+          rawTo: input.relayTo, settings: this.env.getSettings(), env: this.relayLookupEnv() })
+        return { ...settled, relay: check.ok ? { ok: false, code: 'relay_skipped_late', message: '不再允许交接' } : check }
+      })
+      const outcome = result ?? { ok: true, relay: await this.reliable.run(input.requestId) }
+      await this.reliable.acknowledge(input.requestId)
+      return outcome
+    }
     const rootPromptHint = (() => {
       if (!beforeSettle) return undefined
       const rootRec =
@@ -617,7 +684,7 @@ export class RequestEngine {
       }
 
       const currentNow = this.env.now()
-      const timeoutMs = Math.max(5, this.env.getSettings().requestTimeoutSec) * 1000
+      const timeoutMs = this.reliable.timeout(validation.targetBot.id)
       const anchorMessageId = sourceRecord.replyMessageId || sourceRecord.messageId
       const { targetBot, targetOwnerState, targetRouteName, targetWebhookUrl, nextDepth, maxRounds, rootRequestId, nextChain } = validation
       const conv = buildConversationKey({
@@ -889,7 +956,11 @@ export class RequestEngine {
 
   async handleBotFail(input: { requestId: string; error: string }): Promise<CallbackOutcome> {
     await this.env.store.load()
-    return this.transitionTerminal(input.requestId, 'failed', () => ({ errorMessage: input.error }))
+    await this.reliable.ledger.load()
+    if (!this.reliable.ledger.canRespond(input.requestId)) return { ok: false, code: 'already_settled' }
+    const result = await this.transitionTerminal(input.requestId, 'failed', () => ({ errorMessage: input.error }))
+    if (result.ok) await this.reliable.acknowledge(input.requestId)
+    return result
   }
 
   handleBotNotify = (input: { conversationKey: string; text: string }): Promise<CallbackOutcome> =>
@@ -1012,17 +1083,30 @@ export class RequestEngine {
       markdown = lines.join('\n')
     } else if (cmd === 'cancel') {
       title = '取消请求'
-      const targets = this.findActiveConversationRequests(bot.id, msg)
+      const sameTopic = (r: BridgeRequestRecord) => msg.threadId ? r.threadId === msg.threadId
+        : !!msg.rootId && msg.rootId === (r.rootId || r.messageId)
+      const targets = this.findActiveConversationRequests(bot.id, msg).filter(r => !r.relayBinding || sameTopic(r))
+      for (const r of this.env.store.peekAllRequests()) {
+        if (!r.relayBinding || r.botId !== bot.id || r.chatId !== msg.chatId || r.relayCancelled ||
+            !(r.outcome === 'timeout' || this.reliable.ledger.owns(r.requestId)) ||
+            targets.some(t => t.requestId === r.requestId)) continue
+        if (sameTopic(r)) targets.push(r)
+      }
       const cancelledIds: string[] = []
       for (const req of targets) {
         const cancelled = await this.withRequestLock(req.requestId, async () => {
           const cur = this.env.store.getRequest(req.requestId)
+          if (cur?.relayBinding) await this.reliable.ledger.cancel(req.requestId)
+          if (cur?.relayBinding && cur.outcome && (cur.outcome === 'timeout' || this.reliable.ledger.owns(req.requestId))) {
+            await this.env.store.updateRequest(req.requestId, r => ({ ...r, relayCancelled: true }), { flush: true })
+            return true
+          }
           if (!cur || cur.outcome || cur.status === 'posted') return false
           const at = this.env.now()
           this.clearTimer(req.requestId)
           this.lazyContexts.delete(req.requestId)
           const staged = await this.env.store.updateRequest(req.requestId, (r) => ({
-            ...r, status: 'failed', outcome: 'failed', errorMessage: '已由用户取消', completedAt: at, updatedAt: at
+            ...r, ...(r.relayBinding ? { relayCancelled: true } : {}), status: 'failed', outcome: 'failed', errorMessage: '已由用户取消', completedAt: at, updatedAt: at
           }))
           if (staged) await deliverTerminalCard(this.deliveryEnv(), staged)
           return true
@@ -1069,7 +1153,7 @@ export class RequestEngine {
     return { handled: true, reason: `local_${cmd}` }
   }
 
-  async handleTimeout(requestId: string): Promise<boolean> {
+  async handleTimeout(requestId: string, checkNow = this.env.now()): Promise<boolean> {
     if (this.disposed) return false
     await this.env.store.load()
     if (this.disposed) return false
@@ -1077,10 +1161,18 @@ export class RequestEngine {
       this.scheduleTimeout(requestId, PREPARING_TIMEOUT_RETRY_MS)
       return false
     }
-    const res = await this.transitionTerminal(requestId, 'timeout', (existing) => ({
-      errorMessage: `等待 ${existing.targetBot} 回调超过 ${this.env.getSettings().requestTimeoutSec} 秒（request_id: ${requestId}）。若 Bot 稍后回传结果，将以新消息送达。`
-    }))
-    return res.ok || res.code === 'delivery_failed'
+    return this.withRequestLock(requestId, async () => {
+      const row = this.env.store.peekRequest(requestId)
+      if (!row || this.reliable.ledger.owns(requestId)) return false
+      if ((row.relayBinding || this.reliable.ledger.timeout(row.botId)) && row.deadlineAt > checkNow) {
+        this.scheduleTimeout(requestId, row.deadlineAt - checkNow)
+        return false
+      }
+      const res = await this.transitionTerminalLocked(requestId, 'timeout', () => ({
+        errorMessage: `等待 ${row.targetBot} 回调超过 ${this.reliable.timeout(row.botId) / 1000} 秒（request_id: ${requestId}）。若 Bot 稍后回传结果，将以新消息送达。`
+      }))
+      return res.ok || res.code === 'delivery_failed'
+    })
   }
 
   async sweepTimeouts(nowOverride?: number): Promise<string[]> {
@@ -1088,7 +1180,7 @@ export class RequestEngine {
     const checkNow = nowOverride ?? this.env.now(), timedOut: string[] = []
     for (const req of this.env.store.peekActiveRequests()) {
       if ((req.status === 'received' || req.status === 'dispatched') && req.deadlineAt <= checkNow) {
-        if (await this.handleTimeout(req.requestId)) timedOut.push(req.requestId)
+        if (await this.handleTimeout(req.requestId, checkNow)) timedOut.push(req.requestId)
       }
     }
     return timedOut
@@ -1096,8 +1188,10 @@ export class RequestEngine {
 
   async flushPendingDeliveries(targetBotId?: string): Promise<string[]> {
     await this.env.store.load()
+    await this.reliable.recover()
     const delivered: string[] = []
     for (const req of this.env.store.peekActiveRequests()) {
+      if (this.reliable.ledger.owns(req.requestId)) continue
       if (!req.outcome || req.denialReason || req.status === 'posted' || req.deliveryBlocked || (targetBotId && req.botId !== targetBotId)) continue
       const res = await this.withRequestLock(req.requestId, async () => {
         const cur = this.env.store.getRequest(req.requestId)

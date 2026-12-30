@@ -711,6 +711,9 @@ export const setUsageAttributionEnabled = (enabled: boolean) =>
     enabled ? '已开启本地 Token 用量归因' : '已关闭本地 Token 用量归因（不再扫描本地库与日志）'
   )
 
+export const changeRelay = (input: import('../types').RelayChange) =>
+  snapRpc(() => plugin.request('settings.changeRelay', input), 'retry' in input ? '已核对处理，请查看交接状态' : '已更新交接设置')
+
 export const setGroupRelaySettings = (input: { enabled?: boolean; maxRounds?: number }) => {
   const success =
     typeof input.enabled === 'boolean'

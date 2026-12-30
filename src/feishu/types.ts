@@ -27,6 +27,7 @@ export interface FeishuIncomingMessage {
   threadId?: string
   senderOpenId: string
   senderUnionId?: string
+  inferredSender?: boolean
   senderType: string
   senderName?: string
   messageType: string

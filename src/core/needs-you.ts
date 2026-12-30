@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { jsonByteLength, MAX_CARD_BYTES } from '../feishu/cards'
 import { questionCard, readAnswers, statusCard, type Question, type QuestionAction, type QuestionHandler } from '../feishu/needs-you'
 import type { FeishuClient } from '../feishu/types'
-import { decisionRequest, digest, questionOf, resolveOutcome, validId, type Detail, type Item, type ItemReader } from './needs-you-items'
+import { currentDecision, decisionRequest, digest, questionOf, resolveOutcome, validId, type Detail, type Item, type ItemReader } from './needs-you-items'
+import type { DecisionRef } from './relay-ledger'
+import type { ReliableRelay } from './reliable-relay'
 import { resolveBotRoutes } from './routes'
 import { BoundedCollection, type BridgeStore, type KeyValueStorage } from './store'
 import { createSerialQueue, unrefTimer } from './utils'
@@ -22,6 +24,7 @@ export interface QuestionOptions {
   dispatcher: BotDispatcher
 }
 interface Environment extends QuestionOptions {
+  relay?: Pick<ReliableRelay, 'bindSource' | 'decision'>
   store: BridgeStore
   client(id: string): FeishuClient | undefined
   log(message: string): void
@@ -32,6 +35,7 @@ interface Binding {
 }
 interface Entry {
   scope: string; since: number; uid: string; number: number; bot: string; event: string; version: number
+  sourceRequestId?: string
   createdAt?: number; submittedAt?: number; patchFailures?: number; nextPatchAt?: number; restore?: boolean
   nonce: string; messageId?: string; commentHash?: string; waiting?: boolean; oversizeNotice?: boolean
 }
@@ -263,6 +267,8 @@ export class NeedsYou {
         ask.at <= b.since || ask.at <= this.now() - RETENTION || ask.at > this.now()) return
     e.createdAt = this.now()
     e.version = detail.item.version
+    const source = this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at)
+    if (source) e.sourceRequestId = source
     const card = questionCard(questionOf(detail), nonceFor(e))
     if (jsonByteLength(card) > MAX_CARD_BYTES) throw new Error('Oversized card')
     await this.save(e)
@@ -348,6 +354,16 @@ export class NeedsYou {
     await this.save({ ...e, waiting: expired })
   }
 
+  async verify(botId: string, ref: DecisionRef) {
+    const b = this.binding(botId)
+    if (!b || b.scope !== ref.scope || b.since !== ref.since) return false
+    const detail = await this.detail(b, { ...ref, nonce: '' })
+    const { item } = detail
+    return item.version === ref.version && item.status === 'in_progress' && !item.question &&
+      !item.people?.length && item.owner.botId === ref.bot && item.owner.name === b.target &&
+      currentDecision(detail, ref.event, ref.hash)
+  }
+
   private async reconcile(b: Binding, e: Entry, action?: QuestionAction) {
     const detail = await this.detail(b, e).catch(async error => {
       if (e.commentHash && !e.restore) await this.showProgress(b, e)
@@ -357,6 +373,13 @@ export class NeedsYou {
     const matched = !item.people?.length && item.owner.botId === e.bot && item.owner.name === b.target
       ? resolveOutcome(detail, e.event, e.commentHash) : undefined
     const answer = matched?.answer
+    if (e.sourceRequestId && e.commentHash && !e.restore && matched?.feishuConfirmed && e.since === b.since &&
+        item.status === 'in_progress' && !item.question && item.version > e.version && currentDecision(detail, e.event, e.commentHash)) {
+      const { bot, uid, number, event, scope, since } = e
+      await this.env.relay?.decision(b.botId, e.sourceRequestId, {
+        bot, uid, number, event, scope, since, version: item.version, hash: e.commentHash
+      })
+    }
     if (answer || e.since !== b.since || !this.current(b, e, item)) {
       if (!await this.patch(b, e, statusCard(e.number, answer ? '已选 ✓\n' + answer : '卡片已失效'))) return
       await this.save(e, 'done', matched?.feishuConfirmed === true)
@@ -383,7 +406,14 @@ export class NeedsYou {
     const question = questionOf(detail)
     const answers = readAnswers(question, action)
     if (!answers) return
-    const request = decisionRequest(b.target, item, answers, 'req_' + randomUUID(), e.messageId!)
+    if (e.sourceRequestId) {
+      const ask = detail.events.find(event => event.id === e.event)
+      if (!ask || this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at) !== e.sourceRequestId) {
+        if (await this.patch(b, e, statusCard(e.number, '关联请求已失效'))) await this.save(e, 'done')
+        return
+      }
+    }
+    const request = decisionRequest(b.target, item, answers, 'req_' + randomUUID(), e.messageId!, !!e.sourceRequestId)
     if (!request) {
       // Nothing was submitted. Accept a corrected answer while the first PATCH is pending.
       this.busy.delete(e.nonce)
@@ -398,7 +428,7 @@ export class NeedsYou {
       throw error
     }
     // A transport ACK says nothing about who won. Only readback settles the card.
-    const result = await this.env.dispatcher.dispatch(payload, { webhookUrl: b.webhookUrl }).catch(() => undefined)
+    const result = await this.env.dispatcher.dispatch(payload, { webhookUrl: b.webhookUrl, ...(e.sourceRequestId ? { singleAttempt: true } : {}) }).catch(() => undefined)
     const status = result?.statusCode
     // A timeout, rate limit or upstream failure cannot prove non-delivery.
     if (result?.accepted === false && positive(status) && status >= 400 && status < 500 && status !== 408 && status !== 429) {
