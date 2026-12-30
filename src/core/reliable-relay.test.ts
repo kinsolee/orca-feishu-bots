@@ -6,7 +6,7 @@ import { MessageNotStarted, type FeishuClient, type FeishuIncomingMessage } from
 import type { QuestionAction } from '../feishu/needs-you'
 import { DEFAULT_GLOBAL_SETTINGS } from '../types'
 import { NeedsYou } from './needs-you'
-import { digest, type Detail } from './needs-you-items'
+import { digest, type Detail, type ItemReader } from './needs-you-items'
 import { DAY, JOURNAL, MAX_IDLE_TOPICS, TOPIC_WINDOW } from './relay-ledger'
 import { RequestEngine } from './request-engine'
 import { BridgeStore, STORAGE_VALUE_BYTES, serializedBytes } from './store'
@@ -70,17 +70,24 @@ async function fixture(rounds = 8) {
       async sendCard(p) { cards.push(p.card); return { messageId: 'dm-card' } }
     })
   }
+  const scans: string[] = []
+  const reader: ItemReader = {
+    async list(bot, cursor, status) {
+      if (status === 'in-progress') scans.push(bot + '/' + (cursor ?? ''))
+      return { botId: actor.botId, items: detail.item.status === (status ? 'in_progress' : 'needs_you') ? [structuredClone(detail.item)] : [] }
+    },
+    async show() {
+      if (behavior.failVerify && engine.reliable.ledger.pending().some(e => e.decision)) throw new Error('read failed')
+      return structuredClone(detail)
+    }
+  }
   let questions: NeedsYou
   function boot() {
     const engine = new RequestEngine({ store, dispatcher, getSettings: () => settings, getClient: id => clients.get(id)!,
       now, log() {}, emitSnapshot() {}, updateClientStatus() {}, serializeGuard: (_, fn) => fn(),
       checkDecision: (id, ref) => questions.verify(id, ref) })
     questions = new NeedsYou({ now, storage, store, dispatcher, log() {}, client: id => clients.get(id), relay: engine.reliable,
-      reader: { async list() { return { botId: actor.botId, items: [structuredClone(detail.item)] } },
-        async show() {
-          if (behavior.failVerify && engine.reliable.ledger.pending().some(e => e.decision)) throw new Error('read failed')
-          return structuredClone(detail)
-        } } })
+      reader })
     return engine
   }
   let engine = boot()
@@ -146,7 +153,7 @@ async function fixture(rounds = 8) {
     detail.item.version++
     detail.item.question = null
   }
-  return { clients, storage, group, settings, calls, urls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm, answerInOrca,
+  return { clients, storage, reader, scans, group, settings, calls, urls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm, answerInOrca,
     get store() { return store }, get engine() { return engine }, get questions() { return questions },
     control, incoming, start, done, walk, restart, advance(ms: number) { clock += ms },
     async close() { engine.dispose(); await questions.stop() } }
@@ -379,6 +386,212 @@ describe('Reliable relay', () => {
       assert.ok(f.calls[3].text.includes('不替代 Orca 原生批准'))
       assert.equal((await f.done(id, 'D')).code, 'already_settled')
       assert.equal((await f.done(resume.request_id, 'D')).relay?.relay_depth, 1)
+    } finally { await f.close() }
+  })
+})
+
+describe('B1 linked answers without a usable card', () => {
+  for (const mode of ['before-poll', 'offline-ask', 'unknown-receipt', 'oversize']) test(mode, async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      if (mode === 'offline-ask') f.offline.add('A')
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      if (mode === 'oversize') f.detail.item.question!.decisions![0].replies![0].detail = '长'.repeat(20000)
+      let attempts = 0
+      if (mode === 'unknown-receipt') f.clients.get('A')!.sendCard = async () => { attempts++; throw new Error('timeout') }
+      if (mode !== 'before-poll') await f.questions.poll()
+      if (mode === 'unknown-receipt') {
+        await f.restart()
+        await f.questions.poll()
+        // A known reservation must remain checkable even without discovery.
+        f.reader.list = async () => ({ botId: 'actor', items: [] })
+      }
+      f.answerInOrca()
+      f.offline.clear()
+      await f.questions.poll()
+      assert.equal(f.calls.length, 2)
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual(f.calls.map(c => [c.chat_type, c.thread_id]), [['group', 'topic'], ['group', 'topic']])
+      assert.equal(f.calls[1].relay?.relay_depth, 0)
+      assert.equal(attempts, mode === 'unknown-receipt' ? 1 : 0)
+      assert.equal(f.cards.length, 0)
+      assert.equal(f.patches.length, 0)
+      assert.equal((await f.done(f.calls[1].request_id, 'D')).relay?.relay_depth, 1)
+    } finally { await f.close() }
+  })
+
+  test('list and activity pages resume across restarts without a second card', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      f.answerInOrca()
+      const { item, events } = f.detail
+      const lists: (string | undefined)[] = [], shows: (string | undefined)[] = []
+      f.reader.list = async (_, cursor, status) => {
+        if (!status) return { botId: 'actor', items: [] }
+        lists.push(cursor)
+        return cursor === 'page:2' ? { botId: 'actor', items: [item] } :
+          { botId: 'actor', items: [{ ...item, people: ['other'] }], nextCursor: 'page:2' }
+      }
+      f.reader.show = async (_, after) => {
+        shows.push(after)
+        return after === 'e2' ? { item, events: events.slice(1) } : { item, events: [events[0]], nextCursor: 'e2' }
+      }
+      await f.questions.poll(true)
+      assert.deepEqual(lists, [])
+      await f.questions.poll()
+      assert.deepEqual(lists, [undefined])
+      assert.deepEqual(shows, [])
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual(lists, [undefined, 'page:2'])
+      assert.deepEqual(shows, [undefined])
+      assert.equal(f.calls.length, 1)
+      await f.restart()
+      await f.questions.poll()
+      assert.equal(shows[1], 'e2')
+      assert.equal(f.calls.length, 2)
+      assert.equal(f.cards.length, 0)
+    } finally { await f.close() }
+  })
+
+  test('bounded discovery retries expired cursors and failed activity reads, skips unchanged versions', async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.answerInOrca()
+      const { item, events } = f.detail
+      const reads: number[] = []
+      let lists = 0
+      f.reader.list = async (_, cursor, status) => {
+        if (!status) return { botId: 'actor', items: [] }
+        lists++
+        if (cursor) throw new Error('expired')
+        return { botId: 'actor', items: [item, { ...item, number: 10, uid: 'u10' }, { ...item, number: 11, uid: 'u11' }],
+          nextCursor: lists === 1 ? 'expired' : undefined }
+      }
+      f.reader.show = async number => {
+        reads.push(number)
+        if (reads.length === 1) throw new Error('transient')
+        return number === 9 ? { item, events } : { item: { ...item, number, uid: 'u' + number }, events: [] }
+      }
+      await f.questions.poll()
+      assert.deepEqual(reads, [9, 10, 11])
+      await f.questions.poll()
+      await f.questions.poll()
+      await f.questions.poll()
+      assert.deepEqual(reads, [9, 10, 11, 9])
+      assert.equal(lists, 4)
+      assert.equal(f.calls.length, 1)
+      item.version++
+      events[0].data.ask!.context = 'Feishu-Request: ' + id
+      await f.questions.poll()
+      assert.equal(f.calls.length, 2)
+    } finally { await f.close() }
+  })
+
+  test('only the opted-in source bot scans, never replaying legacy or revoked sources', async () => {
+    for (const mode of ['eligible', 'legacy', 'no source', 'expired', 'new epoch', 'cancel', 'group off', 'global off', 'allowlist']) {
+      const f = await fixture()
+      try {
+        await f.store.saveBot({ ...f.store.getBot('D')!, enableNeedsYou: true })
+        const id = mode === 'no source' ? '' : await f.start()
+        f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+        f.answerInOrca()
+        switch (mode) {
+          case 'legacy': await f.store.updateRequest(id, r => ({ ...r, decisionSince: undefined }), { flush: true }); break
+          case 'expired': f.advance(30 * DAY); break
+          case 'new epoch': await f.store.saveBot({ ...f.store.getBot('A')!, needsYouSince: 3 }); break
+          case 'cancel': await f.incoming('A', { text: '@mention /cancel' }); break
+          case 'group off': await f.engine.reliable.change({ group: f.group, rounds: 0 }); break
+          case 'global off': f.settings.enableGroupRelay = false; break
+          case 'allowlist': await f.store.saveBot({ ...f.store.getBot('A')!, allowedChatIds: '' }); break
+        }
+        await f.questions.poll()
+        assert.deepEqual(f.scans, mode === 'eligible' ? ['A/'] : [], mode)
+        assert.equal(f.calls.length, mode === 'eligible' ? 2 : id ? 1 : 0, mode)
+      } finally { await f.close() }
+    }
+  })
+
+  test('discovered answers still require a current native transaction, source and version', async () => {
+    for (const mode of ['pre-source', 'person', 'bot', 'other ask', 'moved', 'shared', 'reassigned', 'foreign ask',
+      'stale list', 'changed on reread', 'changed at dispatch', 'legacy with new source', 'old activity']) {
+      const f = await fixture()
+      try {
+        const id = await f.start()
+        f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+        f.answerInOrca()
+        const { item, events } = f.detail
+        const [ask, answer, move] = events
+        const show = f.reader.show
+        let reads = 0
+        f.reader.show = async (...args) => {
+          reads++
+          if ((mode === 'stale list' && reads === 1) || (mode === 'changed on reread' && reads === 2)) item.version++
+          return show(...args)
+        }
+        switch (mode) {
+          case 'pre-source': ask.at--; break
+          case 'person': answer.actor.person = 'other'; break
+          case 'bot': answer.actor = ask.actor; break
+          case 'other ask': events.push({ ...ask, id: 'e5', data: { ask: {} } }); break
+          case 'moved': events.push({ ...move, id: 'e5' }); break
+          case 'shared': item.people = ['other']; break
+          case 'reassigned': item.owner.name = 'D'; break
+          case 'foreign ask': ask.actor = { kind: 'bot', botId: 'other' }; break
+          case 'changed at dispatch': f.behavior.afterPost = () => { item.version++ }; break
+          case 'legacy with new source':
+            await f.store.updateRequest(id, r => ({ ...r, decisionSince: undefined }), { flush: true })
+            await f.start()
+            break
+          case 'old activity': item.lastActivityAt = ask.at - 1; break
+        }
+        const count = f.calls.length
+        await f.questions.poll()
+        assert.equal(f.calls.length, count, mode)
+        if (['old activity', 'shared', 'reassigned'].includes(mode)) assert.equal(reads, 0, mode)
+        assert.equal(f.cards.length, 0)
+      } finally { await f.close() }
+    }
+  })
+
+  for (const mode of ['patch limit', 'Feishu patch limit', 'no card', 'stale version']) test('pending source survives ' + mode, async () => {
+    const f = await fixture()
+    try {
+      const id = await f.start()
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      const hasCard = mode.endsWith('patch limit')
+      if (hasCard) await f.questions.poll()
+      f.behavior.revoked = f.behavior.failReply = true
+      await f.done(id)
+      f.behavior.revoked = f.behavior.failReply = false
+      if (mode === 'Feishu patch limit') {
+        assert.equal(f.click(), 'info')
+        await f.questions.poll()
+        f.confirm(f.calls[1])
+        f.patches.length = 0
+      } else f.answerInOrca()
+      const count = f.calls.length
+      f.behavior.failPatch = true
+      for (const delay of [0, 30000, 120000, 600000, 3600000, 3600000]) {
+        f.advance(delay)
+        await f.questions.poll()
+      }
+      assert.equal(f.calls.length, count)
+      assert.equal(f.patches.filter(p => p === 'dm-card').length, hasCard ? 5 : 0)
+      if (mode === 'stale version') f.detail.item.version++
+      f.reader.list = async () => ({ botId: 'actor', items: [] })
+      const row = f.control().pending[0]
+      await f.engine.reliable.change({ retry: id, revision: row.revision, confirmed: true, action: 'delivered' })
+      await f.restart()
+      await f.questions.poll()
+      await f.questions.poll()
+      assert.equal(f.calls.length, mode === 'stale version' ? count : count + 1)
+      assert.equal(f.patches.filter(p => p === 'dm-card').length, hasCard ? 5 : 0)
     } finally { await f.close() }
   })
 })

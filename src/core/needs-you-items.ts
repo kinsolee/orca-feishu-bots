@@ -25,8 +25,9 @@ interface ItemEvent {
   data: { answers?: string; text?: string; ask?: { context?: string }; from?: string; to?: string; cause?: string }
 }
 export interface Detail { item: Item; events: ItemEvent[]; nextCursor?: string }
+export const DISCOVERY_PAGE = 3
 export interface ItemReader {
-  list(bot: string, cursor?: string): Promise<{ items: Item[]; botId: string; nextCursor?: string }>
+  list(bot: string, cursor?: string, status?: 'in-progress'): Promise<{ items: Item[]; botId: string; nextCursor?: string }>
   show(number: number, after?: string): Promise<Detail>
 }
 
@@ -49,7 +50,8 @@ export function localItems(command = process.env.ORCA_CLI_COMMAND || defaultComm
     })
   }
   return {
-    list: (bot, cursor) => cli('list', '--bot', bot, '--status', 'needs-you', ...(cursor ? ['--cursor', cursor] : [])),
+    list: (bot, cursor, status) => cli('list', '--bot', bot, '--status', status ?? 'needs-you',
+      ...(status ? ['--limit', String(DISCOVERY_PAGE)] : []), ...(cursor ? ['--cursor', cursor] : [])),
     show: (number, after) => cli('show', String(number), ...(after ? ['--after', after] : []))
   }
 }

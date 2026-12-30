@@ -536,7 +536,8 @@ export class RequestEngine {
         ...(ownerDm !== undefined ? { ownerDm } : {}), progressHistory: [],
         ...(msg.chatType === 'group' && msg.senderType === 'user' && !msg.inferredSender && msg.senderOpenId === ownerState.ownerOpenId &&
           bot.groupReplyMode !== 'owner-dm' && this.reliable.ledger.limit(bot, msg.chatId) && this.env.getSettings().enableGroupRelay !== false
-          ? { relayBinding: this.reliable.ledger.binding(bot), relayPath: [bot.appId], relayDepth: 0 } : {}),
+          ? { relayBinding: this.reliable.ledger.binding(bot), relayPath: [bot.appId], relayDepth: 0,
+              ...(bot.enableNeedsYou && decision.targetBot === bot.targetBot ? { decisionSince: bot.needsYouSince } : {}) } : {}),
         createdAt: currentNow, updatedAt: currentNow, deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
       }
     }

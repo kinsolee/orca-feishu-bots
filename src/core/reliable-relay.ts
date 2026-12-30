@@ -84,6 +84,24 @@ export class ReliableRelay {
     return { ok: true, relay: rejection }
   }
 
+  // Old requests have no opt-in marker. Keep accepting their existing card
+  // reservations, but never replay historical answers on plugin upgrade.
+  async discoverySources(botId: string, since: number, cutoff: number) {
+    const sources = new Map<string, number>()
+    const bot = this.env.store.getBot(botId)
+    if (!bot?.enableNeedsYou || !bot.needsYouSince || !this.env.getSettings().autoConnect ||
+        this.env.getSettings().enableGroupRelay === false) return sources
+    await this.ledger.load()
+    const claimed = this.ledger.claimedSources()
+    for (const r of this.env.store.peekAllRequests()) {
+      if (r.botId !== botId || r.decisionSince !== bot.needsYouSince || r.createdAt < since ||
+          r.createdAt <= cutoff || r.targetBot !== bot.targetBot || r.relayToRequestId || r.outcome === 'failed' ||
+          claimed.has(r.requestId) || !this.ledger.authorized(r, bot)) continue
+      sources.set(r.requestId, r.createdAt)
+    }
+    return sources
+  }
+
   bindSource(botId: string, context: string | undefined, at: number) {
     if (!context || context.match(/Feishu-Request:/gi)?.length !== 1) return
     const id = /^Feishu-Request: (req_[a-f0-9-]{36})$/.exec(context.split(/\r?\n/, 1)[0])?.[1]
@@ -396,6 +414,7 @@ export class ReliableRelay {
       ...(identity ? { senderRole: identity.role, senderLabel: identity.label } : {}),
       rawText: job.task, promptText: job.task, targetBot: route.name, status: 'received', progressHistory: [],
       ...(source.topicSession ? { topicSession: this.ledger.relaySession(source, target) } : {}),
+      ...(target.enableNeedsYou ? { decisionSince: target.needsYouSince } : {}),
       relayBinding: job.targetBinding, relayDepth: depth, relayMaxRounds: this.ledger.limit(bot, source.chatId),
       rootRequestId: job.decision ? job.childId : source.rootRequestId ?? source.requestId,
       relayChain: [...(job.decision ? [] : source.relayChain ?? [bot.name]), target.name],
