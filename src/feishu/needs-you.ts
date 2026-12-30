@@ -48,13 +48,32 @@ export function statusCard(number: number, status: string) {
   return card('#' + number + ' · Orca', [paragraph(truncateRunes(status, 4000))])
 }
 
+export function topicStatus(status: '已处理' | '已处理，未续跑' | '已处理，等待续跑' | '已处理，正在续跑' | '卡片已失效' |
+  '内容过长，未提交，请在 Orca 作答' | '尚未确认写入，请在 Orca 核对。' | '已提交，正在写入') {
+  return card('待决定', [paragraph(status)])
+}
+
+export function topicFields(item: Question) {
+  return item.decisions.map(d => [d.question, ...(d.replies ?? []).map(r => r.label)])
+}
+
+export function topicCard(item: Question, nonceFor: (choice?: number) => string) {
+  // Never pass title, context, reply details or arbitrary fields to the shared renderer.
+  return controls('待决定', '', item.decisions.map(({ question, replies, multi }) =>
+    ({ question, multi, replies: replies?.map(({ label }) => ({ label })) })), nonceFor)
+}
+
 export function questionCard(item: Question, nonceFor: (choice?: number) => string) {
+  return controls('#' + item.number + ' · ' + truncateRunes(item.title, 120), item.context, item.decisions, nonceFor)
+}
+
+function controls(title: string, context: string, decisions: Decision[], nonceFor: (choice?: number) => string) {
   const callback = (choice?: number) => [{ type: 'callback', value: { action: 'needs-you', nonce: nonceFor(choice), choice } }]
   const elements: object[] = [], fields: object[] = []
-  if (item.context) elements.push(paragraph(truncateRunes(item.context, 480)))
-  item.decisions.forEach(({ question, replies, multi }, index) => {
-    const label = item.decisions.length > 1 ? String(index + 1) + '. ' + question : question
-    if (item.decisions.length === 1 && replies?.length && !multi) {
+  if (context) elements.push(paragraph(truncateRunes(context, 480)))
+  decisions.forEach(({ question, replies, multi }, index) => {
+    const label = decisions.length > 1 ? String(index + 1) + '. ' + question : question
+    if (decisions.length === 1 && replies?.length && !multi) {
       elements.push(paragraph(label))
       replies.forEach((reply, choice) => {
         if (reply.detail) elements.push(paragraph(reply.detail))
@@ -82,7 +101,7 @@ export function questionCard(item: Question, nonceFor: (choice?: number) => stri
       text: plain('确认提交'), behaviors: callback() })
     elements.push({ tag: 'form', name: 'answers', elements: fields })
   }
-  return card('#' + item.number + ' · ' + truncateRunes(item.title, 120), elements)
+  return card(title, elements)
 }
 
 // Never trust labels supplied by a callback. Resolve indices against the freshly verified question.

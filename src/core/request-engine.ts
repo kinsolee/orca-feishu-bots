@@ -44,6 +44,7 @@ import {
 import { TopicSessions, topicPrompt } from './topic-sessions'
 import type { TopicSeat } from './relay-ledger'
 import { ReliableRelay } from './reliable-relay'
+import type { NeedsYou } from './needs-you'
 import type { DecisionRef } from './relay-ledger'
 import { resolveBotRoutes } from './routes'
 import { displaySenderName, offlineStatus } from './snapshot'
@@ -97,6 +98,7 @@ export interface RequestEngineEnv {
   onNotify?: (title: string, body: string) => void
   now: () => number
   log: (msg: string) => void
+  decisionCards?: () => Pick<NeedsYou, 'verifyRegistration' | 'registered'> | undefined
   checkDecision?: (id: string, ref: DecisionRef) => Promise<boolean>
   attachmentDirectory?: string
 }
@@ -537,7 +539,8 @@ export class RequestEngine {
         ...(msg.chatType === 'group' && msg.senderType === 'user' && !msg.inferredSender && msg.senderOpenId === ownerState.ownerOpenId &&
           bot.groupReplyMode !== 'owner-dm' && this.reliable.ledger.limit(bot, msg.chatId) && this.env.getSettings().enableGroupRelay !== false
           ? { relayBinding: this.reliable.ledger.binding(bot), relayPath: [bot.appId], relayDepth: 0,
-              ...(bot.enableNeedsYou && decision.targetBot === bot.targetBot ? { decisionSince: bot.needsYouSince } : {}) } : {}),
+              ...(bot.enableNeedsYou && decision.targetBot === bot.targetBot
+                ? { decisionSince: bot.needsYouSince, ...this.reliable.topicDecisions.initial(bot, msg.chatId) } : {}) } : {}),
         createdAt: currentNow, updatedAt: currentNow, deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
       }
     }
@@ -610,6 +613,10 @@ export class RequestEngine {
         } catch (err) { this.env.log(`initial card failed for ${requestId}: ${errText(err)}`) }
       })
 
+      if (!record.topicSession && record.decisionTopic && !msg.threadId) {
+        const updated = this.env.store.getRequest(requestId)
+        if (updated) await this.env.store.bindTopic(updated)
+      }
       if (record.topicSession) {
         const updated = this.env.store.getRequest(requestId) ?? record
         if (!msg.threadId && updated.repliedInThread !== false) {
@@ -666,6 +673,8 @@ export class RequestEngine {
       !record.topicSession && fastUrl && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && !hasAttachments && isLightweightTextMessage(msg, decision.promptText)))
     )
     const latest = this.env.store.getRequest(requestId) ?? record
+    const registration = latest.decisionSince && !useFastRoute ? await this.reliable.topicDecisions.instruction(latest) : ''
+    if (this.isSettled(requestId)) return { handled: true, reason: 'already_settled', requestId }
     if (latest.topicSession) {
       const current = this.env.store.getBot(bot.id)
       if (!current || !this.reliable.ledger.sessionAuthorized(latest, current) || this.env.getClient(bot.id) !== client) {
@@ -682,10 +691,11 @@ export class RequestEngine {
       settings: this.env.getSettings(),
       env: this.relayLookupEnv()
     })
+    if (registration) withRelay.text = registration + withRelay.text
     const dispatchRes = await this.env.dispatcher.dispatch({
       target_bot: targetBot, chat_type: msg.chatType, sender_name: displaySenderName(record.senderName),
       ...memberPayload(decision.identity),
-      thread_id: latest.topicSession ? latest.threadId : msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
+      thread_id: latest.topicSession || registration ? latest.threadId : msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
       ...(withRelay.relay ? { relay: withRelay.relay } : {}),
       conversation_key: record.conversationKey, request_id: requestId, text: decision.identity ? `${senderHeader(decision.identity)}\n${withRelay.text}` : withRelay.text
     }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl, ...(msg.chatType === 'group' && this.reliable.ledger.session(bot, msg.chatId) ? { retryRejectedOnly: true } : {}) })

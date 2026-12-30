@@ -181,6 +181,13 @@ export function ToolsView(props: { snapshot: BridgeSnapshot }) {
                 disabled={busy || !isGroupRelayEnabled(snapshot.settings)}
                 onChange={v => void changeRelay({ group: group.key, rounds: Number(v) })} />
             ))}
+            <Text>原话题决定卡默认关闭。仅向原话题公开已登记的问题和选项，只有配对主人能作答。需同时开启机器人的决定卡。</Text>
+            {snapshot.relayControl.groups.map(group => (
+              <Switch key={'decision-' + group.key} label={group.label + ' · 原话题决定卡'}
+                checked={group.topicDecisions === true}
+                disabled={busy || (!group.topicDecisions && (!group.rounds || !isGroupRelayEnabled(snapshot.settings)))}
+                onChange={checked => void changeRelay({ group: group.key, topicDecisions: checked })} />
+            ))}
             <Text>时限取全局与单机设置的较长值。启用可靠交接或单独设置时限后，每次进度回报都会续期。</Text>
             {snapshot.bots.map(bot => (
               <Select key={bot.id} label={bot.name + ' · 回调时限'} value={String(snapshot.relayControl?.timeouts[bot.id] ?? 0)}

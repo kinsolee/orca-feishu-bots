@@ -1,7 +1,7 @@
 // Owner-DM port of yakwu/orca-feishu-bots 0.9.1 NeedsYou (© 2026 yakwu, MIT).
 import { randomUUID } from 'node:crypto'
 import { jsonByteLength, MAX_CARD_BYTES } from '../feishu/cards'
-import { questionCard, readAnswers, statusCard, type Question, type QuestionAction, type QuestionHandler } from '../feishu/needs-you'
+import { questionCard, readAnswers, statusCard, topicCard, topicFields, topicStatus, type Question, type QuestionAction, type QuestionHandler } from '../feishu/needs-you'
 import type { FeishuClient } from '../feishu/types'
 import { currentDecision, decisionRequest, digest, questionOf, resolveOutcome, validId, type Detail, type Item, type ItemReader } from './needs-you-items'
 import { AnsweredItems } from './answered-items'
@@ -13,10 +13,13 @@ import { createSerialQueue, unrefTimer } from './utils'
 import type { BotDispatcher } from './webhook'
 
 export const CARD_KEY = 'feishu-bots:needs-you:v1'
+// Older versions must never reconcile a topic receipt with their private card renderer.
+const TOPIC_SCOPE = 'topic:'
 const RETENTION = 30 * 24 * 60 * 60_000
 const MAX_SENDS = 3
 const PATCH_DELAYS_MS = [30_000, 120_000, 600_000, 3600_000]
 const CONFIRM_MS = 90_000
+const REGISTRATION_MS = 45_000
 
 export interface QuestionOptions {
   now?: () => number
@@ -25,7 +28,7 @@ export interface QuestionOptions {
   dispatcher: BotDispatcher
 }
 interface Environment extends QuestionOptions {
-  relay?: Pick<ReliableRelay, 'bindSource' | 'decision' | 'discoverySources'>
+  relay?: Pick<ReliableRelay, 'bindSource' | 'decision' | 'discoverySources' | 'topicDecisions'>
   store: BridgeStore
   client(id: string): FeishuClient | undefined
   log(message: string): void
@@ -37,6 +40,9 @@ interface Binding {
 interface Entry {
   scope: string; since: number; uid: string; number: number; bot: string; event: string; version: number
   sourceRequestId?: string
+  waitUntil?: number
+  // No receipt + topic means the group POST may have happened. Only DM may follow.
+  topic?: string
   resumePending?: string
   resumeProof?: { version: number; hash: string }
   createdAt?: number; submittedAt?: number; patchFailures?: number; nextPatchAt?: number; restore?: boolean
@@ -80,8 +86,12 @@ export class NeedsYou {
     this.timer = unrefTimer(setInterval(() => {
       // A short confirmation tick must not preempt the regular scan.
       if (++tick % 6 === 0) void this.poll()
-      else if ([...this.pending.values()].some(e => e.commentHash && !e.waiting)) void this.poll(true)
+      else if ([...this.pending.values()].some(e => this.due(e))) void this.poll(true)
     }, 5_000))
+  }
+
+  private due(e: Entry) {
+    return (e.commentHash && !e.waiting) || (e.waitUntil && e.waitUntil <= this.now())
   }
 
   async stop() {
@@ -124,8 +134,11 @@ export class NeedsYou {
         if (nonEmpty(e.done) && positive(e.at) && (bare || verified)) continue
         throw new Error('Invalid decision store')
       }
-      if (!e || 'done' in e || !e.scope || !positive(e.since) || !e.uid || !positive(e.number) || !e.bot ||
-          !validId(e.event) || !positive(e.version) || !e.nonce) throw new Error('Invalid decision store')
+      if (!e || 'done' in e || !nonEmpty(e.scope) || !positive(e.since) || !e.uid || !positive(e.number) || !e.bot ||
+          !validId(e.event) || !positive(e.version) || !e.nonce ||
+          (e.waitUntil !== undefined && (!positive(e.waitUntil) || !e.sourceRequestId || e.messageId || e.topic)) ||
+          (e.scope.startsWith(TOPIC_SCOPE) !== (e.topic !== undefined)) ||
+          (e.topic !== undefined && (!sha256Hex(e.topic) || !nonEmpty(e.sourceRequestId)))) throw new Error('Invalid decision store')
     }
     for (const e of entries) {
       if ('done' in e) {
@@ -133,6 +146,7 @@ export class NeedsYou {
           ? { at: e.at, commentHash: e.commentHash, messageId: e.messageId.trim() }
           : { at: e.at })
       } else {
+        if (e.topic) e.scope = e.scope.slice(TOPIC_SCOPE.length)
         if (!e.createdAt) { e.createdAt = this.now(); this.receiptDirty = true }
         this.pending.set(key(e), e)
       }
@@ -141,7 +155,8 @@ export class NeedsYou {
   }
 
   private async persist(pending = this.pending, done = this.done) {
-    await this.cards.save([...pending.values(), ...Array.from(done, ([id, rec]) =>
+    const entries = Array.from(pending.values(), e => e.topic ? { ...e, scope: TOPIC_SCOPE + e.scope } : e)
+    await this.cards.save([...entries, ...Array.from(done, ([id, rec]) =>
       rec.commentHash && rec.messageId
         ? { done: id, at: rec.at, commentHash: rec.commentHash, messageId: rec.messageId }
         : { done: id, at: rec.at })])
@@ -192,7 +207,7 @@ export class NeedsYou {
             await this.prune()
           })
           for (const e of [...this.pending.values()]) {
-            if (confirmOnly && (!e.commentHash || e.waiting)) continue
+            if (confirmOnly && !this.due(e)) continue
             if (e.scope !== b.scope || (!e.messageId && !e.sourceRequestId)) continue
             this.check(b)
             await this.serial(async () => {
@@ -231,7 +246,7 @@ export class NeedsYou {
         const detail = page ?? await this.detail(b, entry)
         const { item } = detail
         const ask = detail.events.find(e => e.id === event)
-        const source = ask && sourceOf(ask)
+        const source = ask && sourceOf(ask) && relay.bindSource(b.botId, ask.data.ask?.context, ask.at, entry)
         if (!source || item.version !== version || item.status !== 'in_progress' || item.question ||
             item.people?.length || item.owner.botId !== bot || item.owner.name !== b.target) return
         const proof = resolveOutcome(detail, event)?.proof
@@ -316,9 +331,133 @@ export class NeedsYou {
         ask.at <= b.since || ask.at <= this.now() - RETENTION || ask.at > this.now()) return
     e.createdAt = this.now()
     e.version = detail.item.version
-    const source = this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at)
+    const source = this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at, e)
     if (source) e.sourceRequestId = source
-    const card = questionCard(questionOf(detail), nonceFor(e))
+    return this.deliver(b, e, detail)
+  }
+
+  private async deliver(b: Binding, entry: Entry, detail: Detail) {
+    const question = questionOf(detail)
+    const id = entry.sourceRequestId
+    const e = { ...entry, version: detail.item.version, waitUntil: undefined }
+    const linked = id && this.sourceMatches(b, e, detail)
+    const target = linked && this.env.relay?.topicDecisions.target(id, e, entry.waitUntil)
+    // Reserve the scan slot before waiting. Replace the wait directly with a POST
+    // intent, so a restart cannot reset the deadline or repeat a send.
+    if (linked && !target && b.client.replyMessage && this.env.relay?.topicDecisions.awaiting(id) &&
+        this.publicQuestion(e, detail) && (!entry.waitUntil || entry.waitUntil > this.now())) {
+      if (!entry.waitUntil) await this.save({ ...entry, waitUntil: this.now() + REGISTRATION_MS })
+      return
+    }
+    if (!linked) e.sourceRequestId = undefined
+    if (target && b.client.replyMessage && this.publicQuestion(e, detail, target.display)) {
+      const card = topicCard(question, nonceFor(e))
+      if (jsonByteLength(card) <= MAX_CARD_BYTES) {
+        e.topic = digest(target)
+        await this.save(e)
+        const guard = () => {
+          this.check(b)
+          if (!this.sameTopic(e)) throw new Error('Topic changed')
+        }
+        let messageId: string | undefined
+        try {
+          guard()
+          // replyCard can downgrade to an ordinary quote on unsupported threads.
+          const receipt = await b.client.replyMessage({ messageId: target.anchor, replyInThread: true,
+            msgType: 'interactive', content: JSON.stringify(card), uuid: digest(['topic', key(e)]).slice(0, 40) }, guard, 'active')
+          if (receipt.repliedInThread && receipt.threadId === target.thread && nonEmpty(receipt.messageId)) {
+            messageId = receipt.messageId
+          }
+        } catch { /* An uncertain group POST must never be repeated. */ }
+        if (messageId) {
+          e.messageId = messageId
+          this.receiptDirty = true
+          await this.save(e)
+          return
+        }
+        return this.fallback(b, e, detail)
+      }
+    }
+    await this.postDm(b, e, question, entry.waitUntil ? entry : undefined)
+  }
+
+  private target(e: Entry) {
+    return e.sourceRequestId ? this.env.relay?.topicDecisions.target(e.sourceRequestId, e) : undefined
+  }
+
+  private sameTopic(e: Entry) {
+    const target = this.target(e)
+    return target && digest(target) === e.topic ? target : undefined
+  }
+
+  private currentAsk(e: Entry, detail: Detail) {
+    const index = detail.events.findIndex(event => event.id === e.event)
+    if (index < 0 || detail.events[index].kind !== 'commented' ||
+        detail.events.slice(index + 1).some(event => event.id === e.event || event.data.ask ||
+          event.data.answers === e.event || (event.kind === 'status' && event.data.from === 'needs_you'))) return false
+    return true
+  }
+
+  private publicQuestion(e: Entry, detail: Detail, display?: string) {
+    if (!this.currentAsk(e, detail)) return false
+    const question = questionOf(detail)
+    const fields = topicFields(question)
+    const source = e.sourceRequestId && this.env.store.peekRequest(e.sourceRequestId)
+    if (!source || (display && digest([e.version, fields]) !== display)) return false
+    // Only the registered projection is public. Ordinary words in the title,
+    // context or explanations are not a blacklist for questions and labels.
+    const ids = [e.uid, e.bot, e.sourceRequestId, detail.item.chat?.id, source.appId, source.senderOpenId,
+      source.chatId, source.threadId, source.messageId, source.rootId, source.conversationKey]
+    const privateLines = new Set([question.title, question.context, ...question.decisions.flatMap(d => d.replies?.map(r => r.detail) ?? [])]
+      .flatMap(value => value?.split(/[\r\n\u2028\u2029]/).map(line => line.trim()) ?? []))
+    return fields.every(row => row.length > 1 && row.every(text =>
+      !privateLines.has(text.trim()) && !ids.some(id => id && text.includes(id)) &&
+      !/Feishu-Request:|(?:req|conv|ou|oc|om|omt|cli)_[a-z0-9-]+|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[\r\n\u2028\u2029]/i.test(text) &&
+      !text.match(/#\d+/g)?.includes('#' + e.number)))
+  }
+
+  async verifyRegistration(botId: string, sourceRequestId: string,
+    ask: Pick<Entry, 'bot' | 'uid' | 'event' | 'version' | 'number'>, display: string) {
+    const b = this.binding(botId)
+    if (!b) return false
+    const e: Entry = { ...ask, sourceRequestId, scope: b.scope, since: b.since, nonce: '' }
+    const detail = await this.detail(b, e)
+    const event = detail.events.find(event => event.id === e.event)
+    if (!event || event.at <= this.now() - RETENTION || !this.sourceMatches(b, e, detail) ||
+        !this.current(b, e, detail.item) || detail.item.version !== e.version || !this.currentAsk(e, detail)) return false
+    const fields = topicFields(questionOf(detail))
+    return digest([e.version, fields]) === display &&
+      (fields.some(row => row.length === 1) || this.publicQuestion(e, detail, display))
+  }
+
+  registered(botId: string, id: string) {
+    // A resume webhook can itself trigger bind. Never make its callback wait
+    // for the same queue that is waiting for the webhook to return.
+    void this.serial(async () => {
+      const b = this.binding(botId)
+      if (!b) return
+      await this.load()
+      for (const e of this.pending.values()) {
+        if (e.waitUntil && e.scope === b.scope && e.sourceRequestId === id && this.target(e)) {
+          await this.reconcile(b, e)
+          break
+        }
+      }
+    }).catch(() => this.env.log('Needs you: registered card deferred'))
+  }
+
+  private fallback(b: Binding, e: Entry, detail: Detail) {
+    this.check(b)
+    const sourceRequestId = this.sourceMatches(b, e, detail) ? e.sourceRequestId : undefined
+    const dm = { ...e, commentHash: undefined, submittedAt: undefined, waiting: undefined, restore: undefined,
+      version: detail.item.version, sourceRequestId, topic: undefined,
+      messageId: undefined, nonce: randomUUID(), patchFailures: undefined, nextPatchAt: undefined, oversizeNotice: undefined }
+    return this.postDm(b, dm, questionOf(detail), e)
+  }
+
+  private async postDm(b: Binding, e: Entry, question: Question, previous?: Entry) {
+    let card = questionCard(question, nonceFor(e))
+    if (previous && jsonByteLength(card) > MAX_CARD_BYTES) card = topicCard(question, nonceFor(e))
     if (jsonByteLength(card) > MAX_CARD_BYTES) throw new Error('Oversized card')
     await this.save(e)
     // Release only if our guard prevented the POST (including after token refresh).
@@ -334,7 +473,10 @@ export class NeedsYou {
       }, beforePost)
       messageId = receipt.messageId
     } catch (error) {
-      if (prevented) await this.save(e, 'release')
+      if (prevented) {
+        if (previous) await this.save(previous)
+        else await this.save(e, 'release')
+      }
       throw error
     }
     if (!messageId) throw new Error('Unknown delivery')
@@ -349,25 +491,30 @@ export class NeedsYou {
     delete e.patchFailures
   }
 
-  private async patch(b: Binding, e: Entry, card: Record<string, unknown>, notice?: 'oversize') {
+  private async patch(b: Binding, e: Entry, card: Record<string, unknown>, purpose?: 'oversize' | 'controls') {
     this.check(b)
     // A missing receipt or exhausted PATCH budget only disables card updates.
     if (!e.messageId || (e.resumeProof && (e.patchFailures ?? 0) > PATCH_DELAYS_MS.length)) return true
     // Readback can run every five seconds. Only actual PATCH attempts consume the retry budget.
     if (e.nextPatchAt && this.now() < e.nextPatchAt) return false
     // Keep the message cooldown but never charge notice failures to another update.
-    if (!notice && e.oversizeNotice) this.clearNotice(e)
+    if (purpose !== 'oversize' && e.oversizeNotice) this.clearNotice(e)
     try {
-      await b.client.patchCard(e.messageId!, card, () => this.check(b))
+      const check = () => {
+        this.check(b)
+        if (purpose === 'controls' && e.topic && !this.sameTopic(e)) throw new Error('Topic changed')
+      }
+      check()
+      await b.client.patchCard(e.messageId!, card, check)
       e.patchFailures = 0
       e.nextPatchAt = undefined
       return true
     } catch (error) {
       // If the socket dropped during the first notice, still save its retry intent.
-      if (!notice) this.check(b)
+      if (purpose !== 'oversize') this.check(b)
       const patchFailures = (e.patchFailures ?? 0) + 1
       const delay = PATCH_DELAYS_MS[patchFailures - 1]
-      if (notice) {
+      if (purpose === 'oversize') {
         // Drop only the notice at the limit. Queued replies still reference this entry.
         if (delay === undefined) {
           this.clearNotice(e)
@@ -389,7 +536,8 @@ export class NeedsYou {
   }
 
   private async showOversizeNotice(b: Binding, e: Entry, question: Question) {
-    const card = questionCard({ ...question, title: '内容过长，未提交，请在 Orca 作答' }, nonceFor(e))
+    const card = e.topic ? topicStatus('内容过长，未提交，请在 Orca 作答') :
+      questionCard({ ...question, title: '内容过长，未提交，请在 Orca 作答' }, nonceFor(e))
     // Store only failed notices, never the answer or a submission lock.
     if (await this.patch(b, e, card, 'oversize') && e.oversizeNotice) {
       this.clearNotice(e)
@@ -402,13 +550,14 @@ export class NeedsYou {
     const expired = e.submittedAt === undefined || this.now() - e.submittedAt >= CONFIRM_MS
     if (e.waiting === expired) return
     const text = expired ? '尚未确认写入，请在 Orca 核对。' : '已提交，正在写入'
-    if (!await this.patch(b, e, statusCard(e.number, text))) return
+    if (!await this.patch(b, e, e.topic ? topicStatus(text) : statusCard(e.number, text))) return
     await this.save({ ...e, waiting: expired })
   }
 
   private sourceMatches(b: Binding, e: Entry, detail: Detail) {
     const ask = detail.events.find(event => event.id === e.event)
-    return !!ask && this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at) === e.sourceRequestId
+    return !!ask && ask.actor.kind === 'bot' && ask.actor.botId === e.bot && positive(ask.at) &&
+      ask.at > b.since && ask.at <= this.now() && this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at, e) === e.sourceRequestId
   }
 
   async verify(botId: string, ref: DecisionRef) {
@@ -455,7 +604,8 @@ export class NeedsYou {
           e = { ...e, resumeProof: { version: item.version, hash } }
           await this.save(e)
         }
-        if (e.resumePending !== result.pending && await this.patch(b, e, statusCard(e.number, '已选，暂未续跑。' + result.pending))) {
+        if (e.resumePending !== result.pending && await this.patch(b, e, e.topic ? topicStatus('已处理，等待续跑') :
+            statusCard(e.number, '已选，暂未续跑。' + result.pending))) {
           await this.save({ ...e, resumePending: result.pending })
         }
         return
@@ -464,18 +614,30 @@ export class NeedsYou {
     }
     if (answer || e.resumeProof || e.since !== b.since || !this.current(b, e, item)) {
       const summary = answer ? '已选 ✓\n' + answer : '卡片已失效'
-      if (!await this.patch(b, e, statusCard(e.number, summary + (stopped ? '\n未续跑。' + stopped : '')))) return
+      const card = e.topic ? topicStatus(answer ? (stopped ? '已处理，未续跑' : '已处理') : '卡片已失效') :
+        statusCard(e.number, summary + (stopped ? '\n未续跑。' + stopped : ''))
+      if (!await this.patch(b, e, card)) return
       await this.save(e, 'done', matched?.feishuConfirmed === true)
       return
+    }
+    if (e.waitUntil) return this.deliver(b, e, detail)
+    if (e.topic && (!e.commentHash || e.restore || item.version !== e.version)) {
+      const target = this.sameTopic(e)
+      const valid = target && item.version === e.version && this.sourceMatches(b, e, detail) &&
+        this.publicQuestion(e, detail, target.display)
+      if (!e.messageId || !valid) {
+        if (e.messageId) await b.client.patchCard(e.messageId, topicStatus('卡片已失效'), () => this.check(b)).catch(() => {})
+        return this.fallback(b, e, detail)
+      }
     }
     if (item.version !== e.version || e.restore) {
       // Unrelated edits invalidate the old controls. Refresh in place without
       // applying the old click to a new version.
       const refreshed = { ...e, version: item.version, nonce: randomUUID(),
         commentHash: undefined, submittedAt: undefined, waiting: undefined, restore: undefined, oversizeNotice: undefined }
-      const card = questionCard(questionOf(detail), nonceFor(refreshed))
+      const card = (e.topic ? topicCard : questionCard)(questionOf(detail), nonceFor(refreshed))
       if (jsonByteLength(card) > MAX_CARD_BYTES) throw new Error('Oversized card')
-      if (!await this.patch(b, e, card)) return
+      if (!await this.patch(b, e, card, 'controls')) return
       refreshed.patchFailures = 0
       refreshed.nextPatchAt = undefined
       await this.save(refreshed)
@@ -490,7 +652,7 @@ export class NeedsYou {
     const answers = readAnswers(question, action)
     if (!answers) return
     if (e.sourceRequestId && !this.sourceMatches(b, e, detail)) {
-      if (await this.patch(b, e, statusCard(e.number, '关联请求已失效'))) await this.save(e, 'done')
+      if (await this.patch(b, e, e.topic ? topicStatus('卡片已失效') : statusCard(e.number, '关联请求已失效'))) await this.save(e, 'done')
       return
     }
     const request = decisionRequest(b.target, item, answers, 'req_' + randomUUID(), e.messageId!, !!e.sourceRequestId)
@@ -503,7 +665,12 @@ export class NeedsYou {
     const submitted: Entry = { ...e, commentHash, submittedAt: this.now() }
     if (submitted.oversizeNotice) this.clearNotice(submitted)
     await this.save(submitted)
-    try { this.check(b) } catch (error) {
+    try {
+      this.check(b)
+      if (e.sourceRequestId && (!this.sourceMatches(b, e, detail) || (e.topic && !this.sameTopic(e)))) {
+        throw new Error('Decision source changed')
+      }
+    } catch (error) {
       await this.save(e)
       throw error
     }
@@ -523,12 +690,13 @@ export class NeedsYou {
 
   click(botId: string, client: FeishuClient, action: QuestionAction): ReturnType<QuestionHandler> {
     const b = this.binding(botId)
-    if (!b || b.client !== client || action.appId !== b.appId || action.operator !== b.owner || action.chatId !== b.chat) return refused
+    if (!b || b.client !== client || action.appId !== b.appId || action.operator !== b.owner) return refused
     const choice = action.choice
     if (choice !== undefined && (typeof choice !== 'number' || !Number.isSafeInteger(choice) || choice < 0)) return refused
     const e = [...this.pending.values()].find(entry => entry.scope === b.scope && entry.since === b.since &&
       entry.messageId === action.messageId && nonceFor(entry)(choice) === action.nonce)
-    if (!e?.messageId || e.commentHash || e.resumeProof || this.busy.has(e.nonce)) return refused
+    if (!e?.messageId || !action.chatId || action.chatId !== (e.topic ? this.sameTopic(e)?.chat : b.chat) ||
+        e.commentHash || e.resumeProof || this.busy.has(e.nonce)) return refused
     const ticket = Symbol()
     this.busy.set(e.nonce, ticket)
     void this.serial(async () => {

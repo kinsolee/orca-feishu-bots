@@ -137,6 +137,7 @@ export class BotManager {
     this.onSnapshotChanged = opts.onSnapshotChanged; this.now = opts.now ?? Date.now; this.log = opts.log ?? (() => undefined)
     this.clientFactory = opts.clientFactory ?? ((bot, appSecret) => new FeishuWsClient({ appId: bot.appId, appSecret, domain: bot.domain, log: this.log }))
     this.engine = new RequestEngine({
+      decisionCards: () => this.questions,
       checkDecision: (id, ref) => this.questions?.verify(id, ref) ?? Promise.resolve(false),
       store: this.store, dispatcher: opts.dispatcher, getSettings: this.getSettings,
       getClient: (id) => this.runtimes.get(id)?.client ?? null,
@@ -656,6 +657,7 @@ export class BotManager {
 
   handleIncomingMessage = async (botId: string, msg: FeishuIncomingMessage): Promise<IncomingResult> =>
     (await this.engine.acceptIncomingMessage(botId, msg)).completion
+  registerDecision = (id: string, ticket: string, data: string) => this.engine.reliable.registerDecision(id, ticket, data)
   handleBotProgress = (i: { requestId: string; text: string; stage?: string }) => this.engine.handleBotProgress(i)
   handleBotComplete = (i: { requestId: string; answer: string; type?: 'text'; relayTo?: unknown; relayPrompt?: string }) =>
     this.engine.handleBotComplete(i)

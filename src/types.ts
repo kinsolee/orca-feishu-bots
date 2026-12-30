@@ -20,11 +20,11 @@ export const HARD_MAX_GROUP_RELAY_ROUNDS = 5
 
 export const RELIABLE_RELAY_MAX = 12
 export interface RelayControl {
-  groups: { key: string; label: string; rounds: number; topicSessions?: boolean }[]
+  groups: { key: string; label: string; rounds: number; topicSessions?: boolean; topicDecisions?: boolean }[]
   timeouts: Record<string, number>
   pending: { id: string; childId: string; label: string; unknown: boolean; revision: number }[]
 }
-export type RelayChange = { group: string; topicSessions: boolean } | { group: string; rounds: number } | { bot: string; seconds: number } |
+export type RelayChange = { group: string; topicDecisions: boolean } | { group: string; topicSessions: boolean } | { group: string; rounds: number } | { bot: string; seconds: number } |
   { retry: string; revision: number; confirmed: boolean; action?: 'delivered' | 'abandon' }
 
 export interface GlobalSettings {
@@ -402,6 +402,12 @@ export interface BridgeRequestRecord {
   relayBinding?: string
   // Only requests created with decision discovery enabled may initiate a cardless lookup.
   decisionSince?: number
+  // Public delivery requires a separate, single-use registration from the dispatched request.
+  decisionTopic?: string
+  decisionTicketHash?: string
+  decisionAsk?: string
+  decisionDisplay?: string
+  decisionRegisteredAt?: number
   relayCancelled?: boolean
   relayDepth?: number
   relayMaxRounds?: number

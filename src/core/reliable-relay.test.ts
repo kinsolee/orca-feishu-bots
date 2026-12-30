@@ -1,4 +1,5 @@
 import { assert, describe, test } from 'orca/testing'
+import { COMPACT_MCP_TOOLS, LocalCallbackServer } from '../bridge/callback-server'
 import { MemoryStorage } from '../../tests/helpers'
 import { UNTRUSTED_CONTEXT_CLOSE, UNTRUSTED_CONTEXT_OPEN } from '../feishu/context'
 import { FeishuOpenApiClient } from '../feishu/openapi'
@@ -85,6 +86,7 @@ async function fixture(rounds = 8) {
   function boot() {
     const engine = new RequestEngine({ store, dispatcher, getSettings: () => settings, getClient: id => clients.get(id)!,
       now, log() {}, emitSnapshot() {}, updateClientStatus() {}, serializeGuard: (_, fn) => fn(),
+      decisionCards: () => questions,
       checkDecision: (id, ref) => questions.verify(id, ref) })
     questions = new NeedsYou({ now, storage, store, dispatcher, log() {}, client: id => clients.get(id), relay: engine.reliable,
       reader })
@@ -119,13 +121,13 @@ async function fixture(rounds = 8) {
     }
     return id
   }
-  const restart = async () => {
+  const restart = async (cold = false) => {
     engine.dispose()
     await questions.stop()
     store = new BridgeStore(storage)
-    await store.load()
+    if (!cold) await store.load()
     engine = boot()
-    await engine.reliable.recover()
+    if (!cold) await engine.reliable.recover()
   }
   const click = (operator = 'owner-A') => {
     const body = cards[0].body as { elements: { tag: string; behaviors: { value: QuestionAction }[] }[] }
@@ -2833,4 +2835,622 @@ describe('Buffered follow-up lifecycle', () => {
       assert.equal(f.store.getRequest(f.calls[1].request_id)?.outcome, 'failed')
     } finally { await f.close() }
   })
+})
+
+describe('Topic decision cards', () => {
+  type Fixture = Awaited<ReturnType<typeof fixture>>
+  const registration = (question = '是否继续') => JSON.stringify(['actor', 'item', 'e2', 2, [[question, '批准', '退回']], 9])
+  const ticketOf = (text: string) => /op="bind".*?st="([^"]+)"/.exec(text)?.[1] ?? ''
+  async function setup(f: Fixture, register = true) {
+    await f.engine.reliable.change({ group: f.group, topicDecisions: true })
+    const client = f.clients.get('A')!
+    const send = client.replyMessage!
+    client.replyMessage = async p => ({ ...await send(p), threadId: 'topic' })
+    const id = await f.start()
+    f.detail.item.title = 'private-title'
+    f.detail.item.question!.decisions![0].replies![0].detail = 'private-detail'
+    f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id + '\nprivate-context'
+    const ticket = ticketOf(f.calls[0].text)
+    const bind = (value: string) => f.engine.reliable.registerDecision(id, value, registration())
+    if (register) {
+      assert.ok(ticket)
+      assert.ok(!(await bind('wrong')).ok)
+      assert.ok((await bind(ticket)).ok)
+      assert.ok(!(await bind(ticket)).ok)
+    }
+    return id
+  }
+  function press(f: Fixture, changes: Partial<QuestionAction> = {}) {
+    const button = JSON.parse(f.replies[0].content).body.elements.find((e: { tag: string }) => e.tag === 'button')
+    return f.questions.click('A', f.clients.get('A')!, { ...button.behaviors[0].value, appId: 'app-A',
+      operator: 'owner-A', chatId: 'group', messageId: 'reply-1', ...changes }).type
+  }
+  test('topic session receipts are isolated from legacy private renderers, including after a timeout', async () => {
+    const f = await topicFixture()
+    try {
+      await setup(f)
+      await f.questions.poll()
+      assert.equal(f.replies.length, 1)
+      const [entry] = f.storage.data.get(CARD_KEY) as { scope: string }[]
+      assert.ok(entry.scope.startsWith('topic:'))
+      f.behavior.dispatch = async p => {
+        if (p.chat_type === 'p2p') throw new Error('timeout')
+        return { accepted: true, statusCode: 200 }
+      }
+      assert.equal(press(f), 'info')
+      await f.questions.poll()
+      await f.restart()
+      f.advance(2 * minute)
+      await f.questions.poll()
+      assert.equal(press(f), 'error')
+      assert.ok(!/private-|#9|req_|批准/.test(f.rendered.join('')))
+      f.confirm(f.calls[1])
+      await f.questions.poll()
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual(f.calls.map(p => p.chat_type), ['group', 'p2p', 'group'])
+      assert.equal(f.calls[2].thread_id, 'topic')
+    } finally { await f.close() }
+  })
+
+  test('newer messages before clicking and before writeback preserve one original resume', async () => {
+    const f = await fixture()
+    try {
+      const id = await setup(f)
+      assert.ok((await f.done(id)).ok)
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual([f.replies.length, f.cards.length], [1, 0])
+      await f.start()
+      assert.equal(press(f), 'info')
+      await f.questions.poll()
+      await f.start()
+      f.confirm(f.calls[2])
+      await f.questions.poll()
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual(f.calls.map(c => c.chat_type), ['group', 'group', 'p2p', 'group', 'group'])
+      assert.equal(f.cards.length, 0)
+      assert.equal(f.calls[4].thread_id, 'topic')
+    } finally { await f.close() }
+  })
+
+  test('a changed pairing cannot use old controls as either owner', async () => {
+    const f = await fixture()
+    try {
+      await setup(f)
+      await f.questions.poll()
+      await f.store.saveOwnerState('A', { ownerOpenId: 'replacement', pairedAt: 3, ownerDmChatId: 'other-dm' })
+      assert.equal(press(f), 'error')
+      assert.equal(press(f, { operator: 'replacement' }), 'error')
+      await f.questions.poll()
+      assert.equal(f.calls.length, 1)
+      assert.equal(f.cards.length, 0)
+    } finally { await f.close() }
+  })
+
+  test('only the registered projection goes to the original thread and one owner wins across restart', async () => {
+    const f = await fixture()
+    try {
+      assert.ok(!f.control().groups[0].topicDecisions)
+      const id = await setup(f)
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual([f.replies.length, f.cards.length], [1, 0])
+      const post = f.replies[0]
+      assert.deepEqual([post.messageId, post.replyInThread, post.msgType], ['root', true, 'interactive'])
+      assert.ok(post.content.includes('是否继续') && post.content.includes('批准'))
+      assert.ok(!/private-|Feishu-Request|req_|#9|owner-A|actor/.test(post.content))
+      await f.restart()
+      await f.questions.preload()
+      for (const invalid of [{ operator: 'other' }, { chatId: 'dm' }, { chatId: 'other' },
+        { messageId: 'other' }, { appId: 'other' }, { nonce: 'other' }]) assert.equal(press(f, invalid), 'error')
+      f.behavior.dispatch = async p => {
+        if (p.chat_type === 'p2p') f.confirm(p)
+        return { accepted: true, statusCode: 200 }
+      }
+      assert.equal(press(f), 'info')
+      assert.equal(press(f), 'error')
+      await f.questions.poll()
+      await f.restart()
+      await f.questions.poll()
+      assert.equal(press(f), 'error')
+      assert.deepEqual(f.calls.map(p => p.chat_type), ['group', 'p2p', 'group'])
+      assert.equal(f.calls[2].thread_id, 'topic')
+      assert.ok(f.calls[1].text.includes('--expected-version 2'))
+      assert.ok(f.calls[1].text.includes('不替代 Orca 原生批准'))
+      assert.ok(f.patches.includes('reply-1'))
+      assert.ok(!/private-|#9|req_|批准/.test(f.rendered.join('')))
+      assert.equal(f.store.getRequest(id)?.outcome, 'completed')
+    } finally { await f.close() }
+  })
+
+  for (const mode of ['different item', 'changed labels', 'different thread', 'owner-dm', 'disabled', 'revoked']) {
+    test('private delivery for ' + mode, async () => {
+      const f = await fixture()
+      try {
+        const id = await setup(f)
+        if (mode === 'different item') f.detail.item.uid = 'other'
+        if (mode === 'changed labels') f.detail.item.question!.decisions![0].replies![0].label = 'private'
+        if (mode === 'different thread') await f.store.updateRequest(id, r => ({ ...r, threadId: 'other' }))
+        if (mode === 'owner-dm') await f.store.saveBot({ ...f.store.getBot('A')!, groupReplyMode: 'owner-dm' })
+        if (mode === 'disabled') await f.engine.reliable.change({ group: f.group, topicDecisions: false })
+        if (mode === 'revoked') await f.store.saveBot({ ...f.store.getBot('A')!, allowedChatIds: '' })
+        await f.questions.poll()
+        assert.deepEqual([f.replies.length, f.cards.length], [0, 1])
+      } finally { await f.close() }
+    })
+  }
+
+  test('lost thread receipt falls back once with independent controls, native answer wins', async () => {
+    const f = await fixture()
+    try {
+      await setup(f)
+      f.behavior.failReply = true
+      await f.questions.poll()
+      assert.deepEqual([f.replies.length, f.cards.length], [1, 1])
+      f.behavior.failReply = false
+      const [entry] = f.storage.data.get(CARD_KEY) as { scope: string }[]
+      assert.ok(!entry.scope.startsWith('topic:'))
+      await f.restart()
+      await f.questions.poll()
+      assert.equal(press(f), 'error')
+      assert.equal(press(f, { chatId: 'dm', messageId: 'dm-card' }), 'error')
+      f.answerInOrca()
+      assert.equal(f.click(), 'info')
+      await f.questions.poll()
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual(f.calls.map(p => p.chat_type), ['group', 'group'])
+      assert.deepEqual([f.replies.length, f.cards.length], [2, 1])
+    } finally { await f.close() }
+  })
+
+  test('compact callback binds only once, waking a persisted wait when the scan wins the race', async () => {
+    const f = await fixture()
+    try {
+      const id = await setup(f, false)
+      const st = ticketOf(f.calls[0].text)
+      await f.questions.poll()
+      assert.deepEqual([f.cards.length, f.replies.length], [0, 0])
+      await f.restart()
+      assert.ok(JSON.stringify(COMPACT_MCP_TOOLS).length <= 360)
+      const unused = async () => { throw new Error('unexpected operation') }
+      const server = new LocalCallbackServer({ runtimeFilePath: null, handlers: {
+        onProgress: unused, onComplete: unused, onFail: unused, onNotify: unused,
+        onDecision: (id, ticket, data) => f.engine.reliable.registerDecision(id, ticket, data)
+      } })
+      const rpc = async (t: unknown) => {
+        const response = await server['handleMcpJsonRpc']({ method: 'tools/call',
+          params: { name: 'feishu', arguments: { op: 'bind', id, st, t } } })
+        return (response.result as { isError: boolean }).isError
+      }
+      assert.ok(await rpc({}) && await rpc('bad-json'))
+      assert.deepEqual(await Promise.all([rpc(registration()), rpc(registration())]), [false, true])
+      await f.questions.preload() // drain the immediate wake, without a poll
+      assert.deepEqual([f.cards.length, f.replies.length], [0, 1])
+      assert.ok(!JSON.stringify(f.store.getRequest(id)).includes(st))
+      await f.restart()
+      f.answerInOrca()
+      await f.questions.poll()
+      assert.equal(f.cards.length, 0)
+      assert.equal(f.replies.length, 2)
+      assert.deepEqual(f.calls.map(c => c.chat_type), ['group', 'group'])
+    } finally { await f.close() }
+  })
+
+  test('reliable relay and explicit group opt-in are both required, old tickets stay revoked', async () => {
+    const f = await fixture(0)
+    try {
+      const enable = () => f.engine.reliable.change({ group: f.group, topicDecisions: true })
+      await assert.rejects(enable)
+      await f.engine.reliable.change({ group: f.group, rounds: 3 })
+      const id = await setup(f)
+      await f.engine.reliable.change({ group: f.group, rounds: 0 })
+      assert.equal(f.control().groups[0].topicDecisions, false)
+      await f.engine.reliable.change({ group: f.group, rounds: 3 })
+      await enable()
+      await f.questions.poll()
+      assert.deepEqual([f.replies.length, f.cards.length], [0, 1])
+      assert.equal(f.engine.reliable.bindSource('A', 'Feishu-Request: ' + id, f.detail.events[0].at,
+        { uid: 'item', event: 'e2', bot: 'actor' }), id)
+      assert.equal(f.engine.reliable.topicDecisions.target(id, { uid: 'item', event: 'e2', bot: 'actor' }), undefined)
+    } finally { await f.close() }
+  })
+
+  test('a registered open question stays private, with one cardless native resume', async () => {
+    const f = await fixture()
+    try {
+      const id = await setup(f, false)
+      f.detail.item.question!.decisions = undefined
+      const fields = JSON.stringify(['actor', 'item', 'e2', 2, [['确认']], 9])
+      assert.ok((await f.engine.reliable.registerDecision(id, ticketOf(f.calls[0].text), fields)).ok)
+      f.answerInOrca()
+      await f.questions.poll()
+      await f.restart()
+      await f.questions.poll()
+      assert.equal(f.cards.length, 0)
+      assert.deepEqual(f.calls.map(c => c.chat_type), ['group', 'group'])
+      assert.equal(f.replies.length, 1)
+      assert.ok(!/确认|退回|private-|#9|req_/.test(f.replies[0].content))
+    } finally { await f.close() }
+  })
+
+  for (const mode of ['private', 'without thread', 'ordinary quote', 'global off']) {
+    test('no registration for ' + mode, async () => {
+      const f = await fixture()
+      try {
+        await f.engine.reliable.change({ group: f.group, topicDecisions: true })
+        if (mode === 'global off') f.settings.enableGroupRelay = false
+        if (mode === 'ordinary quote') f.clients.get('A')!.replyCard = async () => ({ messageId: 'quoted', repliedInThread: false })
+        const id = await f.start('A', mode === 'private'
+          ? { chatType: 'p2p', chatId: 'dm', mentions: [], text: '开始', threadId: undefined, rootId: undefined }
+          : mode === 'without thread' ? { threadId: undefined } : {})
+        assert.equal(ticketOf(f.calls[0].text), '')
+        f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+        await f.questions.poll()
+        assert.deepEqual([f.replies.length, f.cards.length], [0, 1])
+        f.answerInOrca()
+        await f.questions.poll()
+        const resumes = mode === 'without thread' || mode === 'ordinary quote'
+        assert.equal(f.calls.length, resumes ? 2 : 1)
+        assert.equal(f.replies.length, resumes ? 1 : 0)
+        assert.ok(!f.replies.some(r => /退回|private-|#9|req_/.test(r.content)))
+      } finally { await f.close() }
+    })
+  }
+
+  for (const mode of ['wrong actor', 'later ask', 'new version', 'internal ID', 'private context', 'verbatim title', 'actor ID', 'wrong app']) {
+    test('rejects inconsistent public fields or provenance: ' + mode, async () => {
+      const f = await fixture()
+      try {
+        const id = await setup(f, false)
+        const question = mode === 'internal ID' ? '请确认 #' + f.detail.item.number :
+          mode === 'private context' ? 'private-context' : mode === 'verbatim title' ? f.detail.item.title :
+          mode === 'actor ID' ? f.detail.item.owner.botId : '是否继续'
+        f.detail.item.question!.decisions![0].question = question
+        const fields = mode === 'wrong actor' ? registration().replace('actor', 'other') : registration(question)
+        const valid = ['later ask', 'new version', 'wrong app'].includes(mode)
+        assert.equal((await f.engine.reliable.registerDecision(id, ticketOf(f.calls[0].text), fields)).ok, valid)
+        if (!valid) await f.done(id)
+        if (mode === 'later ask') f.detail.events.push({ ...f.detail.events[0], id: 'e3' })
+        if (mode === 'new version') f.detail.item.version++
+        if (mode === 'wrong app') await f.store.updateRequest(id, r => ({ ...r, appId: 'other' }))
+        await f.questions.poll()
+        assert.deepEqual([f.replies.length, f.cards.length], [0, 1])
+      } finally { await f.close() }
+    })
+  }
+
+  for (const native of [true, false]) {
+    test('finite grace survives restart and late registration cannot duplicate a DM, native=' + native, async () => {
+      const f = await fixture()
+      try {
+        const id = await setup(f, false)
+        await f.questions.poll()
+        f.advance(30_000)
+        await f.restart()
+        await f.questions.poll()
+        assert.equal(f.cards.length, 0)
+        f.advance(16_000)
+        await f.questions.poll()
+        assert.deepEqual([f.cards.length, f.replies.length], [1, 0])
+        if (native) await f.engine.reliable.registerDecision(id, ticketOf(f.calls[0].text), registration())
+        await f.restart()
+        await f.questions.poll()
+        assert.deepEqual([f.cards.length, f.replies.length], [1, 0])
+        if (native) f.answerInOrca()
+        else {
+          assert.equal(f.click(), 'info')
+          await f.questions.poll()
+          f.confirm(f.calls[1])
+        }
+        await f.questions.poll()
+        await f.restart()
+        await f.questions.poll()
+        assert.deepEqual(f.calls.map(c => c.chat_type), native ? ['group', 'group'] : ['group', 'p2p', 'group'])
+      } finally { await f.close() }
+    })
+
+    test('unknown write and still pending newer version moves to DM, native=' + native, async () => {
+      const f = await fixture()
+      try {
+        await setup(f)
+        await f.questions.poll()
+        f.behavior.dispatch = async p => {
+          if (p.chat_type === 'p2p') throw new Error('timeout')
+          return { accepted: true, statusCode: 200 }
+        }
+        assert.equal(press(f), 'info')
+        await f.questions.poll()
+        await f.restart()
+        f.detail.item.version++
+        await f.questions.poll()
+        assert.deepEqual([f.cards.length, f.replies.length], [1, 1])
+        assert.equal(press(f), 'error')
+        if (native) f.answerInOrca()
+        else {
+          assert.equal(f.click(), 'info')
+          await f.questions.poll()
+          assert.ok(f.calls[2].text.includes('--expected-version 3'))
+          f.confirm(f.calls[2])
+        }
+        await f.questions.poll()
+        await f.restart()
+        await f.questions.poll()
+        assert.deepEqual(f.calls.map(c => c.chat_type), native ? ['group', 'p2p', 'group'] : ['group', 'p2p', 'p2p', 'group'])
+      } finally { await f.close() }
+    })
+  }
+
+  for (const mode of ['before scan', 'waiting', 'legacy', 'disabled after registration']) {
+    test('native answer resumes once independently of public delivery: ' + mode, async () => {
+      const f = await fixture()
+      const old = process.env.ORCA_FEISHU_LEGACY_TOOLS
+      try {
+        if (mode === 'legacy') process.env.ORCA_FEISHU_LEGACY_TOOLS = '1'
+        await setup(f, mode === 'disabled after registration')
+        if (mode === 'disabled after registration') await f.engine.reliable.change({ group: f.group, topicDecisions: false })
+        if (mode === 'legacy') assert.ok(!f.calls[0].text.includes('op="bind"'))
+        if (mode !== 'before scan') await f.questions.poll()
+        assert.equal(f.cards.length, ['legacy', 'disabled after registration'].includes(mode) ? 1 : 0)
+        f.answerInOrca()
+        await f.questions.poll()
+        await f.restart()
+        await f.questions.poll()
+        assert.deepEqual(f.calls.map(c => c.chat_type), ['group', 'group'])
+        assert.equal(f.calls[1].thread_id, 'topic')
+        assert.ok(!f.replies.some(r => /退回|private-|#9|req_/.test(r.content)))
+      } finally {
+        if (old === undefined) delete process.env.ORCA_FEISHU_LEGACY_TOOLS
+        else process.env.ORCA_FEISHU_LEGACY_TOOLS = old
+        await f.close()
+      }
+    })
+  }
+
+  for (const relay of [false, true]) {
+    test('new thread receipt without topic sessions can bind, relay=' + relay, async () => {
+      const f = await fixture()
+      try {
+        await f.engine.reliable.change({ group: f.group, topicDecisions: true })
+        const a = f.clients.get('A')!
+        a.replyCard = async () => ({ messageId: 'initial', repliedInThread: true, threadId: 'topic' })
+        const send = a.replyMessage!
+        a.replyMessage = async p => ({ ...await send(p), threadId: 'topic' })
+        const root = await f.start(relay ? 'R' : 'A', { threadId: undefined, rootId: undefined })
+        const id = relay ? (await f.done(root, 'A')).relay!.request_id! : root
+        const call = f.calls.at(-1)!
+        assert.ok(ticketOf(call.text))
+        assert.equal(call.thread_id, 'topic')
+        f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+        assert.ok((await f.engine.reliable.registerDecision(id, ticketOf(call.text), registration())).ok)
+        await f.questions.poll()
+        assert.ok(f.replies.at(-1)?.content.includes('是否继续'))
+        assert.equal(f.cards.length, 0)
+      } finally { await f.close() }
+    })
+  }
+
+  test('a late bind before the next poll cannot reclaim an expired wait', async () => {
+    const f = await fixture()
+    try {
+      const id = await setup(f, false)
+      await f.questions.poll()
+      f.advance(45_000)
+      await f.engine.reliable.registerDecision(id, ticketOf(f.calls[0].text), registration())
+      await f.questions.poll(true)
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual([f.cards.length, f.replies.length], [1, 0])
+    } finally { await f.close() }
+  })
+
+  test('a conflicting progress receipt cannot move the incoming topic or issue a ticket', async () => {
+    const f = await fixture()
+    try {
+      f.clients.get('A')!.replyCard = async () => ({ messageId: 'initial', repliedInThread: true, threadId: 'different' })
+      await setup(f, false)
+      assert.equal(ticketOf(f.calls[0].text), '')
+      await f.questions.poll()
+      assert.deepEqual([f.cards.length, f.replies.length], [1, 0])
+    } finally { await f.close() }
+  })
+
+  test('a change of group authorization during readback cannot consume the ticket', async () => {
+    const f = await fixture()
+    try {
+      const id = await setup(f, false)
+      const show = f.reader.show
+      f.reader.show = async (...args) => {
+        await f.engine.reliable.change({ group: f.group, topicDecisions: false })
+        return show(...args)
+      }
+      assert.ok(!(await f.engine.reliable.registerDecision(id, ticketOf(f.calls[0].text), registration())).ok)
+      assert.ok(!f.store.getRequest(id)?.decisionAsk)
+      await f.questions.poll()
+      assert.deepEqual([f.cards.length, f.replies.length], [1, 0])
+    } finally { await f.close() }
+  })
+
+  test('cold registration loads the store and ledger before checking the ticket', async () => {
+    const f = await fixture()
+    try {
+      const id = await setup(f, false)
+      await f.restart(true)
+      assert.ok((await f.engine.reliable.registerDecision(id, ticketOf(f.calls[0].text), registration())).ok)
+    } finally { await f.close() }
+  })
+
+  test('registration instructions and show field paths survive a long owner prompt', async () => {
+    const f = await fixture()
+    try {
+      await f.engine.reliable.change({ group: f.group, topicDecisions: true })
+      const id = await f.start('A', { text: '@mention ' + '长'.repeat(5000) })
+      const prefix = f.calls[0].text.slice(0, 3500)
+      for (const part of ['Feishu-Request: ' + id, 'bot item show', 'result.item', 'owner.botId', 'eventId',
+        'version', 'decisions', 'replies', 'label', 'JSON.stringify', 'op="bind"', '原生批准']) assert.ok(prefix.includes(part), part)
+    } finally { await f.close() }
+  })
+
+  test('failed readback, wrong source, event, version or labels leave the ticket correctable', async () => {
+    const f = await fixture()
+    try {
+      const id = await setup(f, false)
+      const bind = (fields = registration()) => f.engine.reliable.registerDecision(id, ticketOf(f.calls[0].text), fields)
+      const show = f.reader.show
+      f.reader.show = async () => { throw new Error('unavailable') }
+      assert.ok(!(await bind()).ok)
+      f.reader.show = show
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: req_invalid'
+      assert.ok(!(await bind()).ok)
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      f.detail.events[0].actor = { kind: 'bot', botId: 'another' }
+      assert.ok(!(await bind()).ok)
+      f.detail.events[0].actor = { kind: 'bot', botId: 'actor' }
+      f.detail.events.push({ ...f.detail.events[0], id: 'e3' })
+      assert.ok(!(await bind()).ok)
+      f.detail.events.pop()
+      for (const data of [registration().replace(',9]', ',8]'), registration().replace('e2', 'e3'), registration().replace(',2,', ',3,'),
+        registration().replace('item', 'other'), registration().replace('批准', 'other')]) assert.ok(!(await bind(data)).ok)
+      assert.ok((await bind()).ok)
+    } finally { await f.close() }
+  })
+
+  for (const question of ['是否继续', '继续发布吗', '合入 PR #12345 吗']) {
+    test('approved structured fields tolerate ordinary overlaps: ' + question, async () => {
+      const f = await fixture()
+      try {
+        const id = await setup(f, false)
+        f.detail.item.question!.decisions![0].question = question
+        f.detail.item.title = '继续发布'
+        f.detail.item.question!.decisions![0].replies![0].detail = '准'
+        f.detail.events[0].data.ask!.context += '\n继续'
+        assert.ok((await f.engine.reliable.registerDecision(id, ticketOf(f.calls[0].text), registration(question))).ok)
+        await f.questions.poll()
+        assert.equal(f.cards.length, 0)
+        assert.ok(f.replies[0].content.includes(question))
+      } finally { await f.close() }
+    })
+  }
+
+  test('a crash before persisting the thread receipt recovers only to DM, never repeats the POST', async () => {
+    const f = await fixture()
+    try {
+      await setup(f)
+      f.storage.onSet = (key, value) => {
+        if (key === CARD_KEY && JSON.stringify(value).includes('reply-1')) throw new Error('simulated crash')
+      }
+      await f.questions.poll()
+      assert.deepEqual([f.replies.length, f.cards.length], [1, 0])
+      f.storage.onSet = undefined
+      await f.restart()
+      await f.questions.poll()
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual([f.replies.length, f.cards.length], [1, 1])
+      assert.equal(press(f), 'error')
+      f.behavior.dispatch = async p => {
+        if (p.chat_type === 'p2p') f.confirm(p)
+        return { accepted: true, statusCode: 200 }
+      }
+      assert.equal(f.click(), 'info')
+      assert.equal(f.click(), 'error')
+      await f.questions.poll()
+      await f.restart()
+      await f.questions.poll()
+      assert.deepEqual(f.calls.map(c => c.chat_type), ['group', 'p2p', 'group'])
+      assert.equal(f.calls[2].thread_id, 'topic')
+    } finally { await f.close() }
+  })
+
+  test('unsupported thread fails closed with no ordinary reply attempt', async () => {
+    const f = await fixture()
+    try {
+      await setup(f)
+      const posts: boolean[] = []
+      const api = new FeishuOpenApiClient({
+        appId: 'example', appSecret: 'test', domain: 'https://example.invalid',
+        fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test', expire: 7200 })
+          posts.push(JSON.parse(String(init?.body)).reply_in_thread)
+          return Response.json({ code: 230071 }, { status: 400 })
+        }) as typeof fetch
+      })
+      f.clients.get('A')!.replyMessage = api.replyMessage.bind(api)
+      f.clients.get('A')!.replyCard = async () => { posts.push(false); throw new Error('wrong route') }
+      await f.questions.poll()
+      await f.questions.poll()
+      assert.deepEqual(posts, [true])
+      assert.equal(f.cards.length, 1)
+    } finally { await f.close() }
+  })
+
+  for (const mode of ['receipt mismatch', 'missing thread receipt', 'revoked before POST', 'revoked after receipt', 'changed version']) {
+    test('falls back with fresh private controls: ' + mode, async () => {
+      const f = await fixture()
+      try {
+        await setup(f)
+        const client = f.clients.get('A')!
+        const send = client.replyMessage!
+        const revoke = () => f.engine.reliable.change({ group: f.group, topicDecisions: false })
+        client.replyMessage = async (p, check) => {
+          if (mode === 'revoked before POST') await revoke()
+          check?.()
+          const receipt = await send(p)
+          if (mode === 'missing thread receipt') return { ...receipt, threadId: undefined }
+          return mode === 'receipt mismatch' ? { ...receipt, threadId: 'other' } : receipt
+        }
+        await f.questions.poll()
+        if (mode === 'revoked after receipt') {
+          await revoke()
+          assert.equal(press(f), 'error')
+        }
+        if (mode === 'changed version') {
+          f.detail.item.version++
+          f.detail.item.question!.decisions![0].question = 'private-change'
+          assert.equal(press(f), 'info')
+        }
+        await f.questions.poll()
+        assert.equal(f.replies.length, mode === 'revoked before POST' ? 0 : 1)
+        assert.equal(f.cards.length, 1)
+        assert.equal(f.calls.length, 1)
+        if (f.replies.length) assert.equal(press(f), 'error')
+        assert.ok(!/private-|#9|req_/.test(f.rendered.join('')))
+      } finally { await f.close() }
+    })
+  }
+
+  for (const mode of ['before scan', 'during click', 'after rejection']) {
+    test('native answer wins once without exposing the free text: ' + mode, async () => {
+      const f = await fixture()
+      try {
+        await setup(f)
+        const native = () => { f.answerInOrca(); f.detail.events[1].data.text = 'private-free-text' }
+        if (mode === 'before scan') native()
+        await f.questions.poll()
+        if (mode !== 'before scan') {
+          f.behavior.dispatch = async p => {
+            if (p.chat_type === 'p2p' && mode === 'during click') native()
+            if (p.chat_type === 'p2p' && mode === 'after rejection') return { accepted: false, statusCode: 403 }
+            return { accepted: true, statusCode: 200 }
+          }
+          assert.equal(press(f), 'info')
+          await f.questions.poll()
+          if (mode === 'after rejection') {
+            assert.ok(f.rendered.at(-1)?.includes('是否继续'))
+            assert.equal(press(f), 'error')
+            native()
+          }
+        }
+        await f.restart()
+        await f.questions.poll()
+        await f.questions.poll()
+        assert.deepEqual(f.calls.map(c => c.chat_type), mode === 'before scan' ? ['group', 'group'] : ['group', 'p2p', 'group'])
+        assert.ok(!/private-|#9|req_|Feishu-Request/.test(f.rendered.join('')))
+        assert.ok(!f.replies.some(r => /private-|#9|req_|Feishu-Request/.test(r.content)))
+        assert.equal(f.cards.length, 0)
+      } finally { await f.close() }
+    })
+  }
 })
