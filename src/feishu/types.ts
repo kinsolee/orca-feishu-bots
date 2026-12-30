@@ -28,6 +28,7 @@ export interface FeishuIncomingMessage {
   senderOpenId: string
   senderUnionId?: string
   inferredSender?: boolean
+  inferredTime?: boolean
   senderType: string
   senderName?: string
   messageType: string
@@ -82,6 +83,7 @@ export interface FeishuClient {
     messageId: string
     card: Record<string, unknown>
     replyInThread: boolean
+    strictThread?: boolean
     uuid?: string
   }): Promise<FeishuReplyResult>
   patchCard(messageId: string, card: Record<string, unknown>, check?: () => void, mode?: 'active'): Promise<void>
@@ -89,6 +91,7 @@ export interface FeishuClient {
     messageId: string
     text: string
     replyInThread: boolean
+    strictThread?: boolean
     uuid?: string
   }): Promise<FeishuReplyResult>
   sendCard(params: {
@@ -96,9 +99,9 @@ export interface FeishuClient {
     card: Record<string, unknown>
     uuid?: string
   }, check?: () => void): Promise<{ messageId: string }>
-  getMessage(messageId: string, signal?: AbortSignal): Promise<FeishuMessageItem[]>
+  getMessage(messageId: string, signal?: AbortSignal, cardContent?: 'user_card_content'): Promise<FeishuMessageItem[]>
   getGroupName?(chatId: string, signal: AbortSignal): Promise<string>
-  recentMessages?(containerId: string, thread: boolean, limit: number, signal: AbortSignal): Promise<FeishuMessageItem[]>
+  recentMessages?(containerId: string, thread: boolean, limit: number, signal: AbortSignal, order?: 'asc', cardContent?: 'user_card_content'): Promise<FeishuMessageItem[]>
   listAttachmentMessages?(params: { containerId: string; thread: boolean; after: number; before: number }, signal?: AbortSignal): Promise<{ items: FeishuMessageItem[]; incomplete: boolean }>
   downloadAttachment?(ref: AttachmentRef, signal?: AbortSignal): Promise<Uint8Array>
   getChatMemberName?(chatId: string, openId: string, signal?: AbortSignal): Promise<string | undefined>

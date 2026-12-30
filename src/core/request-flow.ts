@@ -3,6 +3,7 @@
 import { MessageNotStarted } from '../feishu/types'
 import { postAnswer, retryDone, uncertainMessage, type RelayDelivery } from './active-delivery'
 import { activeRef } from './active-scope'
+import { topicReply } from '../types'
 import { permissionDenied } from '../feishu/attachments'
 import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from '../bridge/callback-server'
@@ -162,15 +163,16 @@ export async function sendOwnerDmCard(
 
 export async function postNewCard(
   client: FeishuClient,
-  target: { chatId: string; anchorMessageId?: string; replyInThread: boolean },
+  target: { chatId: string; anchorMessageId?: string; replyInThread: boolean; strictThread?: boolean },
   card: Record<string, unknown>,
   uuid: string,
   log: (msg: string) => void
 ): Promise<FeishuReplyResult> {
   if (target.anchorMessageId) {
     try {
-      return await client.replyCard({ messageId: target.anchorMessageId, card, replyInThread: target.replyInThread, uuid: uuid.slice(0, 50) })
+      return await client.replyCard({ messageId: target.anchorMessageId, card, replyInThread: target.replyInThread, strictThread: target.strictThread, uuid: uuid.slice(0, 50) })
     } catch (err) {
+      if (target.strictThread) throw err
       log(`reply for ${uuid} failed, sending as a new chat message instead: ${errText(err)}`)
     }
   }
@@ -215,7 +217,7 @@ async function deliverCardPatchOrNew(params: {
   }
   await env.relay?.beforePost()
   try {
-    if (record.relayBinding && !effectiveOwnerDm && client.replyMessage) {
+    if (record.relayBinding && !record.topicSession && !effectiveOwnerDm && client.replyMessage) {
       const reply = await client.replyMessage({ messageId: record.rootId || record.messageId, replyInThread: true,
         uuid: uuid.slice(0, 50), msgType: 'interactive', content: JSON.stringify(fallbackCard) })
       return reply.messageId ? { ok: true, reply, patched: false } : { ok: false, error: 'Missing receipt' }
@@ -223,8 +225,8 @@ async function deliverCardPatchOrNew(params: {
     const reply = effectiveOwnerDm
       ? { ...(await sendOwnerDmCard(client, effectiveOwnerDm, fallbackCard, uuid.slice(0, 50), env.log)), repliedInThread: false }
       : usePostNewFallback
-        ? await postNewCard(client, { chatId: record.chatId, anchorMessageId: record.messageId, replyInThread: Boolean(record.threadId) }, fallbackCard, uuid, env.log)
-        : await client.replyCard({ messageId: record.messageId, card: fallbackCard, replyInThread: Boolean(record.threadId), uuid: uuid.slice(0, 50) })
+        ? await postNewCard(client, { chatId: record.chatId, anchorMessageId: record.messageId, replyInThread: topicReply(record), strictThread: !!record.topicSession }, fallbackCard, uuid, env.log)
+        : await client.replyCard({ messageId: record.messageId, card: fallbackCard, replyInThread: topicReply(record), strictThread: !!record.topicSession, uuid: uuid.slice(0, 50) })
     if (!reply.messageId) return { ok: false, error: 'Feishu returned no message_id' }
     return { ok: true, reply, patched: false }
   } catch (err) {
@@ -267,7 +269,7 @@ async function deliverOnce(env: DeliveryEnv, record: BridgeRequestRecord, client
   const progress = active.canPatch && sameDestination ? record.progressMessageId : undefined
   const destination = ownerDm
     ? { client, check, target: { receiveIdType: 'open_id' as const, receiveId: ownerDm.openId } }
-    : { client, check, anchor: record.messageId, inThread: Boolean(record.threadId) }
+    : { client, check, anchor: record.messageId, inThread: topicReply(record) }
   try {
     const reply = await postAnswer({ ...destination, relay: active.relay }, active.answer,
       record.finalReplyType === 'text' && Boolean(auth.bot.enableOutboundMessages),
@@ -426,7 +428,7 @@ export async function deliverBotNotify(env: DeliveryEnv, input: { conversationKe
       ? { ...(await sendOwnerDmCard(client, ownerDm, card, notifyId, env.log)), repliedInThread: false }
       : await postNewCard(
           client,
-          { chatId: binding.chatId, anchorMessageId: binding.chatType === 'group' && !binding.threadOrRootId.startsWith('dm:') ? binding.lastMessageId : undefined, replyInThread: binding.threadOrRootId.startsWith('thread:') },
+          { chatId: binding.chatId, anchorMessageId: binding.chatType === 'group' && !binding.threadOrRootId.startsWith('dm:') ? binding.lastMessageId : undefined, replyInThread: binding.threadOrRootId.startsWith('thread:'), strictThread: binding.topicSession },
           card, notifyId, env.log
         )
   } catch (err) { errorMessage = errText(err) }

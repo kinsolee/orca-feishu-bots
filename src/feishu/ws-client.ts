@@ -51,6 +51,7 @@ export function parseFeishuReceiveEvent(rawPayload: Uint8Array | string): Feishu
     senderType: sender?.sender_type ?? 'user', messageType, rawContent,
     text: describeMessageContent(messageType, rawContent),
     mentions: (msg.mentions ?? []).map((m) => ({ key: m.key ?? '', openId: m.id?.open_id, name: m.name })),
+    ...(!msg.create_time || !Number.isFinite(parsedTime) ? { inferredTime: true } : {}),
     createTimeMs: Number.isFinite(parsedTime) ? parsedTime : Date.now()
   }
 }

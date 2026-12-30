@@ -158,6 +158,18 @@ export function ToolsView(props: { snapshot: BridgeSnapshot }) {
       </Card>
 
       {snapshot.relayControl ? (
+        <Card title="话题会话">
+          <Stack gap="sm">
+            <Text>开启后，主人在群里 @ 会自动开话题，话题内免 @ 只叫醒当前接手人。需要已有读群消息权限。建议使用独立的 --runs-in new 群聊自动化，每次通过 ctx 获取本话题历史。</Text>
+            {snapshot.relayControl.groups.map(group => (
+              <Switch key={group.key} label={group.label + ' · 话题会话'} checked={group.topicSessions === true} disabled={busy}
+                onChange={checked => void changeRelay({ group: group.key, topicSessions: checked })} />
+            ))}
+          </Stack>
+        </Card>
+      ) : null}
+
+      {snapshot.relayControl ? (
         <Card title="可靠交接与超时">
           <Stack gap="sm">
             <Text>仅对白名单群单独启用。每链同方向最多 3 次，同话题所有机器人滚动 24 小时共 40 次。清空历史保留额度和待处理交接。</Text>

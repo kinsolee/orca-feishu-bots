@@ -18,6 +18,7 @@ import {
   type BotProfile,
   type BridgeRequestRecord,
   type GlobalSettings,
+  topicReply,
   type OwnerPairingState
 } from '../types'
 import {
@@ -40,6 +41,8 @@ import {
   sendOwnerDmCard,
   type DeliveryEnv
 } from './request-flow'
+import { TopicSessions, topicPrompt } from './topic-sessions'
+import type { TopicSeat } from './relay-ledger'
 import { ReliableRelay } from './reliable-relay'
 import type { DecisionRef } from './relay-ledger'
 import { resolveBotRoutes } from './routes'
@@ -100,13 +103,27 @@ export interface RequestEngineEnv {
 type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
 type LocalCommandDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'local_command' }>
 
+const FOLLOWUP_TTL = 5000
+const MAX_FOLLOWUPS = 64
+interface FollowupCopy {
+  botId: string
+  msg: FeishuIncomingMessage
+  client: FeishuClient
+  binding: string
+  seat: TopicSeat
+  expires: number
+  timer: ReturnType<typeof setTimeout>
+}
+
 export class RequestEngine {
+  private readonly copies = new Set<FollowupCopy>()
   private readonly memberRateLimiter = new MemberRateLimiter()
   private readonly memberNoticeThrottle = new MemberNoticeThrottle()
   private readonly memberNames = new Map<string, { name?: string; expiresAt: number }>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly lazyContexts = new Map<string, string>()
   private readonly withRequestLock = createKeyedSerialQueue()
+  private readonly withFollowupLock = createKeyedSerialQueue()
   private readonly withAttachmentLock = createKeyedSerialQueue()
   private readonly withAttachmentThreadLock = createKeyedSerialQueue()
   private attachmentCleanupTimer?: ReturnType<typeof setInterval>
@@ -116,10 +133,14 @@ export class RequestEngine {
   private readonly backgroundTasks = new Set<Promise<unknown>>()
   private disposed = false
 
+  private readonly topics: TopicSessions
   readonly reliable: ReliableRelay
   constructor(private readonly env: RequestEngineEnv) {
     this.reliable = new ReliableRelay(env, {
+      handoff: (previous, next) => this.replayFollowups(previous, next),
+      pruneFollowups: () => this.pruneFollowups(),
       lookup: () => this.relayLookupEnv(),
+      probeTopic: (bot, row, client) => this.topics.readable(bot, row, client),
       checkDecision: (id, ref) => env.checkDecision?.(id, ref) ?? Promise.resolve(false),
       answer: (source, mode, relay) => this.withRequestLock(source.requestId, async () => {
         const id = source.requestId
@@ -164,6 +185,7 @@ export class RequestEngine {
         if (!this.isSettled(child.requestId)) await this.markDispatchedLocked(child.requestId, this.reliable.timeout(child.botId), env.now())
       })
     })
+    this.topics = new TopicSessions(env, this.reliable.ledger)
   }
 
   private trackBackground(task: Promise<unknown>): void {
@@ -226,6 +248,7 @@ export class RequestEngine {
 
   dispose(): void {
     this.disposed = true
+    this.pruneFollowups()
     if (this.attachmentCleanupTimer) clearInterval(this.attachmentCleanupTimer)
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
@@ -233,12 +256,63 @@ export class RequestEngine {
     this.pendingReactions.clear()
   }
 
-  async acceptIncomingMessage(botId: string, msg: FeishuIncomingMessage): Promise<{ completion: Promise<IncomingResult> }> {
+  private forget(copy: FollowupCopy) {
+    clearTimeout(copy.timer)
+    this.copies.delete(copy)
+  }
+
+  private validCopy(copy: FollowupCopy) {
+    const { botId, client, msg } = copy
+    const bot = this.env.store.getBot(botId)
+    const session = bot && this.reliable.ledger.session(bot, msg.chatId)
+    return !this.disposed && this.env.now() < copy.expires && this.env.getClient(botId) === client &&
+      client.getStatus().state === 'connected' && session?.epoch === copy.seat.epoch && session.binding === copy.binding &&
+      this.env.store.peekOwnerState(botId).ownerOpenId === msg.senderOpenId
+  }
+
+  pruneFollowups(disconnected?: string) {
+    for (const copy of this.copies) if (copy.botId === disconnected || !this.validCopy(copy)) this.forget(copy)
+  }
+
+  private remember(botId: string, msg: FeishuIncomingMessage, client: FeishuClient, binding: string, seat: TopicSeat) {
+    for (const copy of this.copies) if (copy.botId === botId && copy.msg.messageId === msg.messageId) return
+    const copy: FollowupCopy = { botId, msg, client, binding, seat, expires: this.env.now() + FOLLOWUP_TTL,
+      timer: unrefTimer(setTimeout(() => this.forget(copy), FOLLOWUP_TTL)) }
+    if (!this.validCopy(copy)) return this.forget(copy)
+    if (this.copies.size >= MAX_FOLLOWUPS) this.forget(this.copies.values().next().value!)
+    this.copies.add(copy)
+  }
+
+  private async replayFollowups(previous: TopicSeat, next: TopicSeat) {
+    // Session object identity ties each copy to one particular tenure, even
+    // when the same bot later returns to this thread via an explicit mention.
+    const pending = [...this.copies].filter(copy => copy.seat === previous)
+    await Promise.all(pending.map(async copy => {
+      if (copy.binding !== next.binding || !this.validCopy(copy)) return this.forget(copy)
+      // The deadline applies to the handoff, not to the ensuing permission probe.
+      // Keep the copy cancellable until admission has committed.
+      clearTimeout(copy.timer)
+      copy.expires = Infinity
+      copy.seat = next
+      try {
+        const result = await this.acceptIncomingMessage(copy.botId, copy.msg, copy)
+        this.forget(copy)
+        await result.completion
+      } catch {
+        this.forget(copy)
+        this.env.log('Topic follow-up replay failed')
+      }
+    }))
+  }
+
+  async acceptIncomingMessage(botId: string, msg: FeishuIncomingMessage, replay?: FollowupCopy): Promise<{ completion: Promise<IncomingResult> }> {
     await this.env.store.load()
     await this.reliable.ledger.load()
     const currentNow = this.env.now(), bot = this.env.store.getBot(botId)
     const done = (result: IncomingResult) => ({ completion: Promise.resolve(result) })
     if (!bot) return done({ handled: false, reason: 'bot_not_found' })
+    const replayValid = () => !replay || (this.copies.has(replay) && this.validCopy(replay) && this.reliable.ledger.currentSeat(msg, bot) === replay.seat)
+    if (!replayValid()) return done({ handled: false, reason: 'expired_followup' })
 
     const { defaultRoute, routes } = resolveBotRoutes(bot)
     const allowedChatIds = parseAllowedChatIds(bot.allowedChatIds)
@@ -285,9 +359,14 @@ export class RequestEngine {
       }
     }
 
-    const gate = await this.env.serializeGuard(botId, async () => {
+    const ledger = this.reliable.ledger
+    const groupSession = msg.chatType === 'group' ? ledger.session(bot, msg.chatId) : undefined
+    const session = msg.senderType === 'user' && !msg.inferredSender &&
+      msg.senderOpenId && ownerStateBeforeGate.ownerOpenId === msg.senderOpenId ? groupSession : undefined
+    const admit = (followup?: typeof defaultRoute) => this.env.serializeGuard(botId, async () => {
       const ownerState = this.env.store.peekOwnerState(botId)
       let decision = evaluateIncomingMessage(msg, {
+        topicFollowupRoute: followup && ledger.currentRoute(msg, bot) === followup.name ? followup : undefined,
         ownerState, allowedChatIds, defaultRoute, routes, botOpenId: conn.botOpenId,
         enableMemberAccess: bot.enableMemberAccess, groupAccess: bot.groupAccess, memberRejectionText: bot.memberRejectionText,
         allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention, appId: bot.appId, now: currentNow
@@ -295,11 +374,44 @@ export class RequestEngine {
       if (decision.action === 'ignore' || this.env.store.hasMessageId(botId, msg.messageId) || this.env.store.hasRequestForMessage(botId, msg.messageId)) {
         return { decision, ownerState, claimed: false }
       }
-      if (!(await this.env.store.claimMessageId(botId, msg.messageId, currentNow))) return { decision, ownerState, claimed: false }
-
       if (decision.action === 'dispatch' && decision.identity && decision.identity.role !== 'owner' && !this.memberRateLimiter.allows(botId, msg.senderOpenId, currentNow)) {
         decision = { action: 'reply_only', reason: 'member_rate_limited', replyText: '请求太频繁，请稍后再试（每分钟最多 5 次）。' }
       }
+
+      if (session && (decision.action === 'dispatch' || decision.action === 'local_command')) decision.replyInThreadPreferred = true
+      const accepted = decision.action === 'dispatch' ? this.buildRequestRecord(msg, decision, bot, ownerState, currentNow) : undefined
+      if (accepted && session) {
+        accepted.record.topicSession = session
+        if (!msg.threadId) accepted.record.rootId = msg.messageId
+      }
+      const emptyMention = session && msg.threadId && decision.action === 'reply_only' && decision.reason === 'empty_prompt'
+      const mention = emptyMention ? { ...this.buildRequestRecord(msg, { action: 'dispatch', targetBot: defaultRoute.name,
+        webhookUrl: defaultRoute.webhookUrl, promptText: '', replyInThreadPreferred: true }, bot, ownerState, currentNow).record,
+        topicSession: session } : session && msg.threadId && !followup ? accepted?.record : undefined
+
+      const persist = async () => {
+        try {
+          if (!await this.env.store.claimMessageId(botId, msg.messageId, currentNow)) return false
+          if (accepted) {
+            this.preparingRequestIds.add(accepted.record.requestId)
+            await this.env.store.saveRequest(accepted.record)
+          }
+          return true
+        } catch (err) {
+          if (accepted) this.preparingRequestIds.delete(accepted.record.requestId)
+          await this.env.store.releaseMessageId(botId, msg.messageId).catch(() => undefined)
+          throw err
+        }
+      }
+      const claimed = groupSession && (session || accepted)
+        ? await this.topics.claim(bot, msg, () => {
+          const current = this.env.store.getBot(botId)
+          const active = current && ledger.session(current, msg.chatId)
+          return replayValid() && !!current && active?.epoch === groupSession.epoch && active.binding === groupSession.binding &&
+            this.env.getClient(botId) === client && (!followup || ledger.currentRoute(msg, current) === followup.name)
+        }, persist, mention, accepted?.record.relayBinding)
+        : await persist()
+      if (!claimed) return { decision, ownerState, claimed: false }
 
       if (decision.action === 'reply_only' && decision.reason.startsWith('member_') && !this.memberNoticeThrottle.consume(botId, msg.senderOpenId, currentNow, decision.reason)) {
         decision = { action: 'reply_only', reason: 'member_notice_throttled', replyText: '' }
@@ -318,17 +430,8 @@ export class RequestEngine {
         await this.env.store.saveMemberRejection({ botId, appId: bot.appId, chatId: msg.chatId, openId: msg.senderOpenId, label, messageId: msg.messageId, at: currentNow, reason: decision.reason }).catch((err) => this.env.log(`member rejection history failed: ${errText(err)}`))
       }
 
-      if (decision.action === 'dispatch') {
-        const accepted = this.buildRequestRecord(msg, decision, bot, ownerState, currentNow)
-        this.preparingRequestIds.add(accepted.record.requestId)
-        try {
-          await this.env.store.saveRequest(accepted.record)
-          if (decision.identity && decision.identity.role !== 'owner') this.memberRateLimiter.consume(botId, msg.senderOpenId, currentNow)
-        } catch (err) {
-          this.preparingRequestIds.delete(accepted.record.requestId)
-          await this.env.store.releaseMessageId(botId, msg.messageId).catch(() => undefined)
-          throw err
-        }
+      if (decision.action === 'dispatch' && accepted) {
+        if (decision.identity && decision.identity.role !== 'owner') this.memberRateLimiter.consume(botId, msg.senderOpenId, currentNow)
         this.scheduleTimeout(accepted.record.requestId, CONTEXT_LIMITS.timeoutMs + accepted.timeoutMs)
         if (msg.senderUnionId && !ownerState.ownerUnionId && msg.senderOpenId === ownerState.ownerOpenId) {
           await this.env.store.saveOwnerState(botId, { ...ownerState, ownerUnionId: msg.senderUnionId }).catch(() => undefined)
@@ -343,6 +446,18 @@ export class RequestEngine {
       return { decision, ownerState, claimed: true }
     })
 
+    // An old handler may still be probing. A handoff replay must not wait
+    // for that probe. Both paths share the same atomic claim in the ledger.
+    const followup = async () => {
+      if (!session || !client) return admit()
+      const seat = ledger.currentSeat(msg, bot)
+      if (seat && seat.binding !== session.binding && !replay) this.remember(botId, msg, client, session.binding, seat)
+      const route = seat?.binding === session.binding && seat.targetBot
+      return admit(route && await this.topics.readable(bot, msg, client) ? routes.find(r => r.name === route) : undefined)
+    }
+    const gate = session && msg.threadId && !msg.mentions.length && client
+      ? replay ? await followup() : await this.withFollowupLock(JSON.stringify([session.epoch, msg.threadId, msg.createTimeMs]), followup)
+      : await admit()
     const { decision, ownerState } = gate
     if (decision.action === 'ignore') return done({ handled: false, reason: decision.reason })
     if (!gate.claimed) return done({ handled: false, reason: 'duplicate_message' })
@@ -361,7 +476,7 @@ export class RequestEngine {
           } else if (!memberDenied && decision.action === 'reply_only' && msg.chatType === 'group' && bot.groupReplyMode === 'owner-dm') {
             this.env.log(`owner-dm mode: suppressed group reply (${decision.reason})`)
           } else if (client) {
-            await client.replyText({ messageId: msg.messageId, text: decision.replyText, replyInThread: false, uuid })
+            await client.replyText({ messageId: msg.messageId, text: decision.replyText, replyInThread: !!session, ...(session ? { strictThread: true } : {}), uuid })
           }
           if (decision.action === 'pair_success') {
             this.env.onNotify?.(`Feishu Bots (${bot.name}) 已完成 Owner 认主`, `已绑定 Owner: ${maskFeishuId(msg.senderOpenId) ?? 'Owner'}`)
@@ -382,6 +497,7 @@ export class RequestEngine {
     await this.env.store.upsertBinding({
       conversationKey: conv.conversationKey, botId: bot.id, appId: bot.appId, tenantAppScope: conv.tenantAppScope,
       chatId: msg.chatId, chatType: msg.chatType, threadOrRootId: conv.threadOrRootId, targetBot: record.targetBot,
+      ...(record.topicSession ? { topicSession: true } : {}),
       lastRequestId: record.requestId, lastMessageId: msg.messageId, createdAt: existingBinding?.createdAt ?? currentNow, updatedAt: currentNow
     }).catch((err) => this.env.log(`binding update failed for ${record.requestId}: ${errText(err)}`))
     this.env.emitSnapshot()
@@ -398,7 +514,7 @@ export class RequestEngine {
 
   private buildRequestRecord(
     msg: FeishuIncomingMessage, decision: DispatchDecision, bot: BotProfile, ownerState: OwnerPairingState, currentNow: number
-  ) {
+  ): { conv: ReturnType<typeof buildConversationKey>; timeoutMs: number; record: BridgeRequestRecord } {
     const timeoutMs = this.reliable.timeout(bot.id)
     const conv = buildConversationKey({
       domain: bot.domain, botId: bot.id, appId: bot.appId, targetBot: decision.targetBot,
@@ -481,16 +597,28 @@ export class RequestEngine {
               rxPromise.then((rxId) => rxId ? this.env.store.updateRequest(requestId, (cur) => (cur.reactionId ? cur : { ...cur, reactionId: rxId })).catch(() => undefined) : undefined)
                 .finally(() => { if (this.pendingReactions.get(requestId) === rxPromise) this.pendingReactions.delete(requestId) })
             )
-            const reply = await client.replyCard({ messageId: msg.messageId, card, replyInThread: decision.replyInThreadPreferred, uuid: requestId })
+            const reply = await client.replyCard({ messageId: msg.messageId, card, replyInThread: decision.replyInThreadPreferred, ...(record.topicSession ? { strictThread: true } : {}), uuid: requestId })
+            const threadId = record.topicSession && !msg.threadId && reply.repliedInThread && !reply.threadId && reply.messageId
+              ? await this.topics.resolveThread(client, msg.chatId, reply.messageId, AbortSignal.timeout(2000)).catch(() => undefined)
+              : reply.threadId
             await this.env.store.updateRequest(requestId, (cur) => ({
               ...cur, progressMessageId: reply.messageId || cur.progressMessageId,
-              threadId: reply.threadId ?? cur.threadId, repliedInThread: reply.repliedInThread, updatedAt: this.env.now()
+              threadId: cur.topicSession ? cur.threadId ?? threadId : threadId ?? cur.threadId, repliedInThread: reply.repliedInThread, updatedAt: this.env.now()
             }))
           }
         } catch (err) { this.env.log(`initial card failed for ${requestId}: ${errText(err)}`) }
       })
 
-      const context = await buildMessageContext({ client, msg, ownerOpenId: this.env.store.peekOwnerState(bot.id).ownerOpenId, roster: rosterLabels(bot, msg.chatId), log: this.env.log })
+      if (record.topicSession) {
+        const updated = this.env.store.getRequest(requestId) ?? record
+        if (!msg.threadId && updated.repliedInThread !== false) {
+          await this.reliable.ledger.takeOver(updated, msg.createTimeMs).catch(() => this.env.log('Topic handler update failed'))
+        }
+        if (msg.mentions.length && updated.repliedInThread !== false) await this.topics.readable(bot, updated, client)
+        await this.env.store.bindTopic(updated).catch(() => this.env.log('Topic binding update failed'))
+      }
+      const context = await buildMessageContext({ client, msg, verifyTopicQuote: !!record.topicSession && !!msg.threadId,
+        ownerOpenId: this.env.store.peekOwnerState(bot.id).ownerOpenId, roster: rosterLabels(bot, msg.chatId), log: this.env.log })
       const prepared = preparePromptWithContext({
         promptText: decision.promptText,
         ctx: context,
@@ -533,25 +661,32 @@ export class RequestEngine {
 
     const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
     const useFastRoute = Boolean(
-      fastUrl && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && !hasAttachments && isLightweightTextMessage(msg, decision.promptText)))
+      !record.topicSession && fastUrl && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && !hasAttachments && isLightweightTextMessage(msg, decision.promptText)))
     )
     const latest = this.env.store.getRequest(requestId) ?? record
-    if (latest.relayBinding) await this.reliable.ledger.observe(latest, bot)
+    if (latest.topicSession) {
+      const current = this.env.store.getBot(bot.id)
+      if (!current || !this.reliable.ledger.sessionAuthorized(latest, current) || this.env.getClient(bot.id) !== client) {
+        await this.transitionTerminal(requestId, 'failed', () => ({ errorMessage: '话题授权已失效' }))
+        return { handled: true, reason: 'topic_forbidden', requestId }
+      }
+    }
+    if (latest.relayBinding && !latest.topicSession) await this.reliable.ledger.observe(latest, bot)
     const withRelay = attachGroupRelayPromptContext({
       record: latest,
       sourceBot: bot,
       sourceOwnerState: this.env.store.peekOwnerState(bot.id),
-      promptBody: promptForBot,
+      promptBody: topicPrompt(latest, promptForBot),
       settings: this.env.getSettings(),
       env: this.relayLookupEnv()
     })
     const dispatchRes = await this.env.dispatcher.dispatch({
       target_bot: targetBot, chat_type: msg.chatType, sender_name: displaySenderName(record.senderName),
       ...memberPayload(decision.identity),
-      thread_id: msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
+      thread_id: latest.topicSession ? latest.threadId : msg.threadId, message_id: msg.messageId, received_at: new Date(currentNow).toISOString(),
       ...(withRelay.relay ? { relay: withRelay.relay } : {}),
       conversation_key: record.conversationKey, request_id: requestId, text: decision.identity ? `${senderHeader(decision.identity)}\n${withRelay.text}` : withRelay.text
-    }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl })
+    }, { webhookUrl: useFastRoute ? fastUrl : decision.webhookUrl, ...(msg.chatType === 'group' && this.reliable.ledger.session(bot, msg.chatId) ? { retryRejectedOnly: true } : {}) })
 
     if (!dispatchRes.accepted) {
       return this.withRequestLock(requestId, async (): Promise<IncomingResult> => {
@@ -742,6 +877,7 @@ export class RequestEngine {
         status: 'received',
         progressHistory: [],
         rootRequestId,
+        ...(sourceRecord.topicSession ? { topicSession: this.reliable.ledger.relaySession(sourceRecord, targetBot) } : {}),
         relayParentRequestId: sourceRecord.requestId,
         relayDepth: nextDepth,
         relayMaxRounds: maxRounds,
@@ -786,6 +922,7 @@ export class RequestEngine {
           chatType: 'group',
           threadOrRootId: conv.threadOrRootId,
           targetBot: targetRouteName,
+          ...(relayRecord.topicSession ? { topicSession: true } : {}),
           lastRequestId: relayRecord.requestId,
           lastMessageId: anchorMessageId,
           createdAt: existingBinding?.createdAt ?? currentNow,
@@ -856,7 +993,7 @@ export class RequestEngine {
       try {
         sentReply = await postNewCard(
           targetClient,
-          { chatId: relayRecord.chatId, anchorMessageId, replyInThread: Boolean(sourceRecord.threadId) },
+          { chatId: relayRecord.chatId, anchorMessageId, replyInThread: topicReply(sourceRecord), strictThread: !!relayRecord.topicSession },
           initialCard,
           relayRecord.requestId,
           this.env.log
@@ -875,8 +1012,8 @@ export class RequestEngine {
         await this.env.store.updateRequest(relayRecord.requestId, (cur) => ({
           ...cur,
           progressMessageId: sentReply.messageId,
-          threadId: sentReply.threadId ?? cur.threadId,
-          repliedInThread: sentReply.repliedInThread,
+          threadId: cur.topicSession ? cur.threadId ?? sentReply.threadId : sentReply.threadId ?? cur.threadId,
+          repliedInThread: cur.topicSession && sourceRecord.repliedInThread === false ? false : sentReply.repliedInThread,
           updatedAt: this.env.now()
         }))
       })
@@ -888,11 +1025,17 @@ export class RequestEngine {
         previousRequestId: sourceRecord.requestId,
         handoffTask: targetBot.enableMemberAccess && input.handoffPrompt ? neutralizeMemberText(input.handoffPrompt) : input.handoffPrompt
       })
+      const updated = this.env.store.getRequest(relayRecord.requestId) ?? relayRecord
+      if (updated.topicSession) {
+        await this.env.store.bindTopic(updated)
+        if (updated.repliedInThread !== false) await this.topics.readable(targetBot, updated, targetClient)
+        if (this.isSettled(updated.requestId)) return { ok: false, code: 'already_settled', ...meta }
+      }
       const withRelay = attachGroupRelayPromptContext({
-        record: relayRecord,
+        record: updated,
         sourceBot: targetBot,
         sourceOwnerState: targetOwnerState,
-        promptBody,
+        promptBody: topicPrompt(updated, promptBody),
         settings: this.env.getSettings(),
         env: this.relayLookupEnv()
       })
@@ -903,7 +1046,7 @@ export class RequestEngine {
           chat_type: 'group',
           sender_name: displaySenderName(relayRecord.senderName),
           ...memberPayload(relayRecord.senderRole ? { role: relayRecord.senderRole, label: relayRecord.senderLabel! } : undefined),
-          thread_id: sentReply.threadId ?? relayRecord.threadId,
+          thread_id: updated.threadId,
           message_id: anchorMessageId,
           received_at: new Date(currentNow).toISOString(),
           ...(withRelay.relay ? { relay: withRelay.relay } : {}),
@@ -911,7 +1054,7 @@ export class RequestEngine {
           request_id: relayRecord.requestId,
           text: relayRecord.senderRole ? `${senderHeader({ role: relayRecord.senderRole, label: relayRecord.senderLabel! })}\n${withRelay.text}` : withRelay.text
         },
-        { webhookUrl: targetWebhookUrl }
+        { webhookUrl: targetWebhookUrl, ...(updated.topicSession ? { retryRejectedOnly: true } : {}) }
       )
 
       if (!dispatchRes.accepted) {
@@ -942,6 +1085,9 @@ export class RequestEngine {
         this.env.emitSnapshot()
       }
 
+      if (updated.topicSession) {
+        await this.reliable.ledger.takeOver(updated).catch(() => this.env.log('Relay handler update skipped'))
+      }
       this.env.log(
         `group relay dispatched: ${sourceBot.name} (${sourceRecord.requestId}) -> ${targetBot.name} (${relayRecord.requestId}) ` +
           `[depth=${nextDepth}/${maxRounds}, root=${rootRequestId}, chain=${nextChain.join(' -> ')}]`
@@ -1013,7 +1159,15 @@ export class RequestEngine {
     await this.env.store.load()
     const req = this.env.store.peekRequest(input.requestId)
     // Relay sources persist their full reply, which the next bot lazily fetches (see buildRelayHandoffPrompt).
-    const context = this.lazyContexts.get(input.requestId) ?? (req ? this.relayAnswerContext(req) : undefined)
+    let context = this.lazyContexts.get(input.requestId) ?? (req ? this.relayAnswerContext(req) : undefined)
+    if (req?.topicSession && !req.outcome && req.kind !== 'notify') {
+      await this.reliable.ledger.load()
+      const auth = authorizeRecordDelivery(this.deliveryEnv(), req)
+      if (!auth.ok || !this.reliable.ledger.sessionAuthorized(req, auth.bot)) return { ok: false, code: 'forbidden' }
+      const history = await this.topics.history(req, auth.bot)
+      if (history === null) return { ok: false, code: 'unavailable', message: '话题历史暂时不可用，请重试 ctx' }
+      if (history) context = [context, history].filter(Boolean).join('\n')
+    }
     if (!req || req.kind === 'notify' || !context) {
       return { ok: false, code: 'not_found', error: 'context_not_found', message: `No lazy context found for request_id: ${input.requestId}` }
     }
@@ -1058,6 +1212,7 @@ export class RequestEngine {
       if (r.botId !== botId || r.kind === 'notify' || r.outcome || r.status === 'posted') return false
       if (r.chatId !== msg.chatId) return false
       if (msg.chatType === 'p2p') return true
+      if (r.topicSession && r.repliedInThread !== false && !r.threadId && msg.threadId) return !!msg.rootId && r.rootId === msg.rootId
       return msg.threadId ? r.threadId === msg.threadId : !r.threadId
     })
   }
@@ -1176,7 +1331,7 @@ export class RequestEngine {
         this.env.log(`owner-dm mode: suppressed group local command reply (${cmd})`)
       }
     } else if (client) {
-      await client.replyCard({ messageId: msg.messageId, card, replyInThread: decision.replyInThreadPreferred, uuid })
+      await client.replyCard({ messageId: msg.messageId, card, replyInThread: decision.replyInThreadPreferred, strictThread: msg.chatType === 'group' && !!this.reliable.ledger.session(bot, msg.chatId), uuid })
     }
     return { handled: true, reason: `local_${cmd}` }
   }

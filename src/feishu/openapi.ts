@@ -10,7 +10,7 @@ import {
   type AttachmentRef,
   type CoalescedEntry
 } from './attachments'
-import { retryOutboundRequest } from './outbound-policy'
+import { retryOutboundRequest, threadUnsupported } from './outbound-policy'
 import {
   BOT_INFO_TIMEOUT_MS,
   FEISHU_HTTP_TIMEOUT_MS,
@@ -179,7 +179,7 @@ export class FeishuOpenApiClient {
     catch (err) { this.log(`deleteReaction warning: ${errText(err)}`) }
   }
 
-  private async sendReplyInternal(p: { messageId: string; msgType: 'interactive' | 'text'; content: string; replyInThread: boolean; uuid?: string }): Promise<FeishuReplyResult> {
+  private async sendReplyInternal(p: { messageId: string; msgType: 'interactive' | 'text'; content: string; replyInThread: boolean; strictThread?: boolean; uuid?: string }): Promise<FeishuReplyResult> {
     const endpoint = `/open-apis/im/v1/messages/${encodeURIComponent(p.messageId)}/reply`
     const attempt = async (inThread: boolean, uuid?: string): Promise<FeishuReplyResult> => {
       const data = await this.apiRequest<{ message_id?: string; thread_id?: string }>('POST', endpoint, {
@@ -191,20 +191,21 @@ export class FeishuOpenApiClient {
     if (!p.replyInThread) return attempt(false, p.uuid)
     try { return await attempt(true, p.uuid) }
     catch (err) {
+      if (p.strictThread && !threadUnsupported(err)) throw err
       this.log(`reply_in_thread rejected, falling back to quoted reply: ${errText(err)}`)
       return attempt(false, fallbackReplyUuid(p.uuid))
     }
   }
 
-  replyCard = (p: { messageId: string; card: Record<string, unknown>; replyInThread: boolean; uuid?: string }) =>
-    this.sendReplyInternal({ messageId: p.messageId, msgType: 'interactive', content: JSON.stringify(p.card), replyInThread: p.replyInThread, uuid: p.uuid })
+  replyCard = (p: { messageId: string; card: Record<string, unknown>; replyInThread: boolean; strictThread?: boolean; uuid?: string }) =>
+    this.sendReplyInternal({ messageId: p.messageId, msgType: 'interactive', content: JSON.stringify(p.card), replyInThread: p.replyInThread, strictThread: p.strictThread, uuid: p.uuid })
 
   async patchCard(messageId: string, card: Record<string, unknown>, check?: () => void, mode?: 'active'): Promise<void> {
     await this.apiRequest('PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, { content: JSON.stringify(card) }, undefined, check, mode)
   }
 
-  replyText = (p: { messageId: string; text: string; replyInThread: boolean; uuid?: string }) =>
-    this.sendReplyInternal({ messageId: p.messageId, msgType: 'text', content: JSON.stringify({ text: p.text }), replyInThread: p.replyInThread, uuid: p.uuid })
+  replyText = (p: { messageId: string; text: string; replyInThread: boolean; strictThread?: boolean; uuid?: string }) =>
+    this.sendReplyInternal({ messageId: p.messageId, msgType: 'text', content: JSON.stringify({ text: p.text }), replyInThread: p.replyInThread, strictThread: p.strictThread, uuid: p.uuid })
 
   async sendCard(p: { target: FeishuReceiveTarget; card: Record<string, unknown>; uuid?: string }, check?: () => void): Promise<{ messageId: string }> {
     const data = await this.apiRequest<{ message_id?: string }>(
@@ -215,11 +216,13 @@ export class FeishuOpenApiClient {
     return { messageId: data.message_id }
   }
 
-  async getMessage(messageId: string, signal?: AbortSignal): Promise<FeishuMessageItem[]> {
+  async getMessage(messageId: string, signal?: AbortSignal, cardContent?: 'user_card_content'): Promise<FeishuMessageItem[]> {
     signal?.throwIfAborted()
-    return coalesceWithSignal(this.messageInFlight, messageId, signal, async (upstreamSignal) => {
+    const path = `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}` +
+      (cardContent ? '?card_msg_content_type=' + cardContent : '')
+    return coalesceWithSignal(this.messageInFlight, path, signal, async (upstreamSignal) => {
       const data = await this.apiRequest<{ items?: unknown }>(
-        'GET', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, undefined, upstreamSignal
+        'GET', path, undefined, upstreamSignal
       )
       return parseRawMessageItems(data.items)
     })
@@ -232,9 +235,10 @@ export class FeishuOpenApiClient {
     return data.name
   }
 
-  async recentMessages(containerId: string, thread: boolean, limit: number, signal: AbortSignal): Promise<FeishuMessageItem[]> {
+  async recentMessages(containerId: string, thread: boolean, limit: number, signal: AbortSignal, order?: 'asc', cardContent?: 'user_card_content'): Promise<FeishuMessageItem[]> {
     const query = new URLSearchParams({ container_id_type: thread ? 'thread' : 'chat', container_id: containerId,
-      sort_type: 'ByCreateTimeDesc', page_size: String(limit) })
+      sort_type: order === 'asc' ? 'ByCreateTimeAsc' : 'ByCreateTimeDesc', page_size: String(limit) })
+    if (cardContent) query.set('card_msg_content_type', cardContent)
     const data = await this.apiRequest<{ items?: unknown }>('GET', `/open-apis/im/v1/messages?${query}`, undefined, signal)
     if (!Array.isArray(data.items)) throw new Error('Missing history')
     const items = parseRawMessageItems(data.items)

@@ -68,6 +68,7 @@ export const toStrictJson = <T>(value: T): JsonValue => JSON.parse(JSON.stringif
 const cloneBinding = (b: ConversationBinding): ConversationBinding => ({ ...b })
 const cloneRequest = (r: BridgeRequestRecord): BridgeRequestRecord => ({
   ...r,
+  ...(r.topicSession ? { topicSession: { ...r.topicSession } } : {}),
   ...(r.ownerDm ? { ownerDm: { ...r.ownerDm } } : {}),
   ...(r.relayPath ? { relayPath: [...r.relayPath] } : {}),
   ...(r.relayChain ? { relayChain: [...r.relayChain] } : {}),
@@ -1071,6 +1072,18 @@ export class BridgeStore {
       this.applyBindingInMemory(cloneBinding(binding))
       this.scheduleFlush()
       return cloneBinding(binding)
+    })
+  }
+
+  async bindTopic(row: BridgeRequestRecord): Promise<void> {
+    if (!row.topicSession) return
+    await this.enqueue(async () => {
+      const binding = this.bindingsMap.get(row.conversationKey)
+      if (binding?.lastRequestId !== row.requestId) return
+      const anchor = row.rootId || row.messageId
+      const threadOrRootId = row.repliedInThread === false ? 'root:' + anchor : 'thread:' + (row.threadId || anchor)
+      this.applyBindingInMemory({ ...binding, threadOrRootId })
+      this.scheduleFlush()
     })
   }
 

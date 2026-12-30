@@ -6,6 +6,11 @@ function definitiveFailure(error: unknown): FeishuFailure | undefined {
   return failure.feishuStatus !== undefined && failure.feishuStatus >= 200 && failure.feishuStatus < 500 ? failure : undefined
 }
 
+export function threadUnsupported(error: unknown): boolean {
+  const failure = definitiveFailure(error)
+  return failure?.feishuCode === 230071 && failure.feishuStatus !== 408
+}
+
 export function canFallbackReply(error: unknown): boolean {
   const code = definitiveFailure(error)?.feishuCode
   return code === 230011 || code === 230019 || code === 230071

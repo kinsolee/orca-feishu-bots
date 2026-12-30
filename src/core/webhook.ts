@@ -39,7 +39,7 @@ export function buildCacheFriendlyPayload(payload: BotDispatchPayload): BotDispa
     text: payload.text
   }
 }
-export interface BotDispatchOptions { webhookUrl?: string; singleAttempt?: boolean }
+export interface BotDispatchOptions { webhookUrl?: string; singleAttempt?: boolean; retryRejectedOnly?: boolean }
 export interface BotDispatchResult { accepted: boolean; statusCode?: number; attempts?: number; error?: string }
 export interface BotDispatcher { dispatch(payload: BotDispatchPayload, options?: BotDispatchOptions): Promise<BotDispatchResult> }
 
@@ -137,7 +137,7 @@ export class OrcaWebhookDispatcher implements BotDispatcher {
       try {
         const res = await this.fetchImpl(webhookUrl, {
           method: 'POST',
-          ...(options?.singleAttempt ? { redirect: 'manual' as const } : {}),
+          ...(options?.singleAttempt || options?.retryRejectedOnly ? { redirect: 'manual' as const } : {}),
           headers: { 'Content-Type': 'application/json', 'X-Orca-Feishu-Request-Id': payload.request_id, 'X-Orca-Feishu-Attempt': String(attempt) },
           body: bodyJson, signal: controller.signal
         })
@@ -159,6 +159,7 @@ export class OrcaWebhookDispatcher implements BotDispatcher {
           return { accepted: false, statusCode: undefined, attempts: attempt, error: lastError }
         }
         lastError = `调用 Orca Webhook 失败: ${detail}`
+        if (options?.retryRejectedOnly) return { accepted: false, attempts: attempt, error: lastError }
         this.log(`webhook network error ${tag(attempt)}: ${detail}`)
       } finally { clearTimeout(timer) }
     }

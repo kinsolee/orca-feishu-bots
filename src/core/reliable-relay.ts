@@ -1,3 +1,5 @@
+import type { FeishuClient } from '../feishu/types'
+import { topicPrompt } from './topic-sessions'
 import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { CARD_TEXT_LIMITS, truncateRunes } from '../feishu/cards'
@@ -8,7 +10,7 @@ import { attachGroupRelayPromptContext, buildRelayHandoffPrompt, validateGroupRe
 import { buildConversationKey } from './guard'
 import { memberPayload, neutralizeMemberText, resolveMemberIdentity, senderHeader } from './member-access'
 import { digest } from './needs-you-items'
-import { MAX_PATCH_ROUNDS, RelayLedger, uncertain, type Entry, type Job, type DecisionRef } from './relay-ledger'
+import { MAX_PATCH_ROUNDS, RelayLedger, type TopicSeat, uncertain, type Entry, type Job, type DecisionRef } from './relay-ledger'
 import type { RequestEngineEnv } from './request-engine'
 import { alreadySettledOutcome, buildRecordCard } from './request-flow'
 import { resolveBotRoutes } from './routes'
@@ -16,7 +18,10 @@ import { displaySenderName } from './snapshot'
 import { createKeyedSerialQueue } from './utils'
 
 interface Hooks {
+  handoff(previous: TopicSeat, next: TopicSeat): Promise<void>
+  pruneFollowups(): void
   lookup(): RelayBotLookupEnv
+  probeTopic(bot: BotProfile, row: Row, client: FeishuClient): Promise<boolean>
   answer(source: Row, mode?: 'new' | 'delivered', relay?: RelayDelivery): Promise<CallbackOutcome>
   retire(id: string): Promise<void>
   dispatched(child: Row): Promise<void>
@@ -31,7 +36,7 @@ export class ReliableRelay {
   private readonly running = new Set<string>()
 
   constructor(private env: RequestEngineEnv, private hooks: Hooks) {
-    this.ledger = new RelayLedger(env.store, env.now)
+    this.ledger = new RelayLedger(env.store, env.now, hooks.handoff)
   }
 
   timeout(id: string) {
@@ -147,6 +152,7 @@ export class ReliableRelay {
   async change(input: RelayChange) {
     if ('retry' in input) await this.run(input.retry, input)
     else await this.ledger.configure(input)
+    if ('topicSessions' in input && !input.topicSessions) this.hooks.pruneFollowups()
     this.env.emitSnapshot()
   }
 
@@ -202,10 +208,10 @@ export class ReliableRelay {
     if (!e.job) return failure(code, message)
     if (!this.authorized(e.job!)) return this.stop(e, '原请求授权失效')
     const text = `<at user_id="${source.senderOpenId}">主人</at> ${message}`
-    const params = { messageId: source.rootId || source.messageId, replyInThread: true, uuid: 'stop-' + source.requestId }
+    const params = { messageId: source.rootId || source.messageId, replyInThread: !source.topicSession || source.repliedInThread !== false, uuid: 'stop-' + source.requestId }
     try {
-      if (client.replyMessage) await client.replyMessage({ ...params, msgType: 'text', content: JSON.stringify({ text }) })
-      else await client.replyText({ ...params, text })
+      if (client.replyMessage && !source.topicSession) await client.replyMessage({ ...params, msgType: 'text', content: JSON.stringify({ text }) })
+      else await client.replyText({ ...params, text, strictThread: !!source.topicSession })
     } catch { return failure('relay_unknown', '话题提醒待核对') }
     await this.ledger.move(e, 'done')
     return failure(e.job!.reason!, message)
@@ -220,7 +226,7 @@ export class ReliableRelay {
     const bot = store.getBot(source.botId), target = store.getBot(job.targetId)
     const child = store.peekRequest(job.childId)
     if (e.stage === 'accepted' || (e.stage === 'sending' && child && !child.relayCancelled && (child.outcome || child.status === 'dispatched'))) {
-      return this.finish(e)
+      return this.finish(e.stage === 'sending' && child?.topicSession ? await this.ledger.move(e, 'accepted') : e)
     }
     if (source.relayCancelled) return this.stop(e, '交接已取消')
     const posted = store.peekRequest(source.requestId)
@@ -389,6 +395,7 @@ export class ReliableRelay {
       conversationKey: conv.conversationKey, senderOpenId: owner.ownerOpenId!, senderName: displaySenderName(owner.ownerName || source.senderName),
       ...(identity ? { senderRole: identity.role, senderLabel: identity.label } : {}),
       rawText: job.task, promptText: job.task, targetBot: route.name, status: 'received', progressHistory: [],
+      ...(source.topicSession ? { topicSession: this.ledger.relaySession(source, target) } : {}),
       relayBinding: job.targetBinding, relayDepth: depth, relayMaxRounds: this.ledger.limit(bot, source.chatId),
       rootRequestId: job.decision ? job.childId : source.rootRequestId ?? source.requestId,
       relayChain: [...(job.decision ? [] : source.relayChain ?? [bot.name]), target.name],
@@ -405,6 +412,7 @@ export class ReliableRelay {
       relayToBotName: target.name, relayError: undefined }), { flush: true })
     await store.upsertBinding({ conversationKey: record.conversationKey, botId: target.id, appId: target.appId,
       tenantAppScope: conv.tenantAppScope, chatId: record.chatId, chatType: 'group', threadOrRootId: conv.threadOrRootId,
+      ...(record.topicSession ? { topicSession: true } : {}),
       targetBot: route.name, lastRequestId: job.childId, lastMessageId: anchor,
       createdAt: store.getBinding(conv.conversationKey)?.createdAt ?? now(), updatedAt: now() })
 
@@ -414,22 +422,27 @@ export class ReliableRelay {
       e = await this.ledger.move(e, 'posting')
       if (!this.authorized(job)) return this.stop(e, '交接授权失效')
       const card = buildRecordCard(record, target, { stage: 'received' })
-      const params = { messageId: anchor, replyInThread: true, uuid: record.requestId }
+      const params = { messageId: anchor, replyInThread: !record.topicSession || source.repliedInThread !== false, uuid: record.requestId }
       try {
-        const receipt = client.replyMessage
+        const receipt = client.replyMessage && !record.topicSession
           ? await client.replyMessage({ ...params, msgType: 'interactive', content: JSON.stringify(card) })
-          : await client.replyCard({ ...params, card })
+          : await client.replyCard({ ...params, card, strictThread: !!record.topicSession })
         if (!receipt.messageId) throw new Error('Missing receipt')
         e = await this.ledger.move(e, 'card', { job: { ...job, receipt } })
       } catch { return failure('relay_unknown', '进度卡待核对') }
     }
     const receipt = e.job!.receipt
     const updated = await store.updateRequest(record.requestId, r => ({ ...r, progressMessageId: receipt?.messageId,
-      repliedInThread: receipt?.repliedInThread ?? true, threadId: receipt?.threadId ?? r.threadId }), { flush: true })
+      repliedInThread: r.topicSession && source.repliedInThread === false ? false : receipt?.repliedInThread ?? true,
+      threadId: r.topicSession ? r.threadId ?? receipt?.threadId : receipt?.threadId ?? r.threadId }), { flush: true })
     if (!updated || updated.outcome) return this.stop(e, '请求已取消')
     await this.ledger.observe(updated, target)
+    if (updated.topicSession) {
+      await store.bindTopic(updated)
+      if (updated.repliedInThread !== false) await this.hooks.probeTopic(target, updated, client)
+    }
     const prompt = attachGroupRelayPromptContext({ record: updated, sourceBot: target, sourceOwnerState: owner,
-      promptBody: job.prompt, settings: this.env.getSettings(), env: this.hooks.lookup() })
+      promptBody: topicPrompt(updated, job.prompt), settings: this.env.getSettings(), env: this.hooks.lookup() })
     if (job.decision) {
       const blocked = await this.checkDecision(e, target.id, job.decision)
       if (blocked) return blocked
@@ -445,16 +458,30 @@ export class ReliableRelay {
       thread_id: updated.threadId, message_id: anchor, received_at: new Date(now()).toISOString(),
       ...(prompt.relay ? { relay: prompt.relay } : {}), conversation_key: updated.conversationKey, request_id: updated.requestId,
       text: identity ? senderHeader(identity) + '\n' + prompt.text : prompt.text
-    }, { webhookUrl: route.webhookUrl, singleAttempt: true }).catch(() => undefined)
+    }, { webhookUrl: route.webhookUrl, ...(updated.topicSession ? { retryRejectedOnly: true } : { singleAttempt: true }) }).catch(() => undefined)
     const current = store.peekRequest(job.childId)
+    const latest = this.ledger.get(e.id)
+    if (latest?.job?.source.relayCancelled) return this.stop(latest, '交接已取消')
     if (!result?.accepted && !current?.outcome && current?.status !== 'dispatched') {
-      if (result?.statusCode && [400, 401, 403, 404, 405, 410, 413, 415, 422].includes(result.statusCode)) {
+      if (result?.statusCode && ([400, 401, 403, 404, 405, 410, 413, 415, 422].includes(result.statusCode) ||
+          (updated.topicSession && [429, 503].includes(result.statusCode)))) {
         await this.ledger.move(e, 'retry', { charged: false })
         return failure('relay_rejected', '明确未受理，可在设置中重试')
       }
       return failure('relay_unknown', '派发待核对，请在设置中处理')
     }
-    return this.finish(await this.ledger.move(e, 'accepted'))
+    if (!updated.topicSession) return this.finish(await this.ledger.move(e, 'accepted'))
+    try {
+      e = await this.ledger.move(e, 'accepted')
+    } catch {
+      // The webhook already returned success (or the child called back).
+      // Keep that evidence so recovery can finish without another POST.
+      const pending = this.ledger.get(e.id)
+      if (pending?.job?.source.relayCancelled) return this.stop(pending, '交接已取消')
+      if (current && !current.outcome && current.status !== 'dispatched') await this.hooks.dispatched(current)
+      return failure('relay_unknown', '目标已受理，接手状态待恢复')
+    }
+    return this.finish(e)
   }
 
   private async checkDecision(e: Entry, botId: string, ref: DecisionRef) {
@@ -471,6 +498,7 @@ export class ReliableRelay {
     const child = this.env.store.getRequest(id)
     if (child && !child.outcome && child.status !== 'dispatched') await this.hooks.dispatched(child)
     await this.ledger.move(e, 'done')
+    await this.ledger.replayHandoff(e)
     return { ok: true, request_id: id, target_bot: child?.targetBot, relay_depth: child?.relayDepth,
       max_rounds: child?.relayMaxRounds, root_request_id: child?.rootRequestId, relay_chain: child?.relayChain }
   }

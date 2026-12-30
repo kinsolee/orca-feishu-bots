@@ -1293,12 +1293,15 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     assert.deepEqual(relayUpdates[0], { maxRounds: 2 })
     assert.equal(panel.valueOf({ label: '接力最大轮次' }), '2')
 
+    assert.equal(panel.valueOf({ label: '示例群 · 话题会话' }), false)
+    await panel.toggle({ label: '示例群 · 话题会话' })
     await panel.select({ label: '示例群' }, '12')
     await panel.select({ label: SAMPLE_BOT.name + ' · 回调时限' }, '7200')
     await panel.press({ role: 'button', text: '已核对未送达，重试此步' })
     await panel.press({ role: 'button', text: '已送达，继续' })
     await panel.press({ role: 'button', text: '放弃' })
     assert.deepEqual(changes, [
+      { group: 'group-key', topicSessions: true },
       { group: 'group-key', rounds: 12 },
       { bot: SAMPLE_BOT.id, seconds: 7200 },
       { retry: 'source', revision: 4, confirmed: true },

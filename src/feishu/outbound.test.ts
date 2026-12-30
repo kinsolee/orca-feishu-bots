@@ -139,3 +139,26 @@ describe('Outbound Feishu OpenAPI', () => {
     assert.equal(calls, 4)
   })
 })
+
+test('strict thread replies only fall back on explicit unsupported-topic rejection', async () => {
+  for (const [code, status] of [[230071, 400], [230019, 400], [230011, 400], [230071, 503], [230071, 408]]) {
+    const attempts: boolean[] = []
+    const client = new FeishuOpenApiClient({
+      appId: 'example', appSecret: 'test', domain: 'https://example.invalid',
+      fetchImpl: (async (url: RequestInfo | URL, init?: RequestInit) => {
+        if (String(url).includes('/tenant_access_token/')) return new Response(JSON.stringify({ code: 0, tenant_access_token: 'token', expire: 7200 }))
+        attempts.push(JSON.parse(String(init?.body)).reply_in_thread)
+        if (attempts.length === 1) return new Response(JSON.stringify({ code }), { status })
+        return new Response(JSON.stringify({ code: 0, data: { message_id: 'quote' } }))
+      }) as typeof fetch
+    })
+    const send = () => client.replyCard({ messageId: 'root', card: {}, replyInThread: true, strictThread: true })
+    if (code === 230071 && status === 400) {
+      assert.equal((await send()).repliedInThread, false)
+      assert.deepEqual(attempts, [true, false])
+    } else {
+      await assert.rejects(send)
+      assert.deepEqual(attempts, [true])
+    }
+  }
+})
