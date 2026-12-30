@@ -100,7 +100,7 @@ export class NeedsYou {
     if (this.env.store.listBots().some(other => other.id !== botId &&
       (other.appId === bot.appId || resolveBotRoutes(other).routes.some(r => r.name.toLowerCase() === target.toLowerCase())))) return
     const since = Math.max(bot.needsYouSince, pairedAt)
-    const scope = digest([botId, bot.appId, bot.domain, owner, chat, target, webhookUrl, pairedAt])
+    const scope = digest([botId, bot.appId, bot.domain, owner, chat, target, webhookUrl, pairedAt, ...(bot.groupWebhookUrl ? [bot.groupWebhookUrl] : [])])
     return { botId, appId: bot.appId, owner, chat, target, webhookUrl, scope, since, client }
   }
 

@@ -84,6 +84,7 @@ describe('Config backup export & import validation', () => {
       domain: LARK_OPEN_DOMAIN,
       targetBot: 'CoderBot',
       webhookUrl: 'https://hooks.orca.local/coder-token',
+      groupWebhookUrl: 'https://group.invalid/test-hook',
       fastWebhookUrl: 'https://hooks.orca.local/fast-token',
       botRoutes: 'ReviewBot=https://hooks.orca.local/review-token\nOpsBot=https://hooks.orca.local/ops-token',
       allowedChatIds: 'oc_grp_1\noc_grp_2',
@@ -130,7 +131,12 @@ describe('Config backup export & import validation', () => {
     assert.equal(exportedBot.groupAccess?.oc_grp_1.roster?.[0].label, '妈妈')
     assert.equal(exportedBot.groupAccess?.oc_grp_2.wake, 'all')
     assert.equal(exportedBot.memberRejectionText, '请联系管理员')
+    assert.equal(exportedBot.groupWebhookUrl, 'https://group.invalid/test-hook')
+    await manager.updateBot({ botId: bot.id, groupWebhookUrl: '' })
     const restored = await manager.importConfig(json)
+    assert.equal(store.getBot(bot.id)?.groupWebhookUrl, exportedBot.groupWebhookUrl)
+    assert.equal(restored.snapshot.bots[0].groupWebhookUrlPreview, 'https://group.invalid/…')
+    assert.ok(!JSON.stringify(restored.snapshot).includes('test-hook'))
     assert.equal(restored.snapshot.bots[0].groupAccess?.oc_grp_1.roster?.[0].role, 'decider')
     assert.equal(restored.snapshot.bots[0].enableMemberAccess, true)
     assert.equal(restored.snapshot.bots[0].enableAttachments, true)
@@ -299,9 +305,13 @@ describe('Config backup export & import validation', () => {
       () => parseAndValidateConfigBackup(wrap({ bots: [{ ...validBot, fastWebhookUrl: 'ftp://bad.local/fast' }] })),
       /fastWebhookUrl协议无效/
     )
+    for (const groupWebhookUrl of ['ftp://bad.invalid/group', 'https://group.invalid/a\nb']) {
+      assert.throws(() => parseAndValidateConfigBackup(wrap({ bots: [{ ...validBot, groupWebhookUrl }] })), /groupWebhookUrl/)
+    }
     // Legacy v1 backups without sessionMode/fastWebhookUrl default safely to sessionMode='chat'.
     const legacyDefault = parseAndValidateConfigBackup(wrap({ bots: [validBot] }))
     assert.equal(legacyDefault.bots[0].sessionMode, 'chat')
+    assert.equal(legacyDefault.bots[0].groupWebhookUrl, undefined)
     assert.equal(legacyDefault.bots[0].fastWebhookUrl, undefined)
     assert.throws(
       () => parseAndValidateConfigBackup(wrap({ bots: [{ ...validBot, allowedGroups: ['bad group id'] }] })),
@@ -474,6 +484,7 @@ describe('PanelDraftStore memory vs storage secret boundary', () => {
         targetBot: 'Bot1',
         webhookUrl: '',
         clearWebhook: false,
+        groupWebhookUrl: 'https://group.invalid/draft',
         botRoutes: 'Sub=https://hooks.orca.local/sub',
         clearBotRoutes: false,
         allowedChatIds: 'oc_grp_1',
@@ -514,6 +525,7 @@ describe('PanelDraftStore memory vs storage secret boundary', () => {
     const reloaded = restartedStore.get()
     assert.equal(reloaded?.addDraft?.name, 'DraftBot')
     assert.equal(reloaded?.addDraft?.appSecret, '')
+    assert.equal(reloaded?.editDraft?.groupWebhookUrl, 'https://group.invalid/draft')
     assert.equal(reloaded?.editDraft?.allowedChatIds, 'oc_grp_1')
     assert.equal(reloaded?.editDraft?.enableOutboundMessages, true)
     assert.deepEqual(reloaded?.editDraft?.allowedFileRoots, ['/Volumes/cases'])

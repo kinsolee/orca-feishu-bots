@@ -72,6 +72,7 @@ export interface BotCoreFields {
   domain: string
   targetBot: string
   webhookUrl: string
+  groupWebhookUrl?: string
   fastWebhookUrl?: string
   botRoutes: string
   allowedChatIds: string
@@ -438,13 +439,15 @@ export interface BotStats {
 
 /** Public, redacted view of a BotProfile sent to the panel. */
 export interface BotProfileSnapshot
-  extends Omit<BotCoreFields, 'webhookUrl' | 'fastWebhookUrl' | 'botRoutes' | 'allowedChatIds'> {
+  extends Omit<BotCoreFields, 'webhookUrl' | 'fastWebhookUrl' | 'groupWebhookUrl' | 'botRoutes' | 'allowedChatIds'> {
   id: string
   activeRef?: string
   hasAppSecret: boolean
   webhookConfigured: boolean
   webhookUrlPreview: string
+  groupWebhookConfigured?: boolean
   fastWebhookConfigured?: boolean
+  groupWebhookUrlPreview?: string
   fastWebhookUrlPreview?: string
   routes: BotRouteSummary[]
   allowedChatIds: string[]
@@ -652,6 +655,7 @@ export interface EditBotDraft extends BotCoreFields {
   appSecret: string
   targetBotCustom?: boolean
   clearWebhook: boolean
+  clearGroupWebhook?: boolean
   clearFastWebhook?: boolean
   clearBotRoutes: boolean
 }

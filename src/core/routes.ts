@@ -1,5 +1,5 @@
 // Multi-bot route parsing, known webhook lookup, and webhook URL masking. Pure module (no Node built-ins).
-import type { BotProfile, BotRouteEntry, BotRouteSummary, KnownWebhookBotInfo } from '../types'
+import type { BotProfile, BotRouteEntry, BotRouteSummary, FeishuChatType, KnownWebhookBotInfo } from '../types'
 import { isPlainObject } from './utils'
 
 /** Valid Orca Bot name: non-empty, no leading `#`, no `=` or control/newline chars (spaces allowed). */
@@ -59,8 +59,9 @@ export function parseExtraBotRoutes(raw: string): Array<{ name: string; webhookU
 export function resolveBotRoutes(params: {
   targetBot: string
   webhookUrl: string
+  groupWebhookUrl?: string
   botRoutes: string
-}): { defaultRoute: BotRouteEntry; routes: BotRouteEntry[] } {
+}, chatType?: FeishuChatType): { defaultRoute: BotRouteEntry; routes: BotRouteEntry[] } {
   const defaultRoute: BotRouteEntry = {
     name: params.targetBot.trim() || 'MyBot',
     webhookUrl: params.webhookUrl.trim(),
@@ -73,7 +74,9 @@ export function resolveBotRoutes(params: {
     if (existing) existing.webhookUrl = extra.webhookUrl
     else byLower.set(key, { name: extra.name, webhookUrl: extra.webhookUrl, isDefault: false })
   }
-  return { defaultRoute, routes: Array.from(byLower.values()) }
+  // Keep explicit /name routes and saved URL reuse independent of the group default.
+  const groupUrl = chatType === 'group' && params.groupWebhookUrl?.trim()
+  return { defaultRoute: groupUrl ? { ...defaultRoute, webhookUrl: groupUrl } : defaultRoute, routes: Array.from(byLower.values()) }
 }
 
 export function summarizeBotRoutes(routes: readonly BotRouteEntry[]): BotRouteSummary[] {

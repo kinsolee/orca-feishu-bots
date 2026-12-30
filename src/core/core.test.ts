@@ -2094,6 +2094,29 @@ describe('Phase 3: lazy context loading, zero-token slash commands, and tiered f
     await manager.dispose()
   })
 
+  test('group webhook validates edits, reports status and falls back after clearing', async () => {
+    const client = new MockFeishuClient('bot')
+    const urls: (string | undefined)[] = []
+    const manager = new BotManager({ store: new BridgeStore(new MemoryStorage()), secrets: new MemorySecrets(),
+      dispatcher: { async dispatch(_, opts) { urls.push(opts?.webhookUrl); return { accepted: true } } },
+      getSettings: () => DEFAULT_GLOBAL_SETTINGS, clientFactory: () => client, now: () => 1_000_000 })
+    const bot = await manager.createBot({ name: 'Example', appId: 'example', appSecret: 'fixture',
+      targetBot: 'Main', webhookUrl: 'https://main.invalid/hook', allowedChatIds: 'oc_group' })
+    const { code } = await manager.createPairingCode(bot.id)
+    await manager.handleIncomingMessage(bot.id, makeMsg({ text: '/pair ' + code }))
+    const group = () => manager.handleIncomingMessage(bot.id, makeMsg({ chatType: 'group', chatId: 'oc_group',
+      text: '@mention task', mentions: [{ key: '@mention', openId: 'bot' }] }))
+    await assert.rejects(() => manager.updateBot({ botId: bot.id, groupWebhookUrl: 'ftp://invalid' }), /协议无效/)
+    await manager.updateBot({ botId: bot.id, groupWebhookUrl: ' https://group.invalid/hook ' })
+    await manager.handleIncomingMessage(bot.id, makeMsg({ text: '/status' }))
+    assert.ok(JSON.stringify(client.replies.at(-1)?.card).includes('群聊 Webhook**：已配置'))
+    await group()
+    await manager.updateBot({ botId: bot.id, groupWebhookUrl: '' })
+    assert.equal(manager.getSnapshot().bots[0].groupWebhookConfigured, false)
+    await group()
+    assert.deepEqual(urls, ['https://group.invalid/hook', bot.webhookUrl])
+  })
+
   test('routes bare merge_forward to optional fastWebhookUrl while keeping normal & explicit /BotName traffic on primary/secondary routes', async () => {
     const storage = new MemoryStorage()
     const secrets = new MemorySecrets()

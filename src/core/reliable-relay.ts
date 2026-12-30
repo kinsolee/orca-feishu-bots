@@ -381,7 +381,7 @@ export class ReliableRelay {
       if (e.stage !== 'retry' && !uncertain(e)) await this.ledger.move(e, 'retry', { charged: false })
       return failure('relay_target_offline', '目标离线，重连后恢复')
     }
-    const route = resolveBotRoutes(target).defaultRoute
+    const route = resolveBotRoutes(target, 'group').defaultRoute
     const owner = store.getOwnerState(target.id)
     const anchor = source.rootId || source.messageId
     const conv = buildConversationKey({ ...source, domain: target.domain, botId: target.id, appId: target.appId,

@@ -86,7 +86,7 @@ export const EMPTY_ADD_DRAFT: AddBotDraft = {
 }
 export const EMPTY_EDIT_DRAFT: EditBotDraft = {
   ...EMPTY_ADD_DRAFT,
-  clearWebhook: false, fastWebhookUrl: '', clearFastWebhook: false, botRoutes: '', clearBotRoutes: false, allowedChatIds: '',
+  clearWebhook: false, groupWebhookUrl: '', clearGroupWebhook: false, fastWebhookUrl: '', clearFastWebhook: false, botRoutes: '', clearBotRoutes: false, allowedChatIds: '',
   enableOutboundMessages: false, allowedFileRoots: [],
   enableActiveMessaging: false,
   enableNeedsYou: false,
@@ -810,6 +810,7 @@ export async function submitUpdateBot(botId: string): Promise<void> {
         botId, name: d.name.trim(), appId: d.appId.trim(),
         ...(d.appSecret.trim() ? { appSecret: d.appSecret.trim() } : {}),
         domain: d.domain, targetBot, ...webhookField,
+        ...(d.clearGroupWebhook ? { groupWebhookUrl: '' } : d.groupWebhookUrl?.trim() ? { groupWebhookUrl: d.groupWebhookUrl.trim() } : {}),
         ...(d.clearFastWebhook ? { fastWebhookUrl: '' } : d.fastWebhookUrl?.trim() ? { fastWebhookUrl: d.fastWebhookUrl.trim() } : {}),
         ...(d.clearBotRoutes ? { botRoutes: '' } : d.botRoutes.trim() ? { botRoutes: d.botRoutes.trim() } : {}),
         allowedChatIds: d.allowedChatIds, allowGroupPrefixWithoutMention: d.allowGroupPrefixWithoutMention,

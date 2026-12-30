@@ -201,6 +201,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
                 name: input.name ?? SAMPLE_BOT.name,
                 groupReplyMode: input.groupReplyMode ?? SAMPLE_BOT.groupReplyMode,
                 sessionMode: input.sessionMode ?? SAMPLE_BOT.sessionMode,
+                groupWebhookConfigured: Boolean(input.groupWebhookUrl),
                 fastWebhookConfigured: input.fastWebhookUrl !== undefined ? Boolean(input.fastWebhookUrl) : SAMPLE_BOT.fastWebhookConfigured,
                 fastWebhookUrlPreview: input.fastWebhookUrl ? 'https://fast.orca.local/…' : ''
               }
@@ -253,6 +254,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     await panel.toggle({ label: '高级选项（群策略・会话模式・快路由）' })
     await panel.select({ label: '群聊回复模式' }, 'owner-dm')
     await panel.select({ label: 'Automation 会话模式' }, 'new')
+    await panel.type({ label: '群聊 Webhook URL（可选，留空保持不变）' }, 'https://group.invalid/test', { replace: true })
     await panel.type({ label: '轻量快模型 Webhook URL（可选，留空保持不变）' }, 'https://fast.orca.local/flash', { replace: true })
     await panel.press({ role: 'button', text: '保存' })
 
@@ -260,6 +262,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     assert.equal(updates[0].name, 'Coder Pro')
     assert.equal(updates[0].groupReplyMode, 'owner-dm')
     assert.equal(updates[0].sessionMode, 'new')
+    assert.equal(updates[0].groupWebhookUrl, 'https://group.invalid/test')
     assert.equal(updates[0].fastWebhookUrl, 'https://fast.orca.local/flash')
     assert.ok(panel.find({ text: 'Coder Pro' }))
 
@@ -269,9 +272,11 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
       await panel.toggle({ label: '高级选项（群策略・会话模式・快路由）' })
     }
     assert.ok(panel.find({ label: '清空已保存的轻量 Webhook URL' }))
+    await panel.toggle({ label: '清空已保存的群聊 Webhook URL' })
     await panel.toggle({ label: '清空已保存的轻量 Webhook URL' })
     await panel.press({ role: 'button', text: '保存' })
     assert.equal(updates.length, 2)
+    assert.equal(updates[1].groupWebhookUrl, '')
     assert.equal(updates[1].fastWebhookUrl, '')
 
     // Bottom subtle delete button opens inline two-step confirmation

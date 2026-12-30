@@ -165,6 +165,20 @@ export function BotEditForm(props: {
             onChange={(v) => updateEditDraft((d) => ({ ...d, sessionMode: v as BotSessionMode }))}
           />
           <Input
+            label="群聊 Webhook URL（可选，留空保持不变）"
+            value={draft.groupWebhookUrl ?? ''}
+            placeholder={bot.groupWebhookConfigured ? `当前: ${bot.groupWebhookUrlPreview}` : 'https://...（群聊默认路由）'}
+            disabled={Boolean(draft.clearGroupWebhook)}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, groupWebhookUrl: v }))}
+          />
+          {bot.groupWebhookConfigured ? (
+            <Checkbox
+              label="清空已保存的群聊 Webhook URL"
+              checked={Boolean(draft.clearGroupWebhook)}
+              onChange={(v) => updateEditDraft((d) => ({ ...d, clearGroupWebhook: v, groupWebhookUrl: v ? '' : d.groupWebhookUrl }))}
+            />
+          ) : null}
+          <Input
             label="轻量快模型 Webhook URL（可选，留空保持不变）"
             value={draft.fastWebhookUrl ?? ''}
             placeholder={bot.fastWebhookConfigured ? `当前: ${bot.fastWebhookUrlPreview}` : 'https://...（自动分流纯转发摘要与短文本轻消息）'}

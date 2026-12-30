@@ -20,6 +20,7 @@ async function fixture(rounds = 8) {
   const now = () => clock
   const offline = new Set<string>()
   const settings = { ...DEFAULT_GLOBAL_SETTINGS }
+  const urls: (string | undefined)[] = []
   const calls: BotDispatchPayload[] = []
   const replies: Parameters<NonNullable<FeishuClient['replyMessage']>>[0][] = []
   const cards: Record<string, unknown>[] = []
@@ -30,7 +31,7 @@ async function fixture(rounds = 8) {
     failReply: false, failPatch: false, revoked: false, transient: false, disconnect: false,
     failVerify: false, afterPost: () => {}
   }
-  const dispatcher: BotDispatcher = { async dispatch(p, opts) { calls.push(p); return behavior.dispatch(p, opts) } }
+  const dispatcher: BotDispatcher = { async dispatch(p, opts) { calls.push(p); urls.push(opts?.webhookUrl); return behavior.dispatch(p, opts) } }
   const actor = { kind: 'bot', botId: 'actor' }
   const detail: Detail = {
     item: { uid: 'item', number: 9, title: '示例', owner: { botId: actor.botId, name: 'A' },
@@ -134,11 +135,54 @@ async function fixture(rounds = 8) {
     detail.item.version++
     detail.item.question = null
   }
-  return { clients, storage, group, settings, calls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm,
+  return { clients, storage, group, settings, calls, urls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm,
     get store() { return store }, get engine() { return engine }, get questions() { return questions },
     control, incoming, start, done, walk, restart, advance(ms: number) { clock += ms },
     async close() { engine.dispose(); await questions.stop() } }
 }
+
+const groupHook = (id: string) => 'https://group.invalid/private-' + id
+
+describe('Group webhook', () => {
+  test('defaults, member mentions, explicit routes, forwarded messages and log redaction', async () => {
+    const f = await fixture()
+    try {
+      const bot = f.store.getBot('A')!
+      const dm = { chatType: 'p2p' as const, chatId: 'dm', mentions: [], text: '请整理今天的清单' }
+      await f.start()
+      await f.start('A', dm)
+      await f.store.saveBot({ ...bot, groupWebhookUrl: groupHook('A'), fastWebhookUrl: 'https://fast.invalid/hook',
+        enableMemberAccess: true, groupAccess: { group: { wake: 'all' } }, botRoutes: 'Sub=https://sub.invalid/hook' })
+      await f.start()
+      await f.start('A', dm)
+      await f.start('A', { senderOpenId: 'member', senderUnionId: 'other', senderName: 'Member' })
+      await f.start('A', { text: '@mention /Sub task' })
+      await f.start('A', { messageType: 'merge_forward' })
+      assert.deepEqual(f.urls, [bot.webhookUrl, bot.webhookUrl, groupHook('A'), bot.webhookUrl,
+        groupHook('A'), 'https://sub.invalid/hook', groupHook('A')])
+      const logs: string[] = []
+      const sender = new OrcaWebhookDispatcher({ log: line => logs.push(line),
+        fetchImpl: async url => { throw new Error('failed ' + url) } })
+      const result = await sender.dispatch(f.calls[2], { webhookUrl: f.urls[2], singleAttempt: true })
+      assert.ok(logs.length && !JSON.stringify([logs, result]).includes(groupHook('A')))
+    } finally { await f.close() }
+  })
+
+  test('a changed target group URL invalidates an offline handoff', async () => {
+    const f = await fixture()
+    try {
+      const target = f.store.getBot('R')!
+      await f.store.saveBot({ ...target, groupWebhookUrl: groupHook('R') })
+      f.offline.add('R')
+      assert.equal((await f.done(await f.start(), 'R')).relay?.code, 'relay_target_offline')
+      await f.store.saveBot({ ...target, groupWebhookUrl: groupHook('changed') })
+      f.offline.clear()
+      await f.restart()
+      await f.engine.flushPendingDeliveries()
+      assert.equal(f.calls.length, 1)
+    } finally { await f.close() }
+  })
+})
 
 describe('Reliable relay', () => {
   test('four peers walk 6, 7 and 1 in one topic with fresh owner requests', async () => {
@@ -265,6 +309,7 @@ describe('Reliable relay', () => {
   test('approved current card creates one formal depth-zero request and can hand off', async () => {
     const f = await fixture()
     try {
+      await f.store.saveBot({ ...f.store.getBot('A')!, groupWebhookUrl: groupHook('A') })
       const id = await f.walk('ARA')
       f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
       await f.questions.poll()
@@ -285,6 +330,7 @@ describe('Reliable relay', () => {
       assert.equal(resume.relay?.root_request_id, resume.request_id)
       assert.equal(f.store.getRequest(resume.request_id)?.threadId, 'topic')
       assert.equal(f.calls.length, 5)
+      assert.deepEqual(f.urls.slice(3), [f.store.getBot('A')!.webhookUrl, groupHook('A')])
       assert.ok(f.calls[3].text.includes('不替代 Orca 原生批准'))
       assert.equal((await f.done(id, 'D')).code, 'already_settled')
       assert.equal((await f.done(resume.request_id, 'D')).relay?.relay_depth, 1)
@@ -296,6 +342,7 @@ describe('Durable handoff boundaries', () => {
   test('inject a process loss before every storage write, including journal, history, child, binding and receipts', async () => {
     const f = await fixture()
     try {
+      await f.store.saveBot({ ...f.store.getBot('R')!, groupWebhookUrl: groupHook('R') })
       const id = await f.start()
       await f.store.flush()
       // Freeze the exact durable image before each write. Later writes from the
@@ -337,6 +384,7 @@ describe('Durable handoff boundaries', () => {
           await f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true })
         }
         assert.equal(c.calls - 1 + f.calls.length, 1)
+        if (f.calls.length) assert.equal(f.urls.at(-1), groupHook('R'))
         const recoveredAnswer = row?.label.includes('答复') ? 1 : 0
         assert.equal(f.replies.filter(r => r.uuid === id + '-completed').length, recoveredAnswer)
         if (c.patches && f.patches.length) {
@@ -392,12 +440,14 @@ describe('Durable handoff boundaries', () => {
   test('explicit rejection retries same id, webhook never retries ambiguous network errors internally', async () => {
     const f = await fixture()
     try {
+      await f.store.saveBot({ ...f.store.getBot('D')!, groupWebhookUrl: groupHook('D') })
       const id = await f.start()
       f.behavior.dispatch = async () => ({ accepted: false, statusCode: 403 })
       assert.equal((await f.done(id, 'D')).relay?.code, 'relay_rejected')
       f.behavior.dispatch = async () => ({ accepted: true, statusCode: 200 })
       await f.restart()
       assert.equal(f.calls[1].request_id, f.calls[2].request_id)
+      assert.deepEqual(f.urls.slice(1), [groupHook('D'), groupHook('D')])
       assert.equal(f.replies.length, 1)
       let count = 0
       const sender = new OrcaWebhookDispatcher({ fetchImpl: async () => { count++; throw new Error('socket') }, sleepImpl: async () => {} })
@@ -1450,12 +1500,14 @@ describe('Topic sessions', () => {
   test('four peers keep one handler across restart, a follow-up starts at zero and another mention switches it', async () => {
     const f = await topicFixture()
     try {
+      await f.store.saveBot({ ...f.store.getBot('D')!, groupWebhookUrl: groupHook('D') })
       await f.done(await f.walk('ARVD'))
       await f.restart()
       f.advance(1)
       const responses = await Promise.all([...'ARVD'].map(id => f.incoming(id, { ...follow, messageId: 'same' })))
       assert.deepEqual(responses.map(r => !!r.requestId), [false, false, false, true])
       assert.equal(f.calls.length, 5)
+      assert.deepEqual(f.urls.slice(3), [groupHook('D'), groupHook('D')])
       const fresh = responses[3].requestId!
       assert.equal(f.store.getRequest(fresh)?.relayDepth, 0)
       assert.equal((await f.done(fresh, 'A')).relay?.root_request_id, fresh)
