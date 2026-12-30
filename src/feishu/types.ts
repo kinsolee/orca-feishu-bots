@@ -67,6 +67,9 @@ export type FeishuMessageHandler = (
 
 export type FeishuStatusHandler = (status: BotConnectionSnapshot) => void
 
+// Only raised before a message HTTP request, never for an ambiguous fetch failure.
+export class MessageNotStarted extends Error {}
+
 export interface FeishuClient {
   start(onMessage: FeishuMessageHandler, onStatus?: FeishuStatusHandler, onQuestion?: import('./needs-you').QuestionHandler): Promise<void>
   stop(): Promise<void>
@@ -80,7 +83,7 @@ export interface FeishuClient {
     replyInThread: boolean
     uuid?: string
   }): Promise<FeishuReplyResult>
-  patchCard(messageId: string, card: Record<string, unknown>, check?: () => void): Promise<void>
+  patchCard(messageId: string, card: Record<string, unknown>, check?: () => void, mode?: 'active'): Promise<void>
   replyText(params: {
     messageId: string
     text: string
@@ -98,9 +101,9 @@ export interface FeishuClient {
   listAttachmentMessages?(params: { containerId: string; thread: boolean; after: number; before: number }, signal?: AbortSignal): Promise<{ items: FeishuMessageItem[]; incomplete: boolean }>
   downloadAttachment?(ref: AttachmentRef, signal?: AbortSignal): Promise<Uint8Array>
   getChatMemberName?(chatId: string, openId: string, signal?: AbortSignal): Promise<string | undefined>
-  sendMessage?(params: { target: FeishuReceiveTarget; msgType: string; content: string; uuid: string }, check?: () => void): Promise<FeishuReplyResult>
-  replyMessage?(params: { messageId: string; msgType: string; content: string; replyInThread: boolean; uuid: string }, check?: () => void): Promise<FeishuReplyResult>
-  uploadMessageFile?(params: { name: string; bytes: Uint8Array; image: boolean }, check?: () => void): Promise<string>
+  sendMessage?(params: { target: FeishuReceiveTarget; msgType: string; content: string; uuid: string }, check?: () => void, mode?: 'active'): Promise<FeishuReplyResult>
+  replyMessage?(params: { messageId: string; msgType: string; content: string; replyInThread: boolean; uuid: string }, check?: () => void, mode?: 'active'): Promise<FeishuReplyResult>
+  uploadMessageFile?(params: { name: string; bytes: Uint8Array; image: boolean }, check?: () => void, mode?: 'active'): Promise<string>
 }
 
 /** Derives a distinct <=50-char idempotency UUID when falling back from `reply_in_thread: true` to `false`. */

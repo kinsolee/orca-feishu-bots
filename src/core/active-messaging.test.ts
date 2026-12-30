@@ -33,13 +33,14 @@ async function setup(enabled = true, roots: string[] = []) {
   const uploads: FormData[] = []
   const sent: Array<{ url: URL; content: string; msg_type: string; receive_id?: string; reply_in_thread?: boolean }> = []
   const mock = {
-    anchor: item(0), denied: false, failure: '', onUpload: async () => {}
+    anchor: item(0), denied: false, failure: '', onSend: async () => {}, onUpload: async () => {}
   }
   const api = new FeishuOpenApiClient({
     ...scope, domain: 'https://example.invalid', now, sleep: async () => {},
     fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input))
       const ok = (data: unknown) => Response.json({ code: 0, data })
+      if (url.pathname.includes('/tenant_access_token/') && mock.failure === 'token') throw new Error('offline')
       if (url.pathname.includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'fixture' })
       if (mock.denied || url.pathname.endsWith('/oc_unavailable')) return Response.json({ code: 99991672, msg: chat }, { status: 403 })
       if (init?.method === 'GET') {
@@ -54,6 +55,10 @@ async function setup(enabled = true, roots: string[] = []) {
         return ok({ file_key: 'file', image_key: 'image' })
       }
       sent.push({ url, ...JSON.parse(String(init?.body)) })
+      await mock.onSend()
+      if (mock.failure === 'patch' && init?.method === 'PATCH') return Response.json({ code: 230011 })
+      if (mock.failure === 'malformed') return Response.json({ code: '0' })
+      if (mock.failure === 'timeout') return Response.json({ code: 230011 }, { status: 408 })
       if (mock.failure === 'network') throw new Error('disconnected ' + chat)
       if (mock.failure === 'empty') return ok({})
       if (mock.failure === 'rejected') return Response.json({ code: 230011, msg: chat })
@@ -66,11 +71,13 @@ async function setup(enabled = true, roots: string[] = []) {
     addReaction: async () => null, deleteReaction: async () => {},
     getStatus: () => ({ state: 'connected' as const, since: now(), botInfoStatus: 'idle' as const, botInfoRetryCount: 0 })
   })
-  const manager = new BotManager({
-    store, secrets: new MemorySecrets(), now, discoverLocalOrcaBots: async () => [],
+  const secrets = new MemorySecrets()
+  const createManager = (store: BridgeStore) => new BotManager({
+    store, secrets, now, discoverLocalOrcaBots: async () => [],
     dispatcher: { dispatch: async () => { throw new Error('Unexpected dispatch') } },
     getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS }), clientFactory: () => client
   })
+  const manager = createManager(store)
   const bot = await manager.createBot({ ...scope, allowedFileRoots: roots, ...(enabled ? { enableActiveMessaging: true } : {}) })
   await store.saveOwnerState(bot.id, { ownerOpenId: owner, ownerDmChatId: 'private', pairedAt: now() })
   const ref = manager.getSnapshot().bots[0].activeRef
@@ -83,7 +90,7 @@ async function setup(enabled = true, roots: string[] = []) {
     targetBot: bot.targetBot, status: 'dispatched', progressHistory: [], createdAt: now(), deadlineAt: now() + 1000,
     updatedAt: now(), ...overrides
   })
-  return { manager, store, storage, client, bot, mock, route, call, find, request, sent, reads, uploads, history }
+  return { manager, createManager, store, storage, client, bot, mock, route, call, find, request, sent, reads, uploads, history }
 }
 
 describe('Active messaging', () => {
@@ -187,6 +194,7 @@ describe('Active messaging', () => {
         const result = await manager.handleBotComplete(done)
         assert.ok(result.ok)
         assert.equal(sent.length, 2)
+        assert.equal(sent[0].content.includes('该请求此前已等待超时'), late)
         assert.ok(sent[0].content.includes('摘要') && sent[0].content.includes('开头'))
         assert.ok(utf8ByteLength(sent[0].content) <= MAX_CARD_BYTES)
         assert.ok(sent[0].url.pathname.endsWith(late ? '/original/reply' : '/progress'))
@@ -221,6 +229,129 @@ describe('Active messaging', () => {
       await manager.flushPendingDeliveries()
       assert.equal((await manager.handleBotComplete(done)).code, 'already_settled')
       assert.equal(sent.length, 4)
+    } finally { await manager.dispose() }
+  })
+
+  test('offline done keeps ordinary and late requests open for the same id', async () => {
+    for (const late of [false, true]) {
+      const { manager, bot, request, store, sent } = await setup()
+      try {
+        await request(late ? { status: 'posted', outcome: 'timeout' } : {})
+        await manager.disconnectBot(bot.id)
+        const before = store.getRequest('request')
+        const done = { requestId: 'request', answer: 'answer' }
+        const result = await manager.handleBotComplete(done)
+        assert.equal(result.code, 'unavailable')
+        assert.deepEqual(store.getRequest('request'), before)
+        await manager.connectBot(bot.id)
+        assert.ok((await manager.handleBotComplete(done)).ok)
+        assert.equal(sent.length, 1)
+        assert.equal(sent[0].content.includes('该请求此前已等待超时'), late)
+      } finally { await manager.dispose() }
+    }
+  })
+
+  test('token failure before dispatch allows same-id done with the full answer after restart', async () => {
+    for (const late of [false, true]) {
+      const { manager, bot, request, mock, sent, storage, createManager, uploads } = await setup()
+      const restored = new BridgeStore(storage)
+      const restarted = createManager(restored)
+      try {
+        await request(late ? { status: 'posted', outcome: 'timeout' } : { progressMessageId: 'progress' })
+        mock.failure = 'token'
+        const done = { requestId: 'request', answer: longAnswer }
+        assert.equal((await manager.handleBotComplete(done)).code, 'unavailable')
+        assert.equal(sent.length, 0)
+        await restored.load()
+        assert.equal(restored.getRequest('request')?.outcome, late ? 'timeout' : undefined)
+        mock.failure = ''
+        await restarted.connectBot(bot.id)
+        await restarted.flushPendingDeliveries()
+        assert.equal(sent.length, 0)
+        assert.ok((await restarted.handleBotComplete(done)).ok)
+        assert.equal(sent.length, 2)
+        assert.equal(await (uploads[0].get('file') as Blob).text(), longAnswer)
+      } finally { await manager.dispose(); await restarted.dispose() }
+    }
+  })
+
+  test('explicit patch rejection replies only at the original topic anchor', async () => {
+    for (const failure of ['patch', 'timeout', 'server', 'network', 'malformed', 'rejected']) {
+      const { manager, mock, sent, request } = await setup()
+      try {
+        await request({ threadId: 'topic', progressMessageId: 'progress', repliedInThread: true })
+        mock.failure = failure
+        const done = { requestId: 'request', answer: 'answer' }
+        const result = await manager.handleBotComplete(done)
+        assert.equal(result.ok, failure === 'patch')
+        assert.equal(sent.length, failure === 'patch' || failure === 'rejected' ? 2 : 1)
+        assert.ok(sent[0].url.pathname.endsWith('/progress'))
+        if (sent.length === 2) {
+          assert.ok(sent[1].url.pathname.endsWith('/original/reply'))
+          assert.equal(sent[1].reply_in_thread, true)
+        }
+        assert.equal((await manager.handleBotComplete(done)).code, 'already_settled')
+      } finally { await manager.dispose() }
+    }
+  })
+
+  test('restart from a durable done intent never replays an interrupted delivery', async () => {
+    const { manager, createManager, bot, storage, mock, sent, request } = await setup()
+    const snapshot = new MemoryStorage()
+    const restored = new BridgeStore(snapshot)
+    const restarted = createManager(restored)
+    try {
+      await request()
+      // Snapshot at the HTTP boundary, excluding all later writes by the first worker.
+      mock.onSend = async () => {
+        for (const [key, value] of storage.data) snapshot.data.set(key, structuredClone(value))
+        throw new Error('interrupted')
+      }
+      const done = { requestId: 'request', answer: longAnswer }
+      assert.equal((await manager.handleBotComplete(done)).code, 'delivery_failed')
+      await restored.load()
+      assert.equal(restored.getRequest('request')?.deliveryBlocked, true)
+      assert.equal(restored.getRequest('request')?.status, 'completed')
+      await restarted.connectBot(bot.id)
+      await restarted.flushPendingDeliveries()
+      assert.equal((await restarted.handleBotComplete(done)).code, 'already_settled')
+      assert.equal(sent.length, 1)
+    } finally { await manager.dispose(); await restarted.dispose() }
+  })
+
+  test('confirmed text stays successful if authorization changes before progress refresh', async () => {
+    const { manager, bot, mock, request, sent } = await setup()
+    try {
+      await manager.updateBot({ botId: bot.id, enableOutboundMessages: true })
+      await request({ progressMessageId: 'progress' })
+      mock.onSend = async () => { await manager.disconnectBot(bot.id) }
+      assert.ok((await manager.handleBotComplete({ requestId: 'request', type: 'text', answer: 'hello' })).ok)
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0].msg_type, 'text')
+    } finally { await manager.dispose() }
+  })
+
+  test('disconnect after the summary cannot reopen done even when the upload never starts', async () => {
+    const { manager, bot, mock, request, sent, uploads } = await setup()
+    try {
+      await request()
+      mock.onSend = async () => { await manager.disconnectBot(bot.id) }
+      const done = { requestId: 'request', answer: longAnswer }
+      assert.equal((await manager.handleBotComplete(done)).code, 'delivery_failed')
+      await manager.connectBot(bot.id)
+      await manager.flushPendingDeliveries()
+      assert.equal((await manager.handleBotComplete(done)).code, 'already_settled')
+      assert.equal(sent.length, 1)
+      assert.equal(uploads.length, 0)
+    } finally { await manager.dispose() }
+  })
+
+  test('legacy checked card updates retain token refresh on a 5xx token error', async () => {
+    const { manager, client, mock, sent } = await setup(false)
+    try {
+      mock.failure = 'server'
+      await assert.rejects(() => client.patchCard('card', {}, () => {}))
+      assert.equal(sent.length, 2)
     } finally { await manager.dispose() }
   })
 

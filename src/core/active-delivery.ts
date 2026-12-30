@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { FeishuClient, FeishuReceiveTarget, FeishuReplyResult } from '../feishu/types'
+import { MessageNotStarted, type FeishuClient, type FeishuReceiveTarget, type FeishuReplyResult } from '../feishu/types'
 import { CARD_TEXT_LIMITS, MAX_CARD_BYTES, runeLength, truncateRunes, utf8ByteLength } from '../feishu/cards'
 import { fileContent, type OutboundFile } from './outbound-message'
 
@@ -11,15 +11,17 @@ interface Destination {
   inThread?: boolean
 }
 
+export const retryDone = { ok: false, code: 'unavailable', message: '答复尚未发出。请在连接恢复后用相同请求编号和完整原文重试 done。' } as const
 export const uncertainMessage = '投递未确认，可能已部分送达。请核对飞书消息，不要自动重发。'
 
 async function post(destination: Destination, content: { msgType: string; content: string }) {
   const { client, check, target, anchor, inThread } = destination
   const uuid = randomUUID()
   check()
+  if (anchor ? !client.replyMessage : !target || !client.sendMessage) throw new MessageNotStarted()
   let result: FeishuReplyResult | undefined
-  if (anchor) result = await client.replyMessage?.({ messageId: anchor, replyInThread: Boolean(inThread), ...content, uuid }, check)
-  else if (target) result = await client.sendMessage?.({ target, ...content, uuid }, check)
+  if (anchor) result = await client.replyMessage?.({ messageId: anchor, replyInThread: Boolean(inThread), ...content, uuid }, check, 'active')
+  else if (target) result = await client.sendMessage?.({ target, ...content, uuid }, check, 'active')
   if (!result?.messageId) throw new Error(uncertainMessage)
   return result
 }
@@ -27,7 +29,7 @@ async function post(destination: Destination, content: { msgType: string; conten
 export async function postFile(destination: Destination, file: OutboundFile) {
   const { client, check } = destination
   check()
-  const key = await client.uploadMessageFile?.(file, check)
+  const key = await client.uploadMessageFile?.(file, check, 'active')
   if (!key) throw new Error(uncertainMessage)
   return post(destination, fileContent(file, key))
 }
@@ -44,18 +46,33 @@ export async function postAnswer(destination: Destination, text: string, plain: 
   if (plain && !long) {
     result = await post(destination, { msgType: 'text', content: JSON.stringify({ text }) })
     if (progressId) {
-      destination.check()
-      await destination.client.patchCard(progressId, card, destination.check).catch(() => undefined)
+      try {
+        destination.check()
+        await destination.client.patchCard(progressId, card, destination.check, 'active')
+      } catch { /* The text was already delivered. */ }
     }
   } else if (progressId) {
     destination.check()
-    await destination.client.patchCard(progressId, card, destination.check)
-    result = { messageId: progressId, repliedInThread: inThread }
+    try {
+      await destination.client.patchCard(progressId, card, destination.check, 'active')
+      result = { messageId: progressId, repliedInThread: inThread }
+    } catch (error) {
+      // Only an explicit Feishu rejection permits a second route to the same recipient.
+      const { feishuStatus: status, feishuCode: code } = (error ?? {}) as { feishuStatus?: number; feishuCode?: number }
+      if (!status || status < 200 || status >= 500 || status === 408 || !Number.isInteger(code) || code === 0) throw error
+      result = await post(destination, { msgType: 'interactive', content: JSON.stringify(card) })
+    }
   } else {
     result = await post(destination, { msgType: 'interactive', content: JSON.stringify(card) })
   }
   if (long) {
-    await postFile(destination, { name: 'reply.md', image: false, bytes: new TextEncoder().encode(text) })
+    try {
+      await postFile(destination, { name: 'reply.md', image: false, bytes: new TextEncoder().encode(text) })
+    } catch (error) {
+      // The summary is already visible, even if the upload never started.
+      if (error instanceof MessageNotStarted) throw new Error(uncertainMessage)
+      throw error
+    }
   }
   return result
 }

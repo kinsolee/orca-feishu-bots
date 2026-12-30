@@ -817,8 +817,12 @@ export async function submitUpdateBot(botId: string): Promise<void> {
         enableMemberAccess: d.enableMemberAccess === true, groupAccess: d.groupAccess ?? {}, memberRejectionText: d.memberRejectionText ?? '',
         groupReplyMode: d.groupReplyMode, sessionMode: d.sessionMode ?? DEFAULT_SESSION_MODE, autoConnect: d.autoConnect
       }),
-    '已保存配置',
-    async () => {
+    undefined,
+    async (snap) => {
+      const disabled = d.enableActiveMessaging && !snap.bots.find(b => b.id === botId)?.enableActiveMessaging
+      set(noticeAtom, disabled
+        ? { tone: 'warning', text: '已保存配置。变更应用、区域、主 Bot、Webhook 或重填 App Secret 会关闭主动收发。请核对绑定后重新开启并更新任务引用。' }
+        : { tone: 'success', text: '已保存配置' })
       patchDrafts({ editingBotId: null, edit: { ...EMPTY_EDIT_DRAFT } }, false)
       await clearDraftScope('edit')
       set(routeAtom, 'detail')

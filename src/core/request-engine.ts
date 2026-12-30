@@ -6,7 +6,7 @@ import { cleanupAttachments, downloadAttachments } from './attachment-files'
 import { MemberNoticeThrottle, MemberRateLimiter, memberPayload, neutralizeMemberText, rosterLabels, safeMemberLabel, senderHeader, resolveMemberIdentity } from './member-access'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { activeRef } from './active-scope'
-import { uncertainMessage } from './active-delivery'
+import { retryDone, uncertainMessage } from './active-delivery'
 import { deliverOutboundMessage, type OutboundMessageInput } from './outbound-message'
 import { buildLocalCommandCard, buildNoticeCard } from '../feishu/cards'
 import { buildMessageContext, CONTEXT_LIMITS, preparePromptWithContext } from '../feishu/context'
@@ -1136,6 +1136,7 @@ export class RequestEngine {
       return deliverLateResult(this.deliveryEnv(), this.lateDeliveries, existing, outcome, details)
     }
     if (!late && (existing.status === 'posted' || existing.outcome)) return alreadySettledOutcome(existing)
+    if (active && !this.env.getClient(existing.botId)) return retryDone
 
     const completedAt = this.env.now(), { finalAnswer, finalReplyType, errorMessage } = details
     const staged = await this.env.store.updateRequest(requestId, (cur) => ({
@@ -1146,12 +1147,19 @@ export class RequestEngine {
       ...(late ? { deliveredLate: true } : {})
     }))
     if (!staged) return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }
+    const activeResult = active ? await deliverTerminalCard(this.deliveryEnv(), staged, active) : undefined
+    if (activeResult === retryDone) {
+      // Under the request lock, undo only a provably unsent intent. Keep the timer and context.
+      await this.env.store.updateRequest(requestId, () => existing)
+      await this.env.store.flush()
+      return retryDone
+    }
     this.clearTimer(requestId)
     this.lazyContexts.delete(requestId)
     if (outcome === 'timeout' || outcome === 'failed') {
       this.env.onNotify?.(`Feishu Bots 请求${outcome === 'timeout' ? '超时' : '失败'}`, `${staged.requestId}: ${staged.errorMessage ?? ''}`.slice(0, 140))
     }
-    const result = await deliverTerminalCard(this.deliveryEnv(), staged, active)
+    const result = activeResult ?? await deliverTerminalCard(this.deliveryEnv(), staged)
     this.env.onRequestSettled?.(requestId)
     this.env.emitSnapshot()
     return result
