@@ -59,6 +59,7 @@ export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftS
   if (isPlainObject(raw.editDraft)) {
     out.editDraft = {
       ...baseBotDraft(raw.editDraft), clearWebhook: Boolean(raw.editDraft.clearWebhook),
+      groupWebhookUrl: str(raw.editDraft.groupWebhookUrl, 4096), clearGroupWebhook: Boolean(raw.editDraft.clearGroupWebhook),
       fastWebhookUrl: str(raw.editDraft.fastWebhookUrl, 4096), clearFastWebhook: Boolean(raw.editDraft.clearFastWebhook),
       botRoutes: str(raw.editDraft.botRoutes),
       clearBotRoutes: Boolean(raw.editDraft.clearBotRoutes), allowedChatIds: str(raw.editDraft.allowedChatIds),

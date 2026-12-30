@@ -83,6 +83,7 @@ export function buildConfigBackup(
       return {
         name: bot.name, appId: bot.appId, domain: domainToBackupKey(bot.domain), targetBot: bot.targetBot,
         webhookUrl: bot.webhookUrl,
+        ...(bot.groupWebhookUrl?.trim() ? { groupWebhookUrl: bot.groupWebhookUrl.trim() } : {}),
         ...(bot.fastWebhookUrl?.trim() ? { fastWebhookUrl: bot.fastWebhookUrl.trim() } : {}),
         botRoutes: parseExtraBotRoutes(bot.botRoutes).map(({ name, webhookUrl }) => ({ name, webhookUrl })),
         allowedGroups: parseAllowedChatIds(bot.allowedChatIds),
@@ -237,6 +238,8 @@ export function parseAndValidateConfigBackup(rawJson: string): ValidatedConfigBa
     if (sessionMode !== undefined && sessionMode !== 'chat' && sessionMode !== 'new') {
       throw new Error(`${p}的 sessionMode 仅支持 chat 或 new`)
     }
+    const groupWebhookUrl = httpUrl(rawBot.groupWebhookUrl, `${p}的 groupWebhookUrl`, false)
+    if (/[\r\n]/.test(groupWebhookUrl)) throw new Error(`${p}的 groupWebhookUrl格式无效`)
     const fastWebhookUrl = httpUrl(rawBot.fastWebhookUrl, `${p}的 fastWebhookUrl`, false)
 
     return {
@@ -244,6 +247,7 @@ export function parseAndValidateConfigBackup(rawJson: string): ValidatedConfigBa
       appId, domain,
       targetBot: reqStr(rawBot.targetBot, `${p}缺少有效的 targetBot`, `${p}的 targetBot 格式无效`, MAX_NAME_LEN, VALID_BOT_NAME_RE),
       webhookUrl: httpUrl(rawBot.webhookUrl, `${p}的 webhookUrl`, false),
+      ...(groupWebhookUrl ? { groupWebhookUrl } : {}),
       ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes, allowedChatIds,
       enableOutboundMessages: optBool(rawBot.enableOutboundMessages, `${p}的 enableOutboundMessages`, false),

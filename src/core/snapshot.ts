@@ -105,13 +105,16 @@ export function buildBridgeSnapshot(params: {
     const rawConn = getConnectionStatus(bot)
     if (rawConn.state === 'connected') connectedBots++
     const rawOwner = store.peekOwnerState(bot.id)
+    const groupUrl = bot.groupWebhookUrl?.trim() ?? ''
     const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
     return {
       id: bot.id, name: bot.name, appId: bot.appId, domain: bot.domain, targetBot: defaultRoute.name,
       hasAppSecret: hasAppSecret(bot.id),
       webhookConfigured: routes.some((r) => r.webhookUrl.trim().length > 0),
       webhookUrlPreview: maskWebhookUrl(defaultRoute.webhookUrl),
+      groupWebhookConfigured: groupUrl.length > 0,
       fastWebhookConfigured: fastUrl.length > 0,
+      groupWebhookUrlPreview: maskWebhookUrl(groupUrl),
       fastWebhookUrlPreview: maskWebhookUrl(fastUrl),
       routes: summarizeBotRoutes(routes),
       allowedChatIds: parseAllowedChatIds(bot.allowedChatIds),

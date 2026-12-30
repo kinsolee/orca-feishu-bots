@@ -84,14 +84,14 @@ const assertValidTargetBot = (name: string, msg = INVALID_TARGET_BOT_MSG): void 
   if (!name || name.length > 80 || !isValidBotName(name)) throw new Error(msg)
 }
 
-const normalizeOptionalFastWebhookUrl = (raw: string | undefined): string => {
+const normalizeOptionalWebhookUrl = (raw: string | undefined, label: string): string => {
   const clean = raw?.trim() ?? ''
   if (!clean) return ''
-  if (/[\r\n]/.test(clean) || clean.length > 2048) throw new Error('轻量路由 Webhook URL 格式无效')
+  if (/[\r\n]/.test(clean) || clean.length > 2048) throw new Error(`${label} Webhook URL 格式无效`)
   let parsed: URL
-  try { parsed = new URL(clean) } catch { throw new Error('轻量路由 Webhook URL 格式无效（必须为 http:// 或 https:// 链接）') }
+  try { parsed = new URL(clean) } catch { throw new Error(`${label} Webhook URL 格式无效（必须为 http:// 或 https:// 链接）`) }
   if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.host) {
-    throw new Error('轻量路由 Webhook URL 协议无效（仅支持 http:// 或 https://）')
+    throw new Error(`${label} Webhook URL 协议无效（仅支持 http:// 或 https://）`)
   }
   return clean
 }
@@ -288,11 +288,13 @@ export class BotManager {
     if (!appSecret) throw new Error('Feishu App Secret 不能为空')
     assertValidTargetBot(targetBot)
 
-    const fastWebhookUrl = normalizeOptionalFastWebhookUrl(input.fastWebhookUrl)
+    const groupWebhookUrl = normalizeOptionalWebhookUrl(input.groupWebhookUrl, '群聊路由')
+    const fastWebhookUrl = normalizeOptionalWebhookUrl(input.fastWebhookUrl, '轻量路由')
     const allowedChatIds = input.allowedChatIds?.trim() ?? ''
     const profile = this.makeProfile({
       name, appId, domain: normalizeDomain(input.domain), targetBot,
       webhookUrl: input.webhookUrl?.trim() || this.resolveSavedWebhook(input.reuseWebhookFromBot ?? '', false),
+      ...(groupWebhookUrl ? { groupWebhookUrl } : {}),
       ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes: input.botRoutes?.trim() ?? '', allowedChatIds,
       enableOutboundMessages: input.enableOutboundMessages === true,
@@ -349,9 +351,12 @@ export class BotManager {
         assertValidTargetBot(nextTargetBot)
       }
 
+      const nextGroupWebhookUrl = input.groupWebhookUrl !== undefined
+        ? normalizeOptionalWebhookUrl(input.groupWebhookUrl, '群聊路由')
+        : existing.groupWebhookUrl?.trim()
       const nextFastWebhookUrl =
         input.fastWebhookUrl !== undefined
-          ? normalizeOptionalFastWebhookUrl(input.fastWebhookUrl)
+          ? normalizeOptionalWebhookUrl(input.fastWebhookUrl, '轻量路由')
           : existing.fastWebhookUrl
       const nextAllowedChatIds = input.allowedChatIds !== undefined ? input.allowedChatIds.trim() : existing.allowedChatIds
       const nextSessionMode =
@@ -362,6 +367,7 @@ export class BotManager {
       const updated = this.makeProfile({
         name: input.name !== undefined ? input.name.trim() || existing.name : existing.name,
         appId: nextAppId || existing.appId, domain: nextDomain, targetBot: nextTargetBot, webhookUrl: nextWebhookUrl,
+        ...(nextGroupWebhookUrl ? { groupWebhookUrl: nextGroupWebhookUrl } : {}),
         ...(nextFastWebhookUrl ? { fastWebhookUrl: nextFastWebhookUrl } : {}),
         botRoutes: input.botRoutes !== undefined ? input.botRoutes.trim() : existing.botRoutes,
         allowedChatIds: nextAllowedChatIds,
@@ -379,7 +385,8 @@ export class BotManager {
       }, this.now(), existing)
 
       const sameBinding = nextAppId === existing.appId && nextDomain === existing.domain &&
-        nextTargetBot === existing.targetBot && nextWebhookUrl === existing.webhookUrl
+        nextTargetBot === existing.targetBot && nextWebhookUrl === existing.webhookUrl &&
+        (nextGroupWebhookUrl ?? '') === (existing.groupWebhookUrl?.trim() ?? '')
       if (sameBinding && !nextSecret && (input.enableActiveMessaging ?? existing.enableActiveMessaging) === true) {
         updated.enableActiveMessaging = true
         updated.activeNonce = existing.activeNonce ?? randomUUID()

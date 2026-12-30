@@ -107,6 +107,11 @@ export function BotEditForm(props: {
             onChange={(name, custom) => updateEditDraft((d) => ({ ...d, targetBot: name, targetBotCustom: custom }))}
             onRefresh={refreshOrcaBots}
           />
+          {targetChanged && bot.groupWebhookConfigured && !draft.clearGroupWebhook && !draft.groupWebhookUrl?.trim() ? (
+            <Callout tone="warning" icon="warning">
+              <Text size="xs">更换主 Bot 后仍会沿用原群聊 Webhook。请在高级选项中核对、更换或清空群聊地址。</Text>
+            </Callout>
+          ) : null}
           <WebhookField
             label="Orca Webhook URL（留空保持不变）"
             value={draft.webhookUrl}
@@ -164,6 +169,20 @@ export function BotEditForm(props: {
             options={SESSION_MODE_OPTIONS}
             onChange={(v) => updateEditDraft((d) => ({ ...d, sessionMode: v as BotSessionMode }))}
           />
+          <Input
+            label="群聊 Webhook URL（可选，留空保持不变）"
+            value={draft.groupWebhookUrl ?? ''}
+            placeholder={bot.groupWebhookConfigured ? `当前: ${bot.groupWebhookUrlPreview}` : 'https://...（群聊默认路由）'}
+            disabled={Boolean(draft.clearGroupWebhook)}
+            onChange={(v) => updateEditDraft((d) => ({ ...d, groupWebhookUrl: v }))}
+          />
+          {bot.groupWebhookConfigured ? (
+            <Checkbox
+              label="清空已保存的群聊 Webhook URL"
+              checked={Boolean(draft.clearGroupWebhook)}
+              onChange={(v) => updateEditDraft((d) => ({ ...d, clearGroupWebhook: v, groupWebhookUrl: v ? '' : d.groupWebhookUrl }))}
+            />
+          ) : null}
           <Input
             label="轻量快模型 Webhook URL（可选，留空保持不变）"
             value={draft.fastWebhookUrl ?? ''}

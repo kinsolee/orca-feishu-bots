@@ -328,7 +328,11 @@ export class RelayLedger {
   }
   binding(bot: BotProfile) {
     const owner = this.store.peekOwnerState(bot.id)
-    return digest([bot.id, bot.domain, bot.appId, owner.ownerOpenId, owner.pairedAt, bot.targetBot, bot.webhookUrl, bot.botRoutes])
+    // Preserve existing seats and queued jobs when no group override is set.
+    const fields = [bot.id, bot.domain, bot.appId, owner.ownerOpenId, owner.pairedAt, bot.targetBot, bot.webhookUrl, bot.botRoutes]
+    const groupUrl = bot.groupWebhookUrl?.trim()
+    if (groupUrl) fields.push(groupUrl)
+    return digest(fields)
   }
   sourceAuthorized(r: RecordRow, bot: BotProfile) {
     return !!r.relayBinding && r.relayBinding === this.binding(bot) && !r.relayCancelled && !r.denialReason &&

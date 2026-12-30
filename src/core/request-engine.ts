@@ -314,7 +314,7 @@ export class RequestEngine {
     const replayValid = () => !replay || (this.copies.has(replay) && this.validCopy(replay) && this.reliable.ledger.currentSeat(msg, bot) === replay.seat)
     if (!replayValid()) return done({ handled: false, reason: 'expired_followup' })
 
-    const { defaultRoute, routes } = resolveBotRoutes(bot)
+    const { defaultRoute, routes } = resolveBotRoutes(bot, msg.chatType)
     const allowedChatIds = parseAllowedChatIds(bot.allowedChatIds)
     const client = this.env.getClient(botId)
     let conn = client ? client.getStatus() : offlineStatus(currentNow)
@@ -661,6 +661,7 @@ export class RequestEngine {
 
     const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
     const useFastRoute = Boolean(
+      !(msg.chatType === 'group' && bot.groupWebhookUrl?.trim()) &&
       !record.topicSession && fastUrl && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && !hasAttachments && isLightweightTextMessage(msg, decision.promptText)))
     )
     const latest = this.env.store.getRequest(requestId) ?? record
@@ -1245,6 +1246,7 @@ export class RequestEngine {
         `- **连接状态**：${stateLabel}（在线时长 ${uptime} · 健康度：${health}）`,
         `- **主路由**：\`${defaultRoute.name}\`（Webhook ${defaultRoute.webhookUrl ? '已配置' : '未配置'}）`,
         `- **会话模式**：\`${sessionMode}\``,
+        `- **群聊 Webhook**：${bot.groupWebhookUrl?.trim() ? '已配置' : '未配置'}`,
         `- **轻量快路由**：${bot.fastWebhookUrl?.trim() ? '已配置（纯转发摘要、短文本轻消息自动分流）' : '未配置'}`,
         `- **活跃请求**：当前会话 **${convActive.length}** 条 · 本机器人共 **${botActive.length}** 条`
       ].join('\n')

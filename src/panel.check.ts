@@ -57,6 +57,8 @@ const ONLINE_BOTS: BridgeSnapshot['bots'] = [
     hasAppSecret: true,
     webhookConfigured: true,
     webhookUrlPreview: 'https://hooks.orca.local/…',
+    groupWebhookConfigured: true,
+    groupWebhookUrlPreview: 'https://group.invalid/…',
     fastWebhookConfigured: true,
     fastWebhookUrlPreview: 'https://fast.orca.local/…',
     routes: [{ name: 'CoderBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.local/…', isDefault: true }],

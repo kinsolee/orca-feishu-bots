@@ -106,6 +106,12 @@ export function SetupAndTechSection(props: {
     },
     { label: '会话模式', value: (bot.sessionMode ?? DEFAULT_SESSION_MODE) === 'new' ? '每次新建 (--runs-in new)' : '热会话复用 (--runs-in chat)' },
     {
+      label: '群聊 Webhook',
+      value: bot.groupWebhookConfigured ? (bot.groupWebhookUrlPreview || '已配置') : '未配置',
+      tone: bot.groupWebhookConfigured ? 'success' : undefined,
+      code: Boolean(bot.groupWebhookConfigured)
+    },
+    {
       label: '轻量快路由',
       value: bot.fastWebhookConfigured ? (bot.fastWebhookUrlPreview || '已配置') : '未配置',
       tone: bot.fastWebhookConfigured ? 'success' : undefined,

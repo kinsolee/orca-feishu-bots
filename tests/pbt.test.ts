@@ -401,6 +401,7 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
       domain: fc.constantFrom(FEISHU_OPEN_DOMAIN, LARK_OPEN_DOMAIN),
       targetBot: arbValidBotName(),
       webhookUrl: fc.oneof(fc.constant(''), arbHttpUrl()),
+      groupWebhookUrl: fc.oneof(fc.constant(''), arbHttpUrl()),
       fastWebhookUrl: fc.oneof(fc.constant(''), arbHttpUrl()),
       extraRoutes: fc.array(fc.record({ name: arbValidBotName(), webhookUrl: arbHttpUrl() }), { maxLength: 3 }),
       allowedGroups: fc.array(arbIdentifier('oc_'), { maxLength: 3 }),
@@ -440,6 +441,7 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
             domain: item.domain,
             targetBot: item.targetBot,
             webhookUrl: item.webhookUrl,
+            ...(item.groupWebhookUrl ? { groupWebhookUrl: item.groupWebhookUrl } : {}),
             ...(item.fastWebhookUrl ? { fastWebhookUrl: item.fastWebhookUrl } : {}),
             botRoutes: serializeExtraBotRoutes(uniqueRoutes),
             allowedChatIds: item.allowedGroups.join('\n'),
@@ -480,6 +482,7 @@ describe('PBT Suite (P1–P11): 15 Historical Bugs + 10 Audit Counterexamples', 
         assert.equal(validated.bots.length, profiles.length)
         for (let idx = 0; idx < profiles.length; idx++) {
           assert.equal(validated.bots[idx].sessionMode, profiles[idx].sessionMode)
+          assert.equal(validated.bots[idx].groupWebhookUrl ?? '', profiles[idx].groupWebhookUrl ?? '')
           assert.equal(validated.bots[idx].fastWebhookUrl ?? '', profiles[idx].fastWebhookUrl ?? '')
         }
 

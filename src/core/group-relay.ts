@@ -114,7 +114,7 @@ export function listEligibleRelayPeers(params: {
     if (!splitAllowedChatIds(bot.allowedChatIds).includes(chatId)) return false
     if (!ownersCompatible(sourceOwnerState, env.getOwnerState(bot.id))) return false
     if (!env.isBotOnline(bot.id)) return false
-    const { defaultRoute } = resolveBotRoutes(bot)
+    const { defaultRoute } = resolveBotRoutes(bot, 'group')
     return isValidHttpWebhookUrl(defaultRoute.webhookUrl)
   })
 }
@@ -274,7 +274,7 @@ export function validateGroupRelayRequest(params: {
       message: `目标机器人（${targetBot.name}）当前未启用或未连接，无法接力。`
     }
   }
-  const { defaultRoute } = resolveBotRoutes(targetBot)
+  const { defaultRoute } = resolveBotRoutes(targetBot, 'group')
   if (!isValidHttpWebhookUrl(defaultRoute.webhookUrl)) {
     return {
       ok: false,
