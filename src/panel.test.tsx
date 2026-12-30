@@ -181,7 +181,8 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
   test('enforces MECE 2-Tab root, max-1 status on BotList without App ID clutter, and layered Push/Pop detail & edit', async () => {
     let snap = makeSnapshot({
       bots: [SAMPLE_BOT],
-      localOrcaBots: [{ id: 'orca-1', name: 'CoderBot', dirName: 'bot-1', agent: 'claude' }],
+      localOrcaBots: [{ id: 'orca-1', name: 'CoderBot', dirName: 'bot-1', agent: 'claude' },
+        { id: 'orca-2', name: 'OtherBot', dirName: 'bot-2', agent: 'claude' }],
       stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
     })
     const updates: UpdateBotInput[] = []
@@ -201,7 +202,8 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
                 name: input.name ?? SAMPLE_BOT.name,
                 groupReplyMode: input.groupReplyMode ?? SAMPLE_BOT.groupReplyMode,
                 sessionMode: input.sessionMode ?? SAMPLE_BOT.sessionMode,
-                groupWebhookConfigured: Boolean(input.groupWebhookUrl),
+                groupWebhookConfigured: input.groupWebhookUrl !== undefined ? Boolean(input.groupWebhookUrl) : SAMPLE_BOT.groupWebhookConfigured,
+                groupWebhookUrlPreview: input.groupWebhookUrl ? 'https://group.invalid/…' : '',
                 fastWebhookConfigured: input.fastWebhookUrl !== undefined ? Boolean(input.fastWebhookUrl) : SAMPLE_BOT.fastWebhookConfigured,
                 fastWebhookUrlPreview: input.fastWebhookUrl ? 'https://fast.orca.local/…' : ''
               }
@@ -272,7 +274,10 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
       await panel.toggle({ label: '高级选项（群策略・会话模式・快路由）' })
     }
     assert.ok(panel.find({ label: '清空已保存的轻量 Webhook URL' }))
+    await panel.select({ label: '绑定 Orca Bot' }, 'OtherBot')
+    assert.ok(panel.find({ text: /仍会沿用原群聊 Webhook/ }))
     await panel.toggle({ label: '清空已保存的群聊 Webhook URL' })
+    assert.equal(panel.find({ text: /仍会沿用原群聊 Webhook/ }), null)
     await panel.toggle({ label: '清空已保存的轻量 Webhook URL' })
     await panel.press({ role: 'button', text: '保存' })
     assert.equal(updates.length, 2)

@@ -168,14 +168,48 @@ describe('Group webhook', () => {
     } finally { await f.close() }
   })
 
-  test('a changed target group URL invalidates an offline handoff', async () => {
+  for (const member of [false, true]) test('explicit primary group route for ' + (member ? 'member' : 'owner'), async () => {
+    const f = await fixture()
+    try {
+      const bot = f.store.getBot('A')!
+      await f.store.saveBot({ ...bot, groupWebhookUrl: ' ' + groupHook('A') + ' ',
+        enableMemberAccess: true, groupAccess: { group: { wake: 'all' } }, botRoutes: 'Sub=https://sub.invalid/hook' })
+      const sender = member ? { senderOpenId: 'member', senderUnionId: 'other', senderName: 'Member' } : {}
+      await f.start('A', { ...sender, text: '@mention /A task' })
+      await f.start('A', { ...sender, text: '@mention /Sub task' })
+      await f.start('A', { chatType: 'p2p', chatId: 'dm', mentions: [], text: '/A task' })
+      assert.deepEqual(f.urls, [groupHook('A'), 'https://sub.invalid/hook', bot.webhookUrl])
+    } finally { await f.close() }
+  })
+
+  test('explicit primary and topic follow-up share the group URL even without a private URL', async () => {
+    const f = await topicFixture()
+    try {
+      await f.store.saveBot({ ...f.store.getBot('A')!, webhookUrl: '', groupWebhookUrl: groupHook('A') })
+      await f.done(await f.start('A', { text: '@mention /A task' }))
+      f.advance(1)
+      await f.start('A', follow)
+      assert.deepEqual(f.urls, [groupHook('A'), groupHook('A')])
+    } finally { await f.close() }
+  })
+
+  test('ordinary handoff uses the target group URL', async () => {
+    const f = await fixture()
+    try {
+      for (const id of ['A', 'R']) await f.store.saveBot({ ...f.store.getBot(id)!, groupWebhookUrl: groupHook(id) })
+      await f.walk('AR')
+      assert.deepEqual(f.urls, [groupHook('A'), groupHook('R')])
+    } finally { await f.close() }
+  })
+
+  for (const change of ['changed', 'cleared']) test('a ' + change + ' target group URL invalidates an offline handoff', async () => {
     const f = await fixture()
     try {
       const target = f.store.getBot('R')!
       await f.store.saveBot({ ...target, groupWebhookUrl: groupHook('R') })
       f.offline.add('R')
       assert.equal((await f.done(await f.start(), 'R')).relay?.code, 'relay_target_offline')
-      await f.store.saveBot({ ...target, groupWebhookUrl: groupHook('changed') })
+      await f.store.saveBot({ ...target, groupWebhookUrl: change === 'changed' ? groupHook('changed') : undefined })
       f.offline.clear()
       await f.restart()
       await f.engine.flushPendingDeliveries()

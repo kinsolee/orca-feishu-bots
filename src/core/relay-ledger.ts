@@ -330,7 +330,8 @@ export class RelayLedger {
     const owner = this.store.peekOwnerState(bot.id)
     // Preserve existing seats and queued jobs when no group override is set.
     const fields = [bot.id, bot.domain, bot.appId, owner.ownerOpenId, owner.pairedAt, bot.targetBot, bot.webhookUrl, bot.botRoutes]
-    if (bot.groupWebhookUrl) fields.push(bot.groupWebhookUrl)
+    const groupUrl = bot.groupWebhookUrl?.trim()
+    if (groupUrl) fields.push(groupUrl)
     return digest(fields)
   }
   sourceAuthorized(r: RecordRow, bot: BotProfile) {

@@ -107,6 +107,11 @@ export function BotEditForm(props: {
             onChange={(name, custom) => updateEditDraft((d) => ({ ...d, targetBot: name, targetBotCustom: custom }))}
             onRefresh={refreshOrcaBots}
           />
+          {targetChanged && bot.groupWebhookConfigured && !draft.clearGroupWebhook && !draft.groupWebhookUrl?.trim() ? (
+            <Callout tone="warning" icon="warning">
+              <Text size="xs">更换主 Bot 后仍会沿用原群聊 Webhook。请在高级选项中核对、更换或清空群聊地址。</Text>
+            </Callout>
+          ) : null}
           <WebhookField
             label="Orca Webhook URL（留空保持不变）"
             value={draft.webhookUrl}

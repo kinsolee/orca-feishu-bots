@@ -453,8 +453,7 @@ export class RequestEngine {
       const seat = ledger.currentSeat(msg, bot)
       if (seat && seat.binding !== session.binding && !replay) this.remember(botId, msg, client, session.binding, seat)
       const route = seat?.binding === session.binding && seat.targetBot
-      const selected = route === defaultRoute.name ? defaultRoute : routes.find(r => r.name === route)
-      return admit(route && await this.topics.readable(bot, msg, client) ? selected : undefined)
+      return admit(route && await this.topics.readable(bot, msg, client) ? routes.find(r => r.name === route) : undefined)
     }
     const gate = session && msg.threadId && !msg.mentions.length && client
       ? replay ? await followup() : await this.withFollowupLock(JSON.stringify([session.epoch, msg.threadId, msg.createTimeMs]), followup)

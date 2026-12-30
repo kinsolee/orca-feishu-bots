@@ -74,9 +74,10 @@ export function resolveBotRoutes(params: {
     if (existing) existing.webhookUrl = extra.webhookUrl
     else byLower.set(key, { name: extra.name, webhookUrl: extra.webhookUrl, isDefault: false })
   }
-  // Keep explicit /name routes and saved URL reuse independent of the group default.
+  // The map shares this entry with defaultRoute, including explicit /primary commands.
   const groupUrl = chatType === 'group' && params.groupWebhookUrl?.trim()
-  return { defaultRoute: groupUrl ? { ...defaultRoute, webhookUrl: groupUrl } : defaultRoute, routes: Array.from(byLower.values()) }
+  if (groupUrl) defaultRoute.webhookUrl = groupUrl
+  return { defaultRoute, routes: Array.from(byLower.values()) }
 }
 
 export function summarizeBotRoutes(routes: readonly BotRouteEntry[]): BotRouteSummary[] {

@@ -239,7 +239,9 @@ orca automations create \
 - **Feishu Private Chat** 使用上面的 `--runs-in chat`，将 URL 填入主 Webhook（`webhookUrl`），让私聊续接同一会话。
 - **Feishu Group Topics** 复制上面的命令，将名称改为 `--name "Feishu Group Topics"`，会话参数改为 `--runs-in new`。将新 URL 填入「编辑 → 高级选项 → 群聊 Webhook」（`groupWebhookUrl`）。每次群聊默认派发都新建会话，按需用 `feishu(op="ctx", id)` 读取话题历史。交接使用目标机器人自己的群聊配置，决定卡的私聊提交仍走主 Webhook，群内续跑走群聊 Webhook。
 
-群聊地址留空不修改已有配置，勾选清空并保存即可恢复原路由。显式 `/BotName` 仍使用指定路由。更换群聊地址后，旧交接授权失效，如需使用主动消息或决定卡，请重新开启相应开关。
+私聊和决定卡提交必填主 Webhook。只配置群聊地址时，群聊仍可派发。群里显式指定 `/主Bot名` 与默认请求使用同一群聊地址，次要子路由（如 `/Sub`）仍使用各自的地址。
+
+编辑时群聊地址留空会保留原值，勾选清空并保存即可恢复原路由。首次配置、更换或清除群聊地址都会使进行中的交接授权失效。如需使用主动消息或决定卡，请重新开启相应开关。
 
 另支持可选配置 `fastWebhookUrl` 将纯只读转发摘要与空闲私聊中的纯寒暄、致谢、确认类轻消息（白名单整句匹配，已配置群聊 Webhook 的群聊默认请求不走快路由）自动分流至轻量快模型，以及本地 0 Token 斜杠指令（`/status`、`/bots`、`/cancel`、`/help`）。
 

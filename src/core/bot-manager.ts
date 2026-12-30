@@ -353,7 +353,7 @@ export class BotManager {
 
       const nextGroupWebhookUrl = input.groupWebhookUrl !== undefined
         ? normalizeOptionalWebhookUrl(input.groupWebhookUrl, '群聊路由')
-        : existing.groupWebhookUrl
+        : existing.groupWebhookUrl?.trim()
       const nextFastWebhookUrl =
         input.fastWebhookUrl !== undefined
           ? normalizeOptionalWebhookUrl(input.fastWebhookUrl, '轻量路由')
@@ -386,7 +386,7 @@ export class BotManager {
 
       const sameBinding = nextAppId === existing.appId && nextDomain === existing.domain &&
         nextTargetBot === existing.targetBot && nextWebhookUrl === existing.webhookUrl &&
-        (nextGroupWebhookUrl ?? '') === (existing.groupWebhookUrl ?? '')
+        (nextGroupWebhookUrl ?? '') === (existing.groupWebhookUrl?.trim() ?? '')
       if (sameBinding && !nextSecret && (input.enableActiveMessaging ?? existing.enableActiveMessaging) === true) {
         updated.enableActiveMessaging = true
         updated.activeNonce = existing.activeNonce ?? randomUUID()
