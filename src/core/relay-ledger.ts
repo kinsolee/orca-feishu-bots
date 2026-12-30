@@ -20,6 +20,7 @@ export interface Job {
   decision?: DecisionRef
   reason?: string
   replyOnly?: boolean
+  active?: { ref: string; part?: 'summary' | 'file'; newCard?: boolean }
   cardConfirmed?: boolean
   receipt?: { messageId: string; threadId?: string; repliedInThread: boolean }
 }
@@ -88,7 +89,8 @@ export class RelayLedger {
       id: e.id, childId: e.job!.childId, revision: e.revision, unknown: uncertain(e),
       label: (e.job!.source.relayChain ?? [e.job!.source.targetBot]).join(' → ') + ' · ' +
         (e.job!.replyOnly ? '' : (this.store.getBot(e.job!.targetId)?.name ?? '已移除') + ' · ') +
-        ({ replying: '来源答复待核对', posting: '进度卡待核对', sending: '派发待核对', notice: '提醒待核对',
+        ({ replying: e.job!.active?.part === 'file' ? '全文附件待核对' :
+            e.job!.active?.part === 'summary' ? '摘要卡待核对' : '来源答复待核对', posting: '进度卡待核对', sending: '派发待核对', notice: '提醒待核对',
           retry: '未受理', ready: '等待连接', accepted: '已受理，待保存', prepared: '待答复', card: '待派发', done: '完成' })[e.stage]
     }))
     return { groups: [...groups.values()], timeouts: { ...this.prefs.timeouts }, pending }

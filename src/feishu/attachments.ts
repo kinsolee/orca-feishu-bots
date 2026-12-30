@@ -248,7 +248,7 @@ export async function fetchTurnMessage(
 }
 
 const historyUnavailableClients = new WeakMap<FeishuClient, number>()
-const permissionDenied = (error: unknown): boolean => {
+export const permissionDenied = (error: unknown): boolean => {
   const details = error as { feishuCode?: number; feishuStatus?: number } | null
   return details?.feishuCode === 230027 || details?.feishuCode === 99991672 || details?.feishuStatus === 403
 }

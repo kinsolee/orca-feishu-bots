@@ -33,7 +33,8 @@ import {
   type UsageReportResult
 } from '../types'
 import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup } from './config-backup'
-import { generatePairingCode, parseAllowedChatIds } from './guard'
+import { handleActive } from './active-messaging'
+import { buildBotScope, generatePairingCode, parseAllowedChatIds } from './guard'
 import { normalizeFileRoots, type OutboundMessageInput } from './outbound-message'
 import { discoverLocalOrcaBots } from './orca-bots'
 import { repriceUsage } from './pricing'
@@ -74,7 +75,7 @@ export interface BotManagerOptions {
   questions?: QuestionOptions
   attachmentDirectory?: string
 }
-interface BotRuntime { client: FeishuClient; status: BotConnectionSnapshot }
+interface BotRuntime { scope: string; client: FeishuClient; status: BotConnectionSnapshot }
 
 const normalizeDomain = (raw: string | undefined, fb = FEISHU_OPEN_DOMAIN): string =>
   (raw?.trim() || fb).replace(/\/+$/, '') || fb
@@ -307,6 +308,10 @@ export class BotManager {
       autoConnect: input.autoConnect !== false
     }, this.now())
 
+    if (input.enableActiveMessaging === true) {
+      profile.enableActiveMessaging = true
+      profile.activeNonce = randomUUID()
+    }
     if (input.enableNeedsYou === true && profile.autoConnect) {
       profile.enableNeedsYou = true
       profile.needsYouSince = this.now()
@@ -375,6 +380,10 @@ export class BotManager {
 
       const sameBinding = nextAppId === existing.appId && nextDomain === existing.domain &&
         nextTargetBot === existing.targetBot && nextWebhookUrl === existing.webhookUrl
+      if (sameBinding && !nextSecret && (input.enableActiveMessaging ?? existing.enableActiveMessaging) === true) {
+        updated.enableActiveMessaging = true
+        updated.activeNonce = existing.activeNonce ?? randomUUID()
+      }
       if (sameBinding && updated.autoConnect && (input.enableNeedsYou ?? existing.enableNeedsYou) === true) {
         updated.enableNeedsYou = true
         updated.needsYouSince = existing.autoConnect && existing.enableNeedsYou && existing.needsYouSince || this.now()
@@ -462,7 +471,7 @@ export class BotManager {
       if (this.isStaleConnect(bot.id, gen)) return
     }
     const client = this.clientFactory(bot, secret)
-    const runtime: BotRuntime = { client, status: client.getStatus() }
+    const runtime: BotRuntime = { scope: buildBotScope(bot.domain, bot.id, bot.appId), client, status: client.getStatus() }
     this.runtimes.set(bot.id, runtime)
     const cleanup = async () => {
       if (this.runtimes.get(bot.id)?.client === client) this.runtimes.delete(bot.id)
@@ -640,6 +649,10 @@ export class BotManager {
     this.engine.handleBotComplete(i)
   handleBotFail = (i: { requestId: string; error: string }) => this.engine.handleBotFail(i)
   handleBotNotify = (i: { conversationKey: string; text: string }) => this.engine.handleBotNotify(i)
+  handleActive = (input: Record<string, unknown>) => handleActive(this.store, (bot) => {
+    const runtime = this.runtimes.get(bot.id)
+    return runtime?.scope === buildBotScope(bot.domain, bot.id, bot.appId) ? runtime.client : undefined
+  }, input)
   handleBotMessage = (i: OutboundMessageInput) => this.engine.handleBotMessage(i)
   handleBotContext = (i: { requestId: string }) => this.engine.handleBotContext(i)
   handleBotAttachments = (i: { requestId: string }) => this.engine.handleBotAttachments(i)

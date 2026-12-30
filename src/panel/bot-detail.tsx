@@ -138,6 +138,8 @@ export function BotEditForm(props: {
       <Collapsible title="高级选项（群策略・会话模式・快路由）" defaultOpen={false}>
         <Stack gap="sm">
           <Switch label="允许 msg 消息及纯文字最终答复（默认关闭）" checked={draft.enableOutboundMessages === true} onChange={(v) => updateEditDraft((d) => ({ ...d, enableOutboundMessages: v }))} />
+          <Switch label="主动收发及长答复附件（仅配对后可用，默认关闭）" checked={draft.enableActiveMessaging === true} onChange={(v) => updateEditDraft((d) => ({ ...d, enableActiveMessaging: v }))} />
+          {draft.enableActiveMessaging && <Text>{bot.activeRef ? `定时任务专用 ref（仅交给此主 Bot）：${bot.activeRef}` : '保存并配对后，在这里查看定时任务专用 ref。'}</Text>}
           <Switch label="Needs you 决定卡片（仅主 Bot、主人私聊，需自动连接和卡片回调）" checked={draft.enableNeedsYou === true} onChange={(v) => updateEditDraft((d) => ({ ...d, enableNeedsYou: v }))} />
           <Switch label="群附件交给 bot（默认关闭，按需下载）" checked={draft.enableAttachments === true} onChange={(v) => updateEditDraft((d) => ({ ...d, enableAttachments: v }))} />
           <Select label="附件回看时间（分钟）" value={String(draft.attachmentLookbackMinutes ?? 10)} options={[1, 5, 10, 15, 30, 60].map((minutes) => ({ value: String(minutes), label: String(minutes) }))} onChange={(v) => updateEditDraft((d) => ({ ...d, attachmentLookbackMinutes: Number(v) }))} />

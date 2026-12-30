@@ -109,10 +109,18 @@ export class BoundedCollection {
         throw new Error(`Invalid storage page index for ${this.key}`)
       }
       const pages = await Promise.all(keys.map((k) => this.storage.get(k)))
+      let chunks: string[] = []
       for (const page of pages) {
-        if (!Array.isArray(page)) throw new Error(`Missing storage page for ${this.key}`)
-        records.push(...page)
+        if (Array.isArray(page) && !chunks.length) records.push(...page)
+        else if (isPlainObject(page) && typeof page.relayChunk === 'string' && page.index === chunks.length) {
+          chunks.push(page.relayChunk)
+          if (page.last === true) {
+            records.push(JSON.parse(chunks.join('')))
+            chunks = []
+          }
+        } else throw new Error(`Missing storage page for ${this.key}`)
       }
+      if (chunks.length) throw new Error(`Incomplete storage record for ${this.key}`)
       this.activePages = keys
     }
     try {
@@ -134,10 +142,10 @@ export class BoundedCollection {
       const slot = previousPages[0]?.startsWith(`${this.pagePrefix}0:`) ? 1 : 0
       const nextPages: string[] = []
       let page: unknown[] = [], bytes = 2
-      const flushPage = async () => {
+      const flushPage = async (value: unknown = page) => {
         const pageKey = `${this.pagePrefix}${slot}:${nextPages.length}`
         nextPages.push(pageKey)
-        await writeBoundedValue(this.storage, pageKey, page)
+        await writeBoundedValue(this.storage, pageKey, value)
       }
       try {
         for (const record of records) {
@@ -146,10 +154,21 @@ export class BoundedCollection {
             await flushPage()
             page = []; bytes = 2
           }
+          // An active reply can exceed a key by itself. Keep its pages in the
+          // same inactive slot as the rest of the request or relay journal.
+          if (size + 2 > STORAGE_VALUE_BYTES && isPlainObject(record) &&
+              (record.relayBinding || (isPlainObject(record.job) && isPlainObject(record.job.source) && record.job.source.relayBinding))) {
+            const json = JSON.stringify(record)
+            const width = 30_000 // JSON escaping takes at most six bytes per UTF-16 unit.
+            for (let i = 0; i < json.length; i += width) {
+              await flushPage({ relayChunk: json.slice(i, i + width), index: i / width, last: i + width >= json.length })
+            }
+            continue
+          }
           bytes += size + (page.length ? 1 : 0)
           page.push(record)
         }
-        await flushPage()
+        if (page.length) await flushPage()
         await writeBoundedValue(this.storage, this.key, { pages: nextPages })
       } catch (err) {
         await this.removePages(nextPages)
@@ -182,7 +201,8 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
     : []
   const { finalAnswer: rawFinal, errorMessage: rawError, deliveryError: rawDelivery, relayError: rawRelayError, ...rest } = record
   const isDeepCompact = Boolean(record.compacted)
-  const finalAnswer = preview(rawFinal, isDeepCompact ? 48 : posted && !record.relayBinding ? STORED_POSTED_TEXT_LIMIT : CARD_TEXT_LIMITS.answer)
+  const finalAnswer = record.relayBinding && !isDeepCompact ? rawFinal :
+    preview(rawFinal, isDeepCompact ? 48 : posted ? STORED_POSTED_TEXT_LIMIT : CARD_TEXT_LIMITS.answer)
   const errorMessage = preview(rawError, isDeepCompact ? 80 : posted ? 200 : CARD_TEXT_LIMITS.error)
   const deliveryError = preview(rawDelivery, isDeepCompact ? 120 : 240)
   const relayError = preview(rawRelayError, isDeepCompact ? 120 : 240)
@@ -825,6 +845,20 @@ export class BridgeStore {
       )
     }
     if (rootOps.length) await settleWrites(rootOps)
+  }
+
+  // Append-only send intents. Never evict an old id to make room for a new send.
+  reserveActiveSend(digest: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      const key = `feishu-bots:active:v1:${digest.slice(0, 2)}`
+      const entries = (await this.storage.get(key)) ?? []
+      if (!Array.isArray(entries) || !entries.every((v) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v))) {
+        throw new Error('Invalid send ledger')
+      }
+      if (entries.includes(digest)) return false
+      await writeBoundedValue(this.storage, key, [...entries, digest])
+      return true
+    })
   }
 
   // --- Bot Profiles ---

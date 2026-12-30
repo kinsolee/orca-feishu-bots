@@ -21,6 +21,18 @@ export interface OutboundMessageInput {
 export const MAX_OUTBOUND_MESSAGES = 20
 export const MAX_OUTBOUND_FILE_BYTES = 30 * 1024 * 1024
 
+export type OutboundFile = Awaited<ReturnType<typeof readAllowedFile>>
+
+export function applyImageLimit(file: OutboundFile): OutboundFile {
+  return file.image && file.bytes.length > 10 * 1024 * 1024 ? { ...file, image: false } : file
+}
+
+export function fileContent(file: OutboundFile, key: string) {
+  const extension = extname(file.name).toLowerCase()
+  return { msgType: file.image ? 'image' : extension === '.mp4' ? 'media' : extension === '.opus' ? 'audio' : 'file',
+    content: JSON.stringify(file.image ? { image_key: key } : { file_key: key }) }
+}
+
 export function normalizeFileRoots(value: unknown): string[] {
   if (!Array.isArray(value) || value.some((root) => typeof root !== 'string' || !isAbsolute(root) || root.includes('\0'))) {
     throw new Error('允许发送文件的根目录必须是绝对路径数组')
@@ -136,9 +148,8 @@ export async function deliverOutboundMessage(env: DeliveryEnv, input: OutboundMe
     }
     if (file) {
       if (!client.uploadMessageFile) throw new Error('File upload transport unavailable')
-      const key = await client.uploadMessageFile(file)
-      const extension = extname(file.name).toLowerCase()
-      content = { msgType: file.image ? 'image' : extension === '.mp4' ? 'media' : extension === '.opus' ? 'audio' : 'file', content: JSON.stringify(file.image ? { image_key: key } : { file_key: key }) }
+      if (authorized.bot.enableActiveMessaging) file = applyImageLimit(file)
+      content = fileContent(file, await client.uploadMessageFile(file))
     }
     authorized = authorize()
     if (file && JSON.stringify(authorized.bot.allowedFileRoots ?? []) !== fileRoots) throw new Error('Allowed file roots changed during upload')

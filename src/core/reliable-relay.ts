@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { CARD_TEXT_LIMITS, truncateRunes } from '../feishu/cards'
 import type { BotProfile, BridgeRequestRecord as Row, RelayChange } from '../types'
+import type { RelayDelivery } from './active-delivery'
+import { activeRef } from './active-scope'
 import { attachGroupRelayPromptContext, buildRelayHandoffPrompt, validateGroupRelayRequest, type RelayBotLookupEnv } from './group-relay'
 import { buildConversationKey } from './guard'
 import { memberPayload, neutralizeMemberText, resolveMemberIdentity, senderHeader } from './member-access'
@@ -15,7 +17,7 @@ import { createKeyedSerialQueue } from './utils'
 
 interface Hooks {
   lookup(): RelayBotLookupEnv
-  answer(source: Row, mode?: 'new' | 'delivered'): Promise<CallbackOutcome>
+  answer(source: Row, mode?: 'new' | 'delivered', relay?: RelayDelivery): Promise<CallbackOutcome>
   retire(id: string): Promise<void>
   dispatched(child: Row): Promise<void>
   checkDecision(bot: string, ref: DecisionRef): Promise<boolean>
@@ -49,8 +51,10 @@ export class ReliableRelay {
   async prepare(source: Row, bot: BotProfile, input: { answer: string; type?: 'text'; relayTo?: unknown; relayPrompt?: string }) {
     if (this.ledger.get(source.requestId) || this.ledger.replaced(source.requestId) || source.relayCancelled ||
         (source.outcome && (source.outcome !== 'timeout' || source.deliveredLate))) return alreadySettledOutcome(source)
+    const active = bot.enableActiveMessaging
+      ? { ref: activeRef(bot, this.env.store.getOwnerState(bot.id)) ?? '' } : undefined
     const answer = { ...source, usage: undefined, attachments: undefined, progressHistory: [], rawText: '',
-      finalAnswer: truncateRunes(input.answer, CARD_TEXT_LIMITS.answer), finalReplyType: input.type }
+      finalAnswer: active ? input.answer : truncateRunes(input.answer, CARD_TEXT_LIMITS.answer), finalReplyType: input.type }
     let rejection: RelayCallbackResult | undefined
     await this.ledger.create(source.requestId, bot, () => {
       const result = input.relayTo === undefined ? undefined : this.validate(source, bot, input.relayTo)
@@ -58,7 +62,7 @@ export class ReliableRelay {
       // its receipt. Journal only the reply, without reserving any quota.
       if (!result || (!result.ok && !limitCodes.includes(result.code))) {
         rejection = result
-        return { source: answer, replyOnly: true, childId: source.requestId, targetId: bot.id,
+        return { source: answer, active, replyOnly: true, childId: source.requestId, targetId: bot.id,
           targetBinding: this.ledger.binding(bot), task: '', prompt: '' }
       }
       const reason = result.ok ? undefined : result.code
@@ -66,7 +70,7 @@ export class ReliableRelay {
       const root = this.env.store.peekRequest(source.rootRequestId ?? source.requestId)
       const task = truncateRunes(input.relayPrompt?.trim() || '请基于上一位机器人的群聊回复继续接力处理。', 400)
       const clean = (s: string) => target.enableMemberAccess ? neutralizeMemberText(s) : s
-      return { source: answer,
+      return { source: answer, active,
         targetId: target.id, targetBinding: this.ledger.binding(target), childId: 'req_' + randomUUID(), task, reason,
         prompt: buildRelayHandoffPrompt({ rootPrompt: clean(root?.promptText || source.promptText), fromBotName: clean(bot.name),
           previousAnswer: clean(input.answer), previousRequestId: source.requestId, handoffTask: clean(task) }) }
@@ -217,7 +221,7 @@ export class ReliableRelay {
     }
     const answering = e.stage === 'prepared' || e.stage === 'replying'
     if (answering && (!bot || !this.ledger.sourceAuthorized(source, bot) || posted?.relayCancelled ||
-        posted?.deliveryBlocked || posted?.outcome === 'failed')) return this.stop(e, '来源已取消或授权失效')
+        (posted?.deliveryBlocked && !(job.active && posted.outcome === 'completed')) || posted?.outcome === 'failed')) return this.stop(e, '来源已取消或授权失效')
     if (uncertain(e)) {
       if (manual?.confirmed !== true) return failure('relay_unknown', '结果未知，请先核对后在设置中处理')
       if (manual.action === 'abandon') return this.stop(e, '已人工放弃')
@@ -235,13 +239,30 @@ export class ReliableRelay {
     }
     // The owner's reply is independent of permission to launch the next hop.
     if (answering) {
-      const mode = manual?.action === 'delivered' ? 'delivered' : e.stage === 'replying' ? 'new' : undefined
+      const confirmed = manual?.action === 'delivered'
+      const confirmSummary = confirmed && job.active?.part === 'summary'
+      const mode = confirmed && !confirmSummary ? 'delivered' : e.stage === 'replying' || job.active?.newCard ? 'new' : undefined
+      if (mode !== 'delivered' && job.active && (!bot || !job.active.ref ||
+          activeRef(bot, store.getOwnerState(bot.id)) !== job.active.ref)) return this.stop(e, '来源主动发送授权已失效')
       if (mode !== 'delivered' && !this.hooks.lookup().isBotOnline(source.botId)) {
         return failure('relay_source_offline', '等待来源机器人连接')
       }
-      e = await this.ledger.move(e, 'replying')
-      const result = await this.hooks.answer(source, mode)
+      const active = job.active && { ...job.active, newCard: mode === 'new',
+        part: confirmSummary ? 'file' as const : job.active.part }
+      e = await this.ledger.move(e, 'replying', { job: { ...job, active } })
+      const result = await this.hooks.answer(source, mode, active && {
+        ref: active.ref, uuid: source.requestId + (source.outcome === 'timeout' ? '-late' : '-completed'),
+        fileUuid: source.requestId + '-file', part: active.part,
+        beforePart: async part => {
+          const current = e!
+          e = await this.ledger.move(current, 'replying', { job: { ...current.job!, active: { ...active, part } } })
+        }
+      })
       if (!result.ok) {
+        if (active && result.code === 'unavailable') {
+          await this.ledger.move(e, 'prepared')
+          return failure('relay_source_offline', '答复尚未发出，等待来源机器人连接')
+        }
         if (result.code === 'forbidden' || result.code === 'already_settled') return this.stop(e, '来源已取消或授权失效')
         return failure('relay_unknown', '来源答复待核对')
       }

@@ -1,13 +1,13 @@
 import { assert, describe, test } from 'orca/testing'
 import { MemoryStorage } from '../../tests/helpers'
-import type { FeishuClient, FeishuIncomingMessage } from '../feishu/types'
+import { MessageNotStarted, type FeishuClient, type FeishuIncomingMessage } from '../feishu/types'
 import type { QuestionAction } from '../feishu/needs-you'
 import { DEFAULT_GLOBAL_SETTINGS } from '../types'
 import { NeedsYou } from './needs-you'
 import type { Detail } from './needs-you-items'
 import { DAY, JOURNAL } from './relay-ledger'
 import { RequestEngine } from './request-engine'
-import { BridgeStore } from './store'
+import { BridgeStore, STORAGE_VALUE_BYTES, serializedBytes } from './store'
 import { OrcaWebhookDispatcher, type BotDispatchPayload, type BotDispatcher } from './webhook'
 
 const minute = 60_000
@@ -132,7 +132,7 @@ async function fixture(rounds = 8) {
     detail.item.version++
     detail.item.question = null
   }
-  return { storage, group, settings, calls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm,
+  return { clients, storage, group, settings, calls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm,
     get store() { return store }, get engine() { return engine }, get questions() { return questions },
     control, incoming, start, done, walk, restart, advance(ms: number) { clock += ms },
     async close() { engine.dispose(); await questions.stop() } }
@@ -806,6 +806,218 @@ describe('Reliable relay recovery regressions', () => {
         f.advance(11 * minute)
         assert.deepEqual(await f.engine.sweepTimeouts(), [row.childId])
       }
+    } finally { await f.close() }
+  })
+})
+
+describe('Active messaging with reliable relay', () => {
+  const answer = '  开头\n' + '正文🌱'.repeat(23000) + '\nEND\n'
+  async function setup(rounds = 8) {
+    const f = await fixture(rounds)
+    await f.store.saveBot({ ...f.store.getBot('A')!, enableActiveMessaging: true, activeNonce: 'example' })
+    const requestId = await f.start()
+    const client = f.clients.get('A')!
+    const files: string[] = []
+    client.uploadMessageFile = async (file, check, mode) => {
+      check?.()
+      assert.equal(mode, 'active')
+      assert.equal(file.name, 'reply.md')
+      files.push(new TextDecoder().decode(file.bytes))
+      return 'file-key'
+    }
+    const done = () => f.engine.handleBotComplete({ requestId, answer, relayTo: 'R' })
+    return { f, client, files, requestId, done }
+  }
+
+  for (const mode of ['ordinary', 'offline', 'token', 'revoked', 'transient', 'late']) test('long done and handoff: ' + mode, async () => {
+    const { f, client, files, requestId, done } = await setup()
+    try {
+      const patch = client.patchCard
+      let blocked = mode === 'token'
+      client.patchCard = async (...args) => {
+        if (blocked) throw new MessageNotStarted()
+        return patch(...args)
+      }
+      f.behavior.revoked = mode === 'revoked'
+      f.behavior.transient = mode === 'transient'
+      if (mode === 'late') {
+        f.advance(11 * minute)
+        await f.engine.sweepTimeouts()
+      }
+      if (mode === 'offline') f.offline.add('A')
+      const result = await done()
+      if (mode === 'offline' || mode === 'token') {
+        assert.equal(f.calls.length, 1)
+        assert.equal(files.length, 0)
+        assert.equal(f.control().pending[0]?.unknown, false)
+        assert.equal(f.store.getRequest(requestId)?.outcome, undefined)
+        f.offline.clear()
+        blocked = false
+        await f.store.clearHistoryAndStats()
+        await f.restart()
+      } else assert.equal(result.relay?.ok, true)
+      assert.equal(files.length, 1)
+      assert.ok(files[0] === answer)
+      if (mode === 'revoked' || mode === 'late') {
+        assert.ok(f.replies[0].content.includes('reply.md'))
+        assert.equal(f.replies[0].uuid, requestId + (mode === 'late' ? '-late' : '-completed'))
+      } else assert.ok(f.rendered.at(-1)?.includes('reply.md'))
+      const file = f.replies.find(r => r.msgType === 'file')
+      assert.equal(file?.messageId, 'm-1')
+      assert.equal(file?.replyInThread, true)
+      assert.equal(f.calls.length, 2)
+      await f.restart()
+      assert.ok((await f.engine.handleBotContext({ requestId })).context === answer)
+      assert.equal((await done()).code, 'already_settled')
+      assert.equal(f.calls.length, 2)
+      assert.equal(files.length, 1)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  for (const mode of ['delivered', 'retry file', 'retry card']) test('unknown long answer: ' + mode, async () => {
+    const { f, files, requestId, done } = await setup()
+    try {
+      f.behavior.revoked = mode === 'retry card'
+      f.behavior.failReply = true
+      assert.equal((await done()).relay?.code, 'relay_unknown')
+      const row = f.control().pending[0]
+      assert.equal(row.unknown, true)
+      assert.equal(f.calls.length, 1)
+      const first = f.replies[0]
+      assert.equal(first.msgType, mode === 'retry card' ? 'interactive' : 'file')
+      f.behavior.failReply = false
+      await f.restart()
+      await f.engine.flushPendingDeliveries()
+      assert.equal(f.replies.length, 1)
+      assert.equal(f.calls.length, 1)
+      assert.equal((await done()).code, 'already_settled')
+      assert.equal(f.control().pending[0]?.revision, row.revision)
+      const confirm = () => f.engine.reliable.change({ retry: row.id, revision: row.revision,
+        confirmed: true, action: mode === 'delivered' ? 'delivered' : undefined })
+      await Promise.all([confirm(), confirm()])
+      await f.restart()
+      assert.equal(f.patches.length, 1)
+      assert.equal(f.calls.length, 2)
+      assert.equal(f.store.getRequest(requestId)?.deliveryBlocked, undefined)
+      assert.ok((await f.engine.handleBotContext({ requestId })).context === answer)
+      assert.equal(files.length, mode === 'retry file' ? 2 : 1)
+      assert.ok(files.every(x => x === answer))
+      if (mode !== 'delivered') assert.equal(f.replies[1].uuid, first.uuid)
+      assert.deepEqual(f.replies.map(r => r.msgType), mode === 'delivered' ? ['file', 'interactive'] :
+        mode === 'retry file' ? ['file', 'file', 'interactive'] : ['interactive', 'interactive', 'file', 'interactive'])
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('crash during summary PATCH retains the complete intent and never auto-replays', async () => {
+    const { f, client, requestId, files, done } = await setup()
+    try {
+      let snapshot: typeof f.storage.data | undefined
+      client.patchCard = async () => {
+        snapshot = structuredClone(f.storage.data)
+        throw new Error('lost receipt')
+      }
+      await done()
+      assert.ok(snapshot)
+      f.storage.data.clear()
+      for (const [k, v] of snapshot!) f.storage.data.set(k, v)
+      await f.restart()
+      await f.engine.flushPendingDeliveries()
+      const row = f.control().pending[0]
+      assert.equal(row?.unknown, true)
+      assert.equal(f.calls.length, 1)
+      assert.equal(f.replies.length, 0)
+      assert.ok(f.engine.reliable.ledger.get(requestId)?.job?.source.finalAnswer === answer)
+      await f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true })
+      assert.ok(files[0] === answer)
+      assert.equal(f.calls.length, 2)
+    } finally { await f.close() }
+  })
+
+  test('confirmed summary sends only the missing attachment before handoff', async () => {
+    const { f, files, done } = await setup()
+    try {
+      f.behavior.revoked = f.behavior.failReply = true
+      assert.equal((await done()).relay?.code, 'relay_unknown')
+      assert.equal(files.length, 0)
+      await f.store.clearHistoryAndStats()
+      await f.restart()
+      const row = f.control().pending[0]
+      assert.ok(row.label.includes('摘要卡待核对'))
+      f.behavior.failReply = false
+      await f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: true, action: 'delivered' })
+      assert.equal(files.length, 1)
+      assert.ok(files[0] === answer)
+      assert.deepEqual(f.replies.map(r => r.msgType), ['interactive', 'file', 'interactive'])
+      assert.equal(f.calls.length, 2)
+    } finally { await f.close() }
+  })
+
+  test('lost progress card with HTTP 410 falls back at the original anchor', async () => {
+    const { f, client, files, done } = await setup()
+    try {
+      client.patchCard = async () => { throw Object.assign(new Error('gone'), { feishuStatus: 410 }) }
+      assert.equal((await done()).relay?.ok, true)
+      assert.equal(f.replies[0].messageId, 'm-1')
+      assert.equal(f.replies[0].replyInThread, true)
+      assert.ok(files[0] === answer)
+      assert.equal(f.calls.length, 2)
+    } finally { await f.close() }
+  })
+
+  test('interrupted multi-page intent keeps the previous complete revision', async () => {
+    const { f, requestId, done, files } = await setup()
+    try {
+      f.offline.add('A')
+      await done()
+      const row = f.control().pending[0]
+      let pages = 0
+      f.storage.onSet = key => {
+        if (key.startsWith(JOURNAL + ':page:') && ++pages === 2) throw new Error('page interrupted')
+      }
+      f.offline.clear()
+      await assert.rejects(() => f.engine.reliable.change({ retry: row.id, revision: row.revision, confirmed: false }), /page interrupted/)
+      assert.equal(f.calls.length, 1)
+      assert.equal(files.length, 0)
+      f.storage.onSet = undefined
+      for (const value of f.storage.data.values()) assert.ok(serializedBytes(value) <= STORAGE_VALUE_BYTES)
+      await f.restart()
+      assert.ok(files[0] === answer)
+      assert.equal(f.calls.length, 2)
+      assert.ok((await f.engine.handleBotContext({ requestId })).context === answer)
+    } finally { await f.close() }
+  })
+
+  test('disabling active messaging while offline cannot downgrade a saved attachment to a preview', async () => {
+    const { f, done, files } = await setup()
+    try {
+      f.offline.add('A')
+      await done()
+      await f.store.saveBot({ ...f.store.getBot('A')!, enableActiveMessaging: false })
+      f.offline.clear()
+      await f.restart()
+      assert.equal(f.calls.length, 1)
+      assert.equal(files.length + f.patches.length + f.replies.length, 0)
+      assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('rolling back unsent done preserves concurrent reaction and usage', async () => {
+    const { f, client, requestId, done } = await setup(0)
+    try {
+      const counts = { input: 1, output: 0, total: 1, cacheRead: 0, cacheWrite: 0 }
+      const usage = { primary: counts, total: counts, downstream: counts, costUsd: null,
+        byModel: [], pricingVersion: 'example', attributedAt: 123, status: 'final' as const }
+      client.patchCard = async () => {
+        await f.store.updateRequest(requestId, r => ({ ...r, reactionId: 'reaction', usage }))
+        throw new MessageNotStarted()
+      }
+      assert.equal((await done()).code, 'unavailable')
+      const restored = f.store.getRequest(requestId)
+      assert.equal(restored?.outcome, undefined)
+      assert.equal(restored?.reactionId, 'reaction')
+      assert.deepEqual(restored?.usage, usage)
     } finally { await f.close() }
   })
 })

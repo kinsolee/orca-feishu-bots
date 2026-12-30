@@ -1,5 +1,9 @@
 // Delivery helpers for Feishu cards: in-place quoted reply vs owner-dm private reply,
 // terminal card patching/fallback, late post-timeout delivery, and proactive notify delivery.
+import { MessageNotStarted } from '../feishu/types'
+import { postAnswer, retryDone, uncertainMessage, type RelayDelivery } from './active-delivery'
+import { activeRef } from './active-scope'
+import { permissionDenied } from '../feishu/attachments'
 import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from '../bridge/callback-server'
 import { buildNotifyCard, buildStageCard, type BuildStageCardParams } from '../feishu/cards'
@@ -239,27 +243,72 @@ async function recordDeliveryFailure(env: DeliveryEnv, staged: BridgeRequestReco
   return { ok: false, code: 'delivery_failed', message }
 }
 
-export async function deliverTerminalCard(env: DeliveryEnv, staged: BridgeRequestRecord): Promise<CallbackOutcome> {
+const lateNote = '该请求此前已等待超时，以下是 Bot 稍后回传的结果。'
+interface ActiveCompletion { answer: string; canPatch: boolean; ref?: string; relay?: RelayDelivery }
+
+async function deliverOnce(env: DeliveryEnv, record: BridgeRequestRecord, client: FeishuClient,
+  auth: Extract<ReturnType<typeof authorizeRecordDelivery>, { ok: true }>,
+  ownerDm: BridgeRequestRecord['ownerDm'], active: ActiveCompletion) {
+  const ref = active.ref
+  const check = () => {
+    const current = authorizeRecordDelivery(env, record)
+    if (env.getClient(record.botId) !== client) throw new MessageNotStarted()
+    if (!current.ok || !ref ||
+      activeRef(current.bot, current.ownerState) !== ref ||
+      current.bot.groupReplyMode !== auth.bot.groupReplyMode || current.bot.appId !== record.appId ||
+      current.ownerState.ownerDmChatId !== auth.ownerState.ownerDmChatId) throw new Error('Delivery authorization changed')
+  }
+  // A progress card that fell back outside the topic must never receive the answer.
+  const sameDestination = ownerDm ? Boolean(record.ownerDm) : !record.threadId || record.repliedInThread !== false
+  const progress = active.canPatch && sameDestination ? record.progressMessageId : undefined
+  const destination = ownerDm
+    ? { client, check, target: { receiveIdType: 'open_id' as const, receiveId: ownerDm.openId } }
+    : { client, check, anchor: record.messageId, inThread: Boolean(record.threadId) }
+  try {
+    const reply = await postAnswer({ ...destination, relay: active.relay }, active.answer,
+      record.finalReplyType === 'text' && Boolean(auth.bot.enableOutboundMessages),
+      finalAnswer => buildRecordCard(record, auth.bot, { stage: 'completed', finalAnswer, note: record.deliveredLate ? lateNote : undefined }, ownerDm),
+      progress, record.repliedInThread)
+    return { ok: true as const, reply, patched: reply.messageId === progress }
+  } catch (error) {
+    if (error instanceof MessageNotStarted) return { ok: false as const, retryable: true as const }
+    const message = permissionDenied(error) ? '飞书权限不足，请检查消息发送和文件上传权限，核对已送达部分。' : uncertainMessage
+    return { ok: false as const, error: message }
+  }
+}
+
+export async function deliverTerminalCard(env: DeliveryEnv, staged: BridgeRequestRecord, active?: ActiveCompletion): Promise<CallbackOutcome> {
   const outcome = staged.outcome!
   const auth = authorizeRecordDelivery(env, staged)
   if (!auth.ok) return markDeliveryBlocked(env, staged, auth.message)
   const client = env.getClient(auth.bot.id)
-  if (!client) return recordDeliveryFailure(env, staged, 'Feishu transport not connected')
+  if (!client) return active ? retryDone : recordDeliveryFailure(env, staged, 'Feishu transport not connected')
 
   const effectiveOwnerDm = resolveEffectiveOwnerDm(staged, auth.bot, auth.ownerState)
-  const card = buildRecordCard(
-    staged, auth.bot,
-    { stage: outcome, progressHistory: staged.progressHistory, finalAnswer: staged.finalAnswer, errorMessage: staged.errorMessage },
-    effectiveOwnerDm
-  )
-  const sent = staged.finalReplyType === 'text' && outcome === 'completed' && auth.bot.enableOutboundMessages
-    ? await deliverFinalText(env, client, staged, effectiveOwnerDm, staged.finalAnswer ?? '', `${staged.requestId}-${outcome}`, card)
-    : await deliverCardPatchOrNew({
-    env, client, record: staged, effectiveOwnerDm,
-    canPatch: Boolean(staged.progressMessageId && (!effectiveOwnerDm || staged.ownerDm)),
-    patchCard: card, fallbackCard: card, uuid: `${staged.requestId}-${outcome}`, usePostNewFallback: false
-  })
-  if (!sent.ok) return recordDeliveryFailure(env, staged, sent.error)
+  let sent
+  if (active) {
+    sent = await deliverOnce(env, staged, client, auth, effectiveOwnerDm, active)
+    if (!sent.ok && sent.retryable) return retryDone
+  } else {
+    const card = buildRecordCard(
+      staged, auth.bot,
+      { stage: outcome, progressHistory: staged.progressHistory, finalAnswer: staged.finalAnswer, errorMessage: staged.errorMessage },
+      effectiveOwnerDm
+    )
+    const uuid = `${staged.requestId}-${outcome}`
+    sent = staged.finalReplyType === 'text' && outcome === 'completed' && auth.bot.enableOutboundMessages
+      ? await deliverFinalText(env, client, staged, effectiveOwnerDm, staged.finalAnswer ?? '', uuid, card)
+      : await deliverCardPatchOrNew({
+        env, client, record: staged, effectiveOwnerDm,
+        canPatch: Boolean(staged.progressMessageId && (!effectiveOwnerDm || staged.ownerDm)),
+        patchCard: card, fallbackCard: card, uuid, usePostNewFallback: false
+      })
+  }
+  if (!sent.ok) {
+    if (!active) return recordDeliveryFailure(env, staged, sent.error)
+    await env.store.updateRequest(staged.requestId, cur => ({ ...cur, status: 'posted', deliveryError: sent.error, updatedAt: env.now() }))
+    return { ok: false, code: 'delivery_failed', message: sent.error }
+  }
 
   const postedAt = env.now()
   await env.store.updateRequest(staged.requestId, (cur) => ({
@@ -271,7 +320,7 @@ export async function deliverTerminalCard(env: DeliveryEnv, staged: BridgeReques
     requestId: staged.requestId, messageId: staged.messageId, reactionId: staged.reactionId,
     addDone: outcome === 'completed' && !effectiveOwnerDm
   })
-  return { ok: true }
+  return { ok: true, ...(active && staged.deliveredLate && !sent.patched ? { delivery: 'new_message' as const } : {}) }
 }
 
 export async function deliverLateResult(
@@ -305,7 +354,7 @@ export async function deliverLateResult(
       env, client, record: existing, effectiveOwnerDm,
       canPatch: Boolean(existing.status !== 'posted' && existing.progressMessageId && (!effectiveOwnerDm || existing.ownerDm)),
       patchCard: buildRecordCard(existing, auth.bot, base, effectiveOwnerDm),
-      fallbackCard: buildRecordCard(existing, auth.bot, { ...base, note: '该请求此前已等待超时，以下是 Bot 稍后回传的结果。' }, effectiveOwnerDm),
+      fallbackCard: buildRecordCard(existing, auth.bot, { ...base, note: lateNote }, effectiveOwnerDm),
       uuid: `${requestId}-late`, usePostNewFallback: !existing.relayBinding
     })
     if (!sent.ok) {
