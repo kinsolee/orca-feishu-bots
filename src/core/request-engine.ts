@@ -5,6 +5,8 @@ import { ATTACHMENT_DOWNLOAD_TIMEOUT_MS, ATTACHMENT_RETENTION_MS, attachmentMani
 import { cleanupAttachments, downloadAttachments } from './attachment-files'
 import { MemberNoticeThrottle, MemberRateLimiter, memberPayload, neutralizeMemberText, rosterLabels, safeMemberLabel, senderHeader, resolveMemberIdentity } from './member-access'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
+import { activeRef } from './active-scope'
+import { uncertainMessage } from './active-delivery'
 import { deliverOutboundMessage, type OutboundMessageInput } from './outbound-message'
 import { buildLocalCommandCard, buildNoticeCard } from '../feishu/cards'
 import { buildMessageContext, CONTEXT_LIMITS, preparePromptWithContext } from '../feishu/context'
@@ -1123,16 +1125,25 @@ export class RequestEngine {
     const existing = this.env.store.getRequest(requestId)
     if (!existing || existing.kind === 'notify') return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }
     const details = detail(existing)
-    if (!this.env.store.getBot(existing.botId)?.enableOutboundMessages) details.finalReplyType = undefined
-    if (existing.outcome === 'timeout' && outcome !== 'timeout' && !existing.deliveredLate) {
+    const bot = this.env.store.getBot(existing.botId)
+    if (!bot?.enableOutboundMessages) details.finalReplyType = undefined
+    const active = outcome === 'completed' && bot?.enableActiveMessaging ? {
+      answer: details.finalAnswer ?? '', canPatch: existing.status !== 'posted',
+      ref: activeRef(bot, this.env.store.getOwnerState(bot.id))
+    } : undefined
+    const late = existing.outcome === 'timeout' && outcome !== 'timeout' && !existing.deliveredLate
+    if (late && !active) {
       return deliverLateResult(this.deliveryEnv(), this.lateDeliveries, existing, outcome, details)
     }
-    if (existing.status === 'posted' || existing.outcome) return alreadySettledOutcome(existing)
+    if (!late && (existing.status === 'posted' || existing.outcome)) return alreadySettledOutcome(existing)
 
     const completedAt = this.env.now(), { finalAnswer, finalReplyType, errorMessage } = details
     const staged = await this.env.store.updateRequest(requestId, (cur) => ({
       ...cur, status: outcome, outcome, finalAnswer: finalAnswer ?? cur.finalAnswer, finalReplyType,
-      errorMessage: errorMessage ?? cur.errorMessage, completedAt, updatedAt: completedAt
+      errorMessage: late ? undefined : errorMessage ?? cur.errorMessage, completedAt, updatedAt: completedAt,
+      // Commit the intent before the first network call. Reconnect must never replay a compacted preview.
+      ...(active ? { deliveryBlocked: true, deliveryError: uncertainMessage } : {}),
+      ...(late ? { deliveredLate: true } : {})
     }))
     if (!staged) return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }
     this.clearTimer(requestId)
@@ -1140,7 +1151,7 @@ export class RequestEngine {
     if (outcome === 'timeout' || outcome === 'failed') {
       this.env.onNotify?.(`Feishu Bots 请求${outcome === 'timeout' ? '超时' : '失败'}`, `${staged.requestId}: ${staged.errorMessage ?? ''}`.slice(0, 140))
     }
-    const result = await deliverTerminalCard(this.deliveryEnv(), staged)
+    const result = await deliverTerminalCard(this.deliveryEnv(), staged, active)
     this.env.onRequestSettled?.(requestId)
     this.env.emitSnapshot()
     return result

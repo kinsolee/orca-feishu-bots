@@ -14,6 +14,7 @@ import {
   type RegistrationSnapshot,
   type SetupSnapshot
 } from '../types'
+import { activeRef } from './active-scope'
 import { parseAllowedChatIds } from './guard'
 import { buildKnownWebhookBots, maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
 import type { BridgeStore } from './store'
@@ -115,6 +116,8 @@ export function buildBridgeSnapshot(params: {
       routes: summarizeBotRoutes(routes),
       allowedChatIds: parseAllowedChatIds(bot.allowedChatIds),
       enableOutboundMessages: bot.enableOutboundMessages === true,
+      activeRef: activeRef(bot, rawOwner),
+      enableActiveMessaging: bot.enableActiveMessaging === true,
       enableNeedsYou: bot.enableNeedsYou === true,
       enableAttachments: bot.enableAttachments === true,
       attachmentLookbackMinutes: bot.attachmentLookbackMinutes ?? 10,

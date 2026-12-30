@@ -824,6 +824,20 @@ export class BridgeStore {
     if (rootOps.length) await settleWrites(rootOps)
   }
 
+  // Append-only send intents. Never evict an old id to make room for a new send.
+  reserveActiveSend(digest: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      const key = `feishu-bots:active:v1:${digest.slice(0, 2)}`
+      const entries = (await this.storage.get(key)) ?? []
+      if (!Array.isArray(entries) || !entries.every((v) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v))) {
+        throw new Error('Invalid send ledger')
+      }
+      if (entries.includes(digest)) return false
+      await writeBoundedValue(this.storage, key, [...entries, digest])
+      return true
+    })
+  }
+
   // --- Bot Profiles ---
 
   listBots(): BotProfile[] {

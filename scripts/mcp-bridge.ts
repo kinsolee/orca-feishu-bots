@@ -54,7 +54,7 @@ async function forwardToWorker(msg: Record<string, unknown>): Promise<Record<str
     } catch (err) {
       cachedRuntime = null
       const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')
-      if (isTimeout || attempt === 1) throw err
+      if (isTimeout || attempt === 1 || (params?.name === 'feishu' && params.arguments?.op === 'send')) throw err
       continue
     }
     if (res.status === 401 && attempt === 0) {

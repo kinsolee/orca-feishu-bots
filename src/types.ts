@@ -70,6 +70,7 @@ export interface BotCoreFields {
   groupAccess?: Record<string, GroupAccess>
   memberRejectionText?: string
   enableOutboundMessages?: boolean
+  enableActiveMessaging?: boolean
   enableNeedsYou?: boolean
   enableAttachments?: boolean
   attachmentLookbackMinutes?: number
@@ -82,6 +83,7 @@ export interface BotCoreFields {
 
 /** Persisted per-bot profile stored in `storage:own`. App Secret is stored separately in `secrets:own`. */
 export interface BotProfile extends BotCoreFields {
+  activeNonce?: string
   needsYouSince?: number
   id: string
   createdAt: number
@@ -421,6 +423,7 @@ export interface BotStats {
 export interface BotProfileSnapshot
   extends Omit<BotCoreFields, 'webhookUrl' | 'fastWebhookUrl' | 'botRoutes' | 'allowedChatIds'> {
   id: string
+  activeRef?: string
   hasAppSecret: boolean
   webhookConfigured: boolean
   webhookUrlPreview: string

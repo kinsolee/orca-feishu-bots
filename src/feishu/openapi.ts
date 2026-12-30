@@ -140,7 +140,7 @@ export class FeishuOpenApiClient {
         body: payload instanceof FormData ? payload : payload ? JSON.stringify(payload) : undefined, signal: deadline
       })
       const body = (await res.json()) as { code?: number; msg?: string; data?: T } & T
-      if (attempt === 0 && (body?.code === 99991663 || body?.code === 99991661)) {
+      if (attempt === 0 && (!check || res.status < 500) && (body?.code === 99991663 || body?.code === 99991661)) {
         if (this.tokenCache?.token === token) this.tokenCache = null
         continue
       }
@@ -216,6 +216,23 @@ export class FeishuOpenApiClient {
       )
       return parseRawMessageItems(data.items)
     })
+  }
+
+  async getGroupName(chatId: string, signal: AbortSignal): Promise<string> {
+    const data = await this.apiRequest<{ name?: string; chat_mode?: string }>(
+      'GET', `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`, undefined, signal)
+    if (!data.name || (data.chat_mode !== 'group' && data.chat_mode !== 'topic')) throw new Error('Group unavailable')
+    return data.name
+  }
+
+  async recentMessages(containerId: string, thread: boolean, limit: number, signal: AbortSignal): Promise<FeishuMessageItem[]> {
+    const query = new URLSearchParams({ container_id_type: thread ? 'thread' : 'chat', container_id: containerId,
+      sort_type: 'ByCreateTimeDesc', page_size: String(limit) })
+    const data = await this.apiRequest<{ items?: unknown }>('GET', `/open-apis/im/v1/messages?${query}`, undefined, signal)
+    if (!Array.isArray(data.items)) throw new Error('Missing history')
+    const items = parseRawMessageItems(data.items)
+    if (items.length !== data.items.length) throw new Error('Incomplete history')
+    return items.slice(0, limit)
   }
 
   async listAttachmentMessages(params: { containerId: string; thread: boolean; after: number; before: number }, signal?: AbortSignal): Promise<{ items: FeishuMessageItem[]; incomplete: boolean }> {
@@ -345,23 +362,23 @@ export class FeishuOpenApiClient {
     })
   }
 
-  async sendMessage(p: { target: FeishuReceiveTarget; msgType: string; content: string; uuid: string }): Promise<FeishuReplyResult> {
+  async sendMessage(p: { target: FeishuReceiveTarget; msgType: string; content: string; uuid: string }, check?: () => void): Promise<FeishuReplyResult> {
     const data = await retryOutboundRequest(() => this.apiRequest<{ message_id?: string }>('POST', `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(p.target.receiveIdType)}`, {
       receive_id: p.target.receiveId, msg_type: p.msgType, content: p.content, uuid: p.uuid
-    }), this.sleep)
+    }, undefined, check), this.sleep)
     if (!data.message_id) throw new Error('Feishu message create returned no message_id')
     return { messageId: data.message_id, repliedInThread: false }
   }
 
-  async replyMessage(p: { messageId: string; msgType: string; content: string; replyInThread: boolean; uuid: string }): Promise<FeishuReplyResult> {
+  async replyMessage(p: { messageId: string; msgType: string; content: string; replyInThread: boolean; uuid: string }, check?: () => void): Promise<FeishuReplyResult> {
     const data = await retryOutboundRequest(() => this.apiRequest<{ message_id?: string; thread_id?: string }>('POST', `/open-apis/im/v1/messages/${encodeURIComponent(p.messageId)}/reply`, {
       msg_type: p.msgType, content: p.content, reply_in_thread: p.replyInThread, uuid: p.uuid
-    }), this.sleep)
+    }, undefined, check), this.sleep)
     if (!data.message_id) throw new Error('Feishu reply returned no message_id')
     return { messageId: data.message_id, threadId: data.thread_id, repliedInThread: p.replyInThread }
   }
 
-  async uploadMessageFile(p: { name: string; bytes: Uint8Array; image: boolean }): Promise<string> {
+  async uploadMessageFile(p: { name: string; bytes: Uint8Array; image: boolean }, check?: () => void): Promise<string> {
     const form = new FormData()
     if (p.image) form.set('image_type', 'message')
     else {
@@ -371,7 +388,7 @@ export class FeishuOpenApiClient {
       form.set('file_name', p.name)
     }
     form.set(p.image ? 'image' : 'file', new Blob([new Uint8Array(p.bytes)]), p.name)
-    const data = await this.apiRequest<{ file_key?: string; image_key?: string }>('POST', `/open-apis/im/v1/${p.image ? 'images' : 'files'}`, form)
+    const data = await this.apiRequest<{ file_key?: string; image_key?: string }>('POST', `/open-apis/im/v1/${p.image ? 'images' : 'files'}`, form, undefined, check)
     const key = p.image ? data.image_key : data.file_key
     if (!key) throw new Error('Feishu upload returned no resource key')
     return key

@@ -34,6 +34,9 @@ export interface CallbackOutcome {
   context?: string
   attachments?: DownloadedAttachment[]
   failed?: FailedAttachment[]
+  groups?: { group: string; name: string }[]
+  next?: number
+  messages?: import('../core/active-messaging').RecentMessage[]
   message_id?: string
   relay?: RelayCallbackResult
 }
@@ -45,6 +48,7 @@ export interface CallbackHandlers {
   onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
   onContext?(input: { requestId: string }): Promise<CallbackOutcome>
   onAttachments?(input: { requestId: string }): Promise<CallbackOutcome>
+  onActive?(input: Record<string, unknown>): Promise<CallbackOutcome>
   onMessage?(input: OutboundMessageInput): Promise<CallbackOutcome>
 }
 
@@ -53,6 +57,7 @@ export interface CallbackServerOptions {
   token?: string
   runtimeFilePath?: string | null
   legacyTools?: boolean
+  activeEnabled?: () => boolean
   outboundMessagesEnabled?: () => boolean
   handlers: CallbackHandlers
   log?: (msg: string) => void
@@ -61,7 +66,7 @@ export interface CallbackServerOptions {
 
 export interface CallbackRuntimeDescriptor { callbackUrl: string; token: string; pid: number; updatedAt: number }
 
-type CallbackKind = 'progress' | 'complete' | 'fail' | 'notify' | 'context' | 'message' | 'attachments'
+type CallbackKind = 'active' | 'progress' | 'complete' | 'fail' | 'notify' | 'context' | 'message' | 'attachments'
 const MAX_BODY_BYTES = 1024 * 1024
 const STATUS_BY_CODE: Record<NonNullable<CallbackOutcome['code']>, number> = {
   not_found: 404, already_settled: 409, forbidden: 403, unavailable: 503, delivery_failed: 502, invalid_params: 400
@@ -156,8 +161,22 @@ export const LEGACY_MCP_TOOLS = LEGACY_TOOL_SPECS.map(([name, description, props
 }))
 
 export const MCP_TOOLS = COMPACT_MCP_TOOLS
-export const getMcpTools = (legacy = process.env.ORCA_FEISHU_LEGACY_TOOLS === '1', outbound = false) =>
-  legacy ? LEGACY_MCP_TOOLS : outbound ? OUTBOUND_MCP_TOOLS : COMPACT_MCP_TOOLS
+export function getMcpTools(legacy = process.env.ORCA_FEISHU_LEGACY_TOOLS === '1', outbound = false, active = false) {
+  if (legacy) return LEGACY_MCP_TOOLS
+  const tools = outbound ? OUTBOUND_MCP_TOOLS : COMPACT_MCP_TOOLS
+  if (!active) return tools
+  const base = tools[0]
+  return [{ ...base,
+    description: base.description + '|find(bot,ref,offset?)|read(bot,ref,group,thread?,limit?)|send(bot,ref,id,group=alias|owner,thread?,ty=text|md|file,t?,f?). thread=message id. Never retry uncertain sends.',
+    inputSchema: { ...base.inputSchema, properties: {
+      ...base.inputSchema.properties,
+      op: { type: 'string', enum: [...base.inputSchema.properties.op.enum, 'find', 'read', 'send'] },
+      bot: { type: 'string' }, ref: { type: 'string' }, group: { type: 'string' }, thread: { type: 'string' },
+      limit: { type: 'integer', minimum: 1, maximum: 50 }, offset: { type: 'integer', minimum: 0 },
+      ty: { type: 'string', enum: ['text', 'md', 'file'] }, f: { type: 'string' }
+    } }
+  }]
+}
 
 let cachedVersion: Promise<string> | null = null
 const getPackageVersion = (): Promise<string> =>
@@ -233,6 +252,7 @@ export class LocalCallbackServer {
   private readonly handlers: CallbackHandlers
   private readonly log: (msg: string) => void
   private readonly onActivity: () => void
+  private readonly activeEnabled: () => boolean
   private readonly outboundMessagesEnabled: () => boolean
   private server: Server | null = null
   private callbackUrl: string | null = null
@@ -245,6 +265,7 @@ export class LocalCallbackServer {
     this.handlers = options.handlers
     this.log = options.log ?? (() => undefined)
     this.onActivity = options.onActivity ?? (() => undefined)
+    this.activeEnabled = options.activeEnabled ?? (() => false)
     this.outboundMessagesEnabled = options.outboundMessagesEnabled ?? (() => false)
   }
 
@@ -307,6 +328,10 @@ export class LocalCallbackServer {
   }
 
   private async dispatchCallback(kind: CallbackKind, body: Record<string, unknown>): Promise<CallbackOutcome> {
+    if (kind === 'active') {
+      if (!this.activeEnabled() || !this.handlers.onActive) return { ok: false, code: 'forbidden', message: '主动收发未开启' }
+      return this.handlers.onActive(body)
+    }
     if (kind === 'message') {
       const invalid: CallbackOutcome = { ok: false, code: 'invalid_params', message: 'msg requires exactly one id or ck, ty=text|md|file, and t or f' }
       if (!this.outboundMessagesEnabled() || !this.handlers.onMessage) return { ok: false, code: 'forbidden', message: 'Outbound messages are disabled' }
@@ -368,7 +393,7 @@ export class LocalCallbackServer {
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} }
     if (method === 'tools/list') {
       const useLegacy = this.legacyTools ?? process.env.ORCA_FEISHU_LEGACY_TOOLS === '1'
-      return { jsonrpc: '2.0', id, result: { tools: getMcpTools(useLegacy, this.outboundMessagesEnabled()) } }
+      return { jsonrpc: '2.0', id, result: { tools: getMcpTools(useLegacy, this.outboundMessagesEnabled(), this.activeEnabled()) } }
     }
     if (method === 'tools/call') {
       const params = isPlainObject(body.params) ? body.params : {}
@@ -377,11 +402,12 @@ export class LocalCallbackServer {
       let kind: CallbackKind | undefined
       if (toolName === 'feishu') {
         const op = typeof args.op === 'string' ? args.op.trim() : ''
-        kind = op === 'msg' && this.outboundMessagesEnabled() ? 'message' : Object.prototype.hasOwnProperty.call(OP_TO_KIND, op) ? OP_TO_KIND[op] : undefined
+        if (['find', 'read', 'send'].includes(op) && this.activeEnabled()) kind = 'active'
+        else kind = op === 'msg' && this.outboundMessagesEnabled() ? 'message' : Object.prototype.hasOwnProperty.call(OP_TO_KIND, op) ? OP_TO_KIND[op] : undefined
         if (!kind) {
           const outcome: CallbackOutcome = {
             ok: false, code: 'invalid_params', error: 'invalid_op',
-            message: `Missing or invalid op (expected: done, fail, prog, notify, ctx, att${this.outboundMessagesEnabled() ? ', msg' : ''})`
+            message: `Missing or invalid op (expected: done, fail, prog, notify, ctx, att${this.outboundMessagesEnabled() ? ', msg' : ''}${this.activeEnabled() ? ', find, read, send' : ''})`
           }
           return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify(outcome) }] } }
         }
