@@ -3,6 +3,7 @@
 // incremental byte accounting, O(1) LRU eviction, and 80ms write-behind coalescing).
 import type { JsonValue } from 'orca/host'
 import { CARD_TEXT_LIMITS, truncateRunes } from '../feishu/cards'
+import { assertValidNeedsYouMode, resolveNeedsYouMode } from '../types'
 import type {
   BotProfile,
   BridgeRequestRecord,
@@ -409,7 +410,12 @@ export class BridgeStore {
 
     this.botsMap.clear()
     if (Array.isArray(rawBots)) {
-      for (const item of rawBots) if (isPlainObject(item) && typeof item.id === 'string' && item.id) this.botsMap.set(item.id, item as unknown as BotProfile)
+      for (const item of rawBots) {
+        if (!isPlainObject(item) || typeof item.id !== 'string' || !item.id) continue
+        const bot = item as unknown as BotProfile
+        if (bot.needsYouMode !== undefined) bot.enableNeedsYou = resolveNeedsYouMode(bot) !== 'off'
+        this.botsMap.set(item.id, bot)
+      }
     }
 
     this.ownersMap.clear()
@@ -877,6 +883,14 @@ export class BridgeStore {
     return this.enqueue(async () => {
       await this.load()
       const next = new Map(this.botsMap), copy = structuredClone(profile)
+      assertValidNeedsYouMode(copy.needsYouMode)
+      const mode = resolveNeedsYouMode(copy)
+      if (copy.needsYouMode !== undefined) copy.enableNeedsYou = mode !== 'off'
+      if (mode === 'off') delete copy.needsYouSince
+      else if (!copy.needsYouSince) {
+        const previous = next.get(copy.id)
+        copy.needsYouSince = previous?.autoConnect && resolveNeedsYouMode(previous) !== 'off' && previous.needsYouSince || Date.now()
+      }
       next.set(copy.id, copy)
       await writeBoundedValue(this.storage, STORAGE_KEYS.bots, Array.from(next.values()))
       this.botsMap = next

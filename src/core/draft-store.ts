@@ -5,6 +5,9 @@ import {
   DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
   migratePanelTab,
+  isNeedsYouMode,
+  needsYouSettings,
+  resolveNeedsYouMode,
   type AddBotDraft,
   type AddMode,
   type AddRouteDraft,
@@ -40,7 +43,11 @@ const baseBotDraft = (r: Record<string, unknown>) => ({
   name: str(r.name), appId: str(r.appId, 256), appSecret: str(r.appSecret, 512),
   domain: str(r.domain, 256, FEISHU_OPEN_DOMAIN) || FEISHU_OPEN_DOMAIN,
   targetBot: str(r.targetBot, 256), ...(r.targetBotCustom ? { targetBotCustom: true as const } : {}),
-  webhookUrl: str(r.webhookUrl, 4096)
+  webhookUrl: str(r.webhookUrl, 4096),
+  ...needsYouSettings(resolveNeedsYouMode({
+    enableNeedsYou: r.enableNeedsYou === true,
+    needsYouMode: isNeedsYouMode(r.needsYouMode) ? r.needsYouMode : undefined
+  }))
 })
 
 export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftState | null {
@@ -65,7 +72,6 @@ export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftS
       clearBotRoutes: Boolean(raw.editDraft.clearBotRoutes), allowedChatIds: str(raw.editDraft.allowedChatIds),
       enableOutboundMessages: raw.editDraft.enableOutboundMessages === true,
       enableActiveMessaging: raw.editDraft.enableActiveMessaging === true,
-      enableNeedsYou: raw.editDraft.enableNeedsYou === true,
       enableAttachments: raw.editDraft.enableAttachments === true,
       attachmentLookbackMinutes: normalizeAttachmentLookback(raw.editDraft.attachmentLookbackMinutes),
       enableMemberAccess: raw.editDraft.enableMemberAccess === true,

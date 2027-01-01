@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { jsonByteLength, MAX_CARD_BYTES } from '../feishu/cards'
 import { questionCard, readAnswers, statusCard, topicCard, topicFields, topicStatus, type Question, type QuestionAction, type QuestionHandler } from '../feishu/needs-you'
 import type { FeishuClient } from '../feishu/types'
-import { currentDecision, decisionRequest, digest, questionOf, resolveOutcome, validId, type Detail, type Item, type ItemReader } from './needs-you-items'
+import { resolveNeedsYouMode, type NeedsYouMode } from '../types'
+import { classifyNeedsYouUrgency, currentDecision, decisionRequest, digest, questionOf, resolveOutcome, validId, type Detail, type Item, type ItemReader } from './needs-you-items'
 import { AnsweredItems } from './answered-items'
 import type { DecisionRef } from './relay-ledger'
 import type { ReliableRelay } from './reliable-relay'
@@ -17,6 +18,7 @@ export const CARD_KEY = 'feishu-bots:needs-you:v1'
 const TOPIC_SCOPE = 'topic:'
 const RETENTION = 30 * 24 * 60 * 60_000
 const MAX_SENDS = 3
+const MAX_SUPPRESSED = 2048
 const PATCH_DELAYS_MS = [30_000, 120_000, 600_000, 3600_000]
 const CONFIRM_MS = 90_000
 const REGISTRATION_MS = 45_000
@@ -34,6 +36,7 @@ interface Environment extends QuestionOptions {
   log(message: string): void
 }
 interface Binding {
+  mode: Exclude<NeedsYouMode, 'off'>
   botId: string; appId: string; owner: string; chat: string; target: string; webhookUrl: string
   scope: string; since: number; client: FeishuClient
 }
@@ -61,6 +64,7 @@ export class NeedsYou {
   private readonly serial = createSerialQueue()
   private readonly cards: BoundedCollection
   private readonly answered: AnsweredItems
+  private readonly suppressedUrgentOnly = new Set<string>()
   private readonly pending = new Map<string, Entry>()
   private readonly done = new Map<string, DoneRecord>()
   private readonly now: () => number
@@ -103,7 +107,9 @@ export class NeedsYou {
   private binding(botId: string): Binding | undefined {
     if (this.stopped) return
     const bot = this.env.store.getBot(botId)
-    if (!bot?.autoConnect || bot.enableNeedsYou !== true || !bot.needsYouSince || !bot.webhookUrl) return
+    if (!bot?.autoConnect || !bot.needsYouSince || !bot.webhookUrl) return
+    const mode = resolveNeedsYouMode(bot)
+    if (mode === 'off') return
     const client = this.env.client(botId)
     if (client?.getStatus().state !== 'connected') return
     const { ownerOpenId: owner, ownerDmChatId: chat, pairedAt } = this.env.store.getOwnerState(botId)
@@ -116,12 +122,13 @@ export class NeedsYou {
     const since = Math.max(bot.needsYouSince, pairedAt)
     const groupUrl = bot.groupWebhookUrl?.trim()
     const scope = digest([botId, bot.appId, bot.domain, owner, chat, target, webhookUrl, pairedAt, ...(groupUrl ? [groupUrl] : [])])
-    return { botId, appId: bot.appId, owner, chat, target, webhookUrl, scope, since, client }
+    return { mode, botId, appId: bot.appId, owner, chat, target, webhookUrl, scope, since, client }
   }
 
   private check(b: Binding) {
     const current = this.binding(b.botId)
     if (current?.client !== b.client || current.scope !== b.scope || current.since !== b.since) throw new Error('Binding changed')
+    return current
   }
 
   private async load() {
@@ -282,11 +289,13 @@ export class NeedsYou {
             !page.botId || item.owner.botId !== page.botId || item.owner.name !== b.target) continue
         const entry: Entry = { scope: b.scope, since: b.since, uid: item.uid, number: item.number, bot: page.botId,
           event, version: item.version, nonce: randomUUID() }
-        if (this.pending.has(key(entry)) || this.done.has(key(entry))) continue
-        this.check(b)
-        await this.serial(() => this.post(b, entry)).catch(() => this.env.log('Needs you: could not verify or send card'))
+        const id = key(entry)
+        if (this.pending.has(id) || this.done.has(id)) continue
+        const current = this.check(b)
+        if (current.mode === 'urgent-only' && this.suppressedUrgentOnly.has(id)) continue
+        await this.serial(() => this.post(current, entry)).catch(() => this.env.log('Needs you: could not verify or send card'))
         // Unknown delivery consumes a slot too. Never let a page boundary reset the budget.
-        if (this.pending.has(key(entry)) && --remaining === 0) return
+        if (this.pending.has(id) && --remaining === 0) return
       }
       cursor = page.nextCursor
       if (!cursor || cursors.has(cursor)) return
@@ -329,15 +338,26 @@ export class NeedsYou {
     const ask = detail.events.find(event => event.id === e.event)
     if (!ask || ask.actor.kind !== 'bot' || ask.actor.botId !== e.bot || !positive(ask.at) ||
         ask.at <= b.since || ask.at <= this.now() - RETENTION || ask.at > this.now()) return
+    const question = questionOf(detail)
+    // Only filter new asks. A mode change never invalidates an existing reservation or receipt.
+    const current = this.check(b)
+    // Free-text cards omit the ask context from display, but it can still signal urgency.
+    const context = question.context || ask.data.ask?.context || ''
+    if (current.mode === 'urgent-only' && !classifyNeedsYouUrgency({ ...question, context }).urgent) {
+      this.suppressedUrgentOnly.add(key(e))
+      if (this.suppressedUrgentOnly.size > MAX_SUPPRESSED) {
+        this.suppressedUrgentOnly.delete(this.suppressedUrgentOnly.values().next().value!)
+      }
+      return
+    }
     e.createdAt = this.now()
     e.version = detail.item.version
     const source = this.env.relay?.bindSource(b.botId, ask.data.ask?.context, ask.at, e)
     if (source) e.sourceRequestId = source
-    return this.deliver(b, e, detail)
+    return this.deliver(current, e, detail, question)
   }
 
-  private async deliver(b: Binding, entry: Entry, detail: Detail) {
-    const question = questionOf(detail)
+  private async deliver(b: Binding, entry: Entry, detail: Detail, question = questionOf(detail)) {
     const id = entry.sourceRequestId
     const e = { ...entry, version: detail.item.version, waitUntil: undefined }
     const linked = id && this.sourceMatches(b, e, detail)

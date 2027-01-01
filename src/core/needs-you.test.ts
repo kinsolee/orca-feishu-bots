@@ -11,7 +11,7 @@ import { FeishuWsClient } from '../feishu/ws-client'
 import { DEFAULT_GLOBAL_SETTINGS, type BotProfile } from '../types'
 import { BotManager } from './bot-manager'
 import { CARD_KEY, NeedsYou } from './needs-you'
-import { decisionRequest, digest, localItems, type Detail, type ItemReader } from './needs-you-items'
+import { classifyNeedsYouUrgency, decisionRequest, digest, localItems, type Detail, type ItemReader } from './needs-you-items'
 import { BridgeStore, STORAGE_KEYS, type KeyValueStorage } from './store'
 import type { BotDispatchPayload, BotDispatchResult } from './webhook'
 
@@ -100,6 +100,93 @@ async function fixture() {
 }
 
 describe('Needs you owner DM', () => {
+  test('classifies urgency in titles, context and any decision, ignoring reply options', () => {
+    const normal = { number: 1, title: 'Choose a color', context: 'A routine update',
+      decisions: [{ question: 'Choose a theme', replies: [{ label: '[URGENT]', detail: 'payment' }] }] }
+    assert.deepEqual(classifyNeedsYouUrgency(normal), { urgent: false })
+    assert.deepEqual(classifyNeedsYouUrgency({ ...normal, title: 'resurgent trends and hotpot' }), { urgent: false })
+    for (const tag of ['[URGENT]', '[p0]', '[P1]', '[紧急]', '【紧急】', '⚠️ 紧急', '紧急：']) {
+      assert.ok(classifyNeedsYouUrgency({ ...normal, title: tag + normal.title }).urgent)
+    }
+    for (const term of ['UrGeNt', 'critical', 'outage', 'incident', 'captcha', '2FA', 'OTP', 'verification code',
+      'login expired', 'session expired', 'credential', 'payment', 'billing', 'deadline', '紧急', '故障', '中断',
+      '验证码', '滑块', '掉登录', '登录过期', '登录失效', '扫码', '续期', '凭据', '授权过期', '扣费', '付款', '截止']) {
+      assert.ok(classifyNeedsYouUrgency({ ...normal, context: 'Check: ' + term }).urgent)
+      assert.ok(classifyNeedsYouUrgency({ ...normal, decisions: [...normal.decisions, { question: term + '?' }] }).urgent)
+    }
+  })
+
+  test('suppression is memory-only, skips repeat detail reads and lifts immediately in all mode', async () => {
+    const { sync, state, store, db } = await fixture()
+    const bot = store.getBot(profile.id)!
+    await store.saveBot({ ...bot, needsYouMode: 'urgent-only' })
+    await sync.poll()
+    await sync.poll()
+    assert.deepEqual([state.reads, state.writes, state.sent.length, db.has(CARD_KEY)], [3, 0, 0, false])
+    await store.saveBot({ ...bot, needsYouMode: 'all' })
+    await sync.poll()
+    assert.equal(state.sent.length, 1)
+  })
+
+  test('a new ask on the same item is re-evaluated against its own context', async () => {
+    const { sync, state, store, detail } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    await sync.poll()
+    assert.equal(state.sent.length, 0)
+    detail.item.question!.eventId = 'e42'
+    detail.item.version++
+    detail.events.push({ ...ask, id: 'e42', data: { ask: { context: 'Session expired' } } })
+    await sync.poll()
+    assert.deepEqual([state.reads, state.sent.length], [4, 1])
+  })
+
+  test('uses free-text context for filtering without adding it to the card', async () => {
+    const { sync, state, store, detail } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    detail.item.question = { eventId: ask.id, text: 'Please review' }
+    detail.events[0].data.ask = { context: 'Login expired' }
+    await sync.poll()
+    assert.equal(state.sent.length, 1)
+    assert.ok(!JSON.stringify(state.sent[0].card).includes('Login expired'))
+  })
+
+  test('checks the current mode when a detail read overlaps an edit', async () => {
+    const { sync, state, store, detail, options } = await fixture()
+    options.reader.show = async () => {
+      await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+      return detail
+    }
+    await sync.poll()
+    assert.deepEqual([state.sent.length, state.writes], [0, 0])
+  })
+
+  test('suppressed questions leave all three send slots for urgent questions', async () => {
+    const { sync, state, store, detail, options } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    const items = Array.from({ length: 8 }, (_, i) => ({
+      ...detail.item, number: i + 1, uid: 'item-' + i, title: i < 4 ? 'Routine' : '[P1] Review'
+    }))
+    options.reader.list = async () => ({ botId: actor.botId, items })
+    options.reader.show = async n => ({ item: items[n - 1], events: detail.events })
+    await sync.poll()
+    assert.equal(state.sent.length, 3)
+    assert.ok(state.sent.every(s => JSON.stringify(s.card).includes('[P1]')))
+    await sync.poll()
+    assert.equal(state.sent.length, 4)
+  })
+
+  test('non-urgent pending cards still reconcile and accept owner clicks in urgent-only mode', async () => {
+    const { sync, state, store, click, answered } = await fixture()
+    await sync.poll()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    await sync.poll()
+    state.onDispatch = answered
+    assert.equal(click(), 'info')
+    await sync.poll()
+    assert.deepEqual([state.sent.length, state.calls.length], [1, 1])
+    assert.ok(JSON.stringify(state.patched).includes('绿'))
+  })
+
   test('never reads or sends for disabled, legacy, offline or unpaired profiles', async () => {
     const { sync, store, state } = await fixture()
     const enabled = store.getBot(profile.id)!

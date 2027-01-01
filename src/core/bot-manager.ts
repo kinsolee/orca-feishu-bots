@@ -11,6 +11,9 @@ import {
   DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
   secretKeyForBot,
+  assertValidNeedsYouMode,
+  needsYouSettings,
+  resolveNeedsYouMode,
   type BotConnectionSnapshot,
   type BotCoreFields,
   type BotProfile,
@@ -276,11 +279,21 @@ export class BotManager {
     return saved ?? ''
   }
 
+  private configureNeedsYou(profile: BotProfile, input: Pick<BotCoreFields, 'needsYouMode' | 'enableNeedsYou'>, existing?: BotProfile) {
+    if (input.needsYouMode === undefined && input.enableNeedsYou === undefined) return
+    const mode = profile.autoConnect ? resolveNeedsYouMode(input) : 'off'
+    Object.assign(profile, needsYouSettings(mode))
+    if (mode !== 'off') {
+      profile.needsYouSince = existing?.autoConnect && resolveNeedsYouMode(existing) !== 'off' && existing.needsYouSince || profile.updatedAt
+    }
+  }
+
   private makeProfile = (fields: BotCoreFields, now: number, existing?: BotProfile): BotProfile => ({
     id: existing?.id ?? `bot_${randomUUID().slice(0, 8)}`, ...fields, createdAt: existing?.createdAt ?? now, updatedAt: now
   })
 
   async createBot(input: CreateBotInput, options?: { deferConnect?: boolean }): Promise<BotProfile> {
+    assertValidNeedsYouMode(input.needsYouMode)
     await this.store.load()
     const name = input.name.trim(), appId = input.appId.trim(), appSecret = input.appSecret.trim()
     const targetBot = input.targetBot.trim() || name || 'MyBot'
@@ -315,10 +328,7 @@ export class BotManager {
       profile.enableActiveMessaging = true
       profile.activeNonce = randomUUID()
     }
-    if (input.enableNeedsYou === true && profile.autoConnect) {
-      profile.enableNeedsYou = true
-      profile.needsYouSince = this.now()
-    }
+    this.configureNeedsYou(profile, input)
     await this.secrets.set(secretKeyForBot(profile.id), appSecret)
     this.secretPresence.set(profile.id, true)
     await this.store.saveBot(profile)
@@ -331,6 +341,7 @@ export class BotManager {
   }
 
   async updateBot(input: UpdateBotInput, options?: { deferConnect?: boolean }): Promise<BotProfile> {
+    assertValidNeedsYouMode(input.needsYouMode)
     if (input.appId !== undefined || input.domain !== undefined || Boolean(input.appSecret?.trim()) || Boolean(options?.deferConnect) || input.autoConnect === false) {
       this.bumpBotGeneration(input.botId)
     }
@@ -392,10 +403,9 @@ export class BotManager {
         updated.enableActiveMessaging = true
         updated.activeNonce = existing.activeNonce ?? randomUUID()
       }
-      if (sameBinding && updated.autoConnect && (input.enableNeedsYou ?? existing.enableNeedsYou) === true) {
-        updated.enableNeedsYou = true
-        updated.needsYouSince = existing.autoConnect && existing.enableNeedsYou && existing.needsYouSince || this.now()
-      }
+      const requested = input.needsYouMode !== undefined || input.enableNeedsYou !== undefined ? input : existing
+      if (sameBinding && updated.autoConnect) this.configureNeedsYou(updated, requested, existing)
+      else if (input.needsYouMode !== undefined) Object.assign(updated, needsYouSettings('off'))
       if (nextSecret) { await this.secrets.set(secretKeyForBot(updated.id), nextSecret); this.secretPresence.set(updated.id, true) }
       await this.store.saveBot(updated)
       if (nextAppId !== existing.appId || nextDomain !== existing.domain) {
@@ -563,6 +573,9 @@ export class BotManager {
       const profile = this.makeProfile(domainChanged
         ? { ...fields, enableMemberAccess: false, groupAccess: {} }
         : { ...fields, groupAccess: pruneGroupAccess(fields.groupAccess, parseAllowedChatIds(fields.allowedChatIds)) }, now, existing)
+      const sameBinding = existing && !domainChanged && existing.targetBot === profile.targetBot &&
+        existing.webhookUrl === profile.webhookUrl && existing.groupWebhookUrl === profile.groupWebhookUrl
+      this.configureNeedsYou(profile, fields, sameBinding ? existing : undefined)
       if (domainChanged && existing) await this.store.clearMemberRejections(existing.id)
       if (!existing) this.secretPresence.set(profile.id, false)
       await this.store.saveBot(profile)

@@ -61,6 +61,37 @@ class StubClient implements FeishuClient {
 }
 
 describe('Config backup export & import validation', () => {
+  test('backs up the delivery mode without carrying over the source cutoff', async () => {
+    const store = new BridgeStore(new MemoryStorage())
+    let now = 100
+    const manager = new BotManager({
+      store, secrets: new MemorySecrets(), dispatcher: { dispatch: async () => ({ accepted: true }) },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, autoConnect: false }), now: () => now
+    })
+    try {
+      const bot = await manager.createBot({ name: 'Example', appId: 'example', targetBot: 'Example',
+        appSecret: 'fixture', needsYouMode: 'urgent-only' })
+      const { backup, json } = await manager.exportConfig()
+      assert.equal(backup.bots[0].needsYouMode, 'urgent-only')
+      assert.equal(json.includes('needsYouSince'), false)
+      now = 200
+      await manager.updateBot({ botId: bot.id, needsYouMode: 'all' })
+      await manager.importConfig(json)
+      assert.equal(store.getBot(bot.id)?.needsYouSince, 100)
+      await manager.updateBot({ botId: bot.id, needsYouMode: 'off' })
+      const restored = await manager.importConfig(json)
+      assert.equal(restored.snapshot.bots[0].needsYouMode, 'urgent-only')
+      assert.equal(restored.snapshot.bots[0].enableNeedsYou, true)
+      assert.equal(store.getBot(bot.id)?.needsYouSince, 200)
+    } finally { await manager.dispose() }
+  })
+
+  test('restores delivery preferences in both panel drafts, including legacy edits', () => {
+    const draft = normalizePanelDraft({ addDraft: { needsYouMode: 'urgent-only' }, editDraft: { enableNeedsYou: true } })
+    assert.equal(draft?.addDraft?.needsYouMode, 'urgent-only')
+    assert.equal(draft?.editDraft?.needsYouMode, 'all')
+  })
+
   test('exports versioned schema v1 with routes, allowlist, and owner while strictly excluding App Secret', async () => {
     const storage = new MemoryStorage()
     const secrets = new MemorySecrets()
@@ -203,6 +234,17 @@ describe('Config backup export & import validation', () => {
         ...overrides
       })
 
+    const parse = (fields: Record<string, unknown>) =>
+      parseAndValidateConfigBackup(wrap({ bots: [{ ...validBot, ...fields }] })).bots[0]
+    assert.equal(parse({}).needsYouMode, 'off')
+    assert.equal(parse({ enableNeedsYou: true }).needsYouMode, 'all')
+    assert.equal(parse({ enableNeedsYou: false }).needsYouMode, 'off')
+    assert.equal(parse({ enableNeedsYou: true, needsYouMode: 'off' }).enableNeedsYou, false)
+    assert.equal(parse({ enableNeedsYou: false, needsYouMode: 'urgent-only' }).enableNeedsYou, true)
+    for (const needsYouMode of ['urgent', 'ALL', 'off ', '', null, true, 1, []]) {
+      assert.throws(() => parse({ needsYouMode }), /needsYouMode/)
+    }
+    assert.throws(() => parse({ enableNeedsYou: 'yes' }), /enableNeedsYou/)
     assert.throws(() => parseAndValidateConfigBackup(''), /请粘贴/)
     assert.throws(() => parseAndValidateConfigBackup('{bad json'), /JSON 格式无效/)
     assert.throws(() => parseAndValidateConfigBackup('[]'), /JSON 对象/)

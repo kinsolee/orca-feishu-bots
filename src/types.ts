@@ -66,6 +66,24 @@ export interface GroupMember { openId: string; label: string; role: MemberRole }
 export interface GroupAccess { wake: 'owner' | 'roster' | 'all'; roster?: GroupMember[]; allRole?: MemberRole }
 export interface MemberRejection { botId: string; appId: string; chatId: string; openId: string; label: string; messageId: string; at: number; reason: string }
 
+export type NeedsYouMode = 'all' | 'urgent-only' | 'off'
+
+export function isNeedsYouMode(value: unknown): value is NeedsYouMode {
+  return value === 'all' || value === 'urgent-only' || value === 'off'
+}
+
+export function assertValidNeedsYouMode(value: unknown): asserts value is NeedsYouMode | undefined {
+  if (value !== undefined && !isNeedsYouMode(value)) throw new Error('needsYouMode 仅支持 all、urgent-only 或 off')
+}
+
+export function resolveNeedsYouMode(bot: { enableNeedsYou?: boolean; needsYouMode?: NeedsYouMode }): NeedsYouMode {
+  return isNeedsYouMode(bot.needsYouMode) ? bot.needsYouMode : bot.enableNeedsYou === true ? 'all' : 'off'
+}
+
+export function needsYouSettings(mode: NeedsYouMode) {
+  return { needsYouMode: mode, enableNeedsYou: mode !== 'off' }
+}
+
 export interface BotCoreFields {
   name: string
   appId: string
@@ -82,6 +100,7 @@ export interface BotCoreFields {
   enableOutboundMessages?: boolean
   enableActiveMessaging?: boolean
   enableNeedsYou?: boolean
+  needsYouMode?: NeedsYouMode
   enableAttachments?: boolean
   attachmentLookbackMinutes?: number
   allowedFileRoots?: string[]
@@ -669,7 +688,7 @@ export interface EditBotDraft extends BotCoreFields {
 }
 
 export interface AddBotDraft
-  extends Pick<EditBotDraft, 'name' | 'appId' | 'appSecret' | 'domain' | 'targetBot' | 'targetBotCustom' | 'webhookUrl'> {
+  extends Pick<EditBotDraft, 'name' | 'appId' | 'appSecret' | 'domain' | 'targetBot' | 'targetBotCustom' | 'webhookUrl' | 'needsYouMode' | 'enableNeedsYou'> {
   copyOwnerFromBotId: string
 }
 

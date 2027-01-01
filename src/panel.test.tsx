@@ -166,7 +166,12 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     await panel.type({ label: 'Feishu App ID' }, 'cli_ops_1', { replace: true })
     await panel.type({ label: 'Feishu App Secret' }, 'sec_ops_1', { replace: true })
     await panel.type({ label: '绑定 Orca Bot' }, 'OpsOrca', { replace: true })
+    await panel.toggle({ label: '更多选项' })
+    assert.equal(panel.valueOf({ label: /^Needs you/ }), 'off')
+    await panel.select({ label: /^Needs you/ }, 'urgent-only')
     await panel.press({ role: 'button', text: '创建机器人' })
+    assert.equal(createdPayload?.needsYouMode, 'urgent-only')
+    assert.equal(createdPayload?.enableNeedsYou, true)
 
     assert.equal(createdPayload?.appId, 'cli_ops_1')
     assert.equal(createdPayload?.targetBot, 'OpsOrca')
@@ -256,6 +261,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     await panel.toggle({ label: '高级选项（群策略・会话模式・快路由）' })
     await panel.select({ label: '群聊回复模式' }, 'owner-dm')
     await panel.select({ label: 'Automation 会话模式' }, 'new')
+    await panel.select({ label: /^Needs you/ }, 'urgent-only')
     await panel.type({ label: '群聊 Webhook URL（可选，留空保持不变）' }, 'https://group.invalid/test', { replace: true })
     await panel.type({ label: '轻量快模型 Webhook URL（可选，留空保持不变）' }, 'https://fast.orca.local/flash', { replace: true })
     await panel.press({ role: 'button', text: '保存' })
@@ -264,6 +270,9 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     assert.equal(updates[0].name, 'Coder Pro')
     assert.equal(updates[0].groupReplyMode, 'owner-dm')
     assert.equal(updates[0].sessionMode, 'new')
+    assert.equal(updates[0].needsYouMode, 'urgent-only')
+    assert.equal(updates[0].enableNeedsYou, true)
+    assert.ok(panel.find({ text: /Needs you 决定卡片已关闭/ }))
     assert.equal(updates[0].groupWebhookUrl, 'https://group.invalid/test')
     assert.equal(updates[0].fastWebhookUrl, 'https://fast.orca.local/flash')
     assert.ok(panel.find({ text: 'Coder Pro' }))
@@ -478,7 +487,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
 
   test('preserves edit form and import draft across unmount/remount and clears on cancel', async () => {
     const snap = makeSnapshot({
-      bots: [SAMPLE_BOT],
+      bots: [{ ...SAMPLE_BOT, enableNeedsYou: true }],
       stats: { ...makeSnapshot().stats, connectedBots: 1, totalBots: 1 }
     })
     const drafts = createMockDraftHandlers()
@@ -497,6 +506,8 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     await panel.toggle({ label: '高级选项（群策略・会话模式・快路由）' })
     await panel.type({ label: '白名单群 Chat ID（逗号或换行分隔）' }, 'oc_grp_1\noc_grp_2', { replace: true })
     await panel.select({ label: '群聊回复模式' }, 'owner-dm')
+    assert.equal(panel.valueOf({ label: /^Needs you/ }), 'all')
+    await panel.select({ label: /^Needs you/ }, 'urgent-only')
     await panel.unmount()
 
     panel = await mount(panelModule, { host: makeHost() })
@@ -505,6 +516,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     await panel.toggle({ label: '高级选项（群策略・会话模式・快路由）' })
     assert.equal(panel.valueOf({ label: '白名单群 Chat ID（逗号或换行分隔）' }), 'oc_grp_1\noc_grp_2')
     assert.equal(panel.valueOf({ label: '群聊回复模式' }), 'owner-dm')
+    assert.equal(panel.valueOf({ label: /^Needs you/ }), 'urgent-only')
 
     await panel.press({ role: 'button', text: '← 取消' })
     assert.equal(panel.find({ label: '展示名称' }), null)
@@ -698,6 +710,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     assert.ok(reuseHint)
     await panel.press({ role: 'button', text: '生成飞书创建链接' })
     assert.equal(regPayloads.length, 1)
+    assert.equal(regPayloads[0].needsYouMode, 'off')
     assert.equal(regPayloads[0].reuseWebhookFromBot, '开发专家')
 
     await panel.press({ role: 'button', text: '手动接入' })

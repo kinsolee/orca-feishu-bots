@@ -53,6 +53,7 @@ export function BackupImportView(props: { bots: readonly BotProfileSnapshot[] })
 
       <Card title="导入配置">
         <Stack gap="sm">
+          <Text size="xs" muted>导入会恢复 Needs you 决定卡片的投递模式，请先核对机器人和主人绑定。</Text>
           {restored.import ? <Text size="xs" muted>已恢复上次未提交的导入草稿。</Text> : null}
           <Textarea
             label="粘贴备份 JSON"

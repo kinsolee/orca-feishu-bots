@@ -2,6 +2,7 @@
 import { Badge, Button, Callout, Card, Collapsible, Heading, Input, read, RelativeTime, Row, Select, Spinner, Stack, Text } from 'orca'
 import { lookupKnownWebhookBot } from '../core/routes'
 import type { BotProfileSnapshot, KnownWebhookBotInfo, LocalOrcaBot, RegistrationSnapshot } from '../types'
+import { NeedsYouSelect } from './needs-you-select'
 import { DOMAIN_OPTIONS, OrcaBotPicker, WebhookField, WebhookReuseHint } from './orca-bot-picker'
 import {
   busyAtom,
@@ -135,6 +136,7 @@ export function AddBotForm(props: {
                   disabled={locked}
                   onChange={(v) => updateAddDraft((d) => ({ ...d, webhookUrl: v }))}
                 />
+                <NeedsYouSelect draft={draft} disabled={locked} onChange={settings => updateAddDraft(d => ({ ...d, ...settings }))} />
                 {pairedSources.length > 0 ? (
                   <Select
                     label="Owner 复用"

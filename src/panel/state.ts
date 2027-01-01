@@ -7,6 +7,8 @@ import {
   DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
   migratePanelTab,
+  needsYouSettings,
+  resolveNeedsYouMode,
   type ActivitySubView,
   type AddBotDraft,
   type AddMode,
@@ -89,7 +91,6 @@ export const EMPTY_EDIT_DRAFT: EditBotDraft = {
   clearWebhook: false, groupWebhookUrl: '', clearGroupWebhook: false, fastWebhookUrl: '', clearFastWebhook: false, botRoutes: '', clearBotRoutes: false, allowedChatIds: '',
   enableOutboundMessages: false, allowedFileRoots: [],
   enableActiveMessaging: false,
-  enableNeedsYou: false,
   enableAttachments: false, attachmentLookbackMinutes: 10,
   enableMemberAccess: false, groupAccess: {}, memberRejectionText: '',
   allowGroupPrefixWithoutMention: false, groupReplyMode: 'in-place', sessionMode: DEFAULT_SESSION_MODE, autoConnect: true
@@ -139,7 +140,7 @@ let enqueueDraft = createSerialQueue()
 
 export const isAddDraftEmpty = (d: AddBotDraft): boolean =>
   !d.name.trim() && !d.appId.trim() && !d.appSecret.trim() && d.domain === FEISHU_OPEN_DOMAIN &&
-  !d.targetBot.trim() && !d.targetBotCustom && !d.webhookUrl.trim() && !d.copyOwnerFromBotId
+  !d.targetBot.trim() && !d.targetBotCustom && !d.webhookUrl.trim() && !d.copyOwnerFromBotId && resolveNeedsYouMode(d) === 'off'
 
 export const isRouteDraftEmpty = (d: AddRouteDraft): boolean =>
   !d.botId || (!d.routeName.trim() && !d.routeNameCustom && !d.webhookUrl.trim())
@@ -164,7 +165,7 @@ const buildEditDraftFromBot = (bot: BotProfileSnapshot): EditBotDraft => ({
   groupAccess: structuredClone(bot.groupAccess ?? {}), memberRejectionText: bot.memberRejectionText ?? '',
   enableOutboundMessages: bot.enableOutboundMessages === true, allowedFileRoots: [...(bot.allowedFileRoots ?? [])],
   enableActiveMessaging: bot.enableActiveMessaging === true,
-  enableNeedsYou: bot.enableNeedsYou === true,
+  ...needsYouSettings(resolveNeedsYouMode(bot)),
   enableAttachments: bot.enableAttachments === true, attachmentLookbackMinutes: bot.attachmentLookbackMinutes ?? 10,
   allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention,
   groupReplyMode: bot.groupReplyMode,
@@ -816,16 +817,23 @@ export async function submitUpdateBot(botId: string): Promise<void> {
         allowedChatIds: d.allowedChatIds, allowGroupPrefixWithoutMention: d.allowGroupPrefixWithoutMention,
         enableOutboundMessages: d.enableOutboundMessages === true, allowedFileRoots: d.allowedFileRoots ?? [],
         enableActiveMessaging: d.enableActiveMessaging === true,
-        enableNeedsYou: d.enableNeedsYou === true,
+        ...needsYouSettings(resolveNeedsYouMode(d)),
         enableAttachments: d.enableAttachments === true, attachmentLookbackMinutes: d.attachmentLookbackMinutes ?? 10,
         enableMemberAccess: d.enableMemberAccess === true, groupAccess: d.groupAccess ?? {}, memberRejectionText: d.memberRejectionText ?? '',
         groupReplyMode: d.groupReplyMode, sessionMode: d.sessionMode ?? DEFAULT_SESSION_MODE, autoConnect: d.autoConnect
       }),
     undefined,
     async (snap) => {
-      const disabled = d.enableActiveMessaging && !snap.bots.find(b => b.id === botId)?.enableActiveMessaging
-      set(noticeAtom, disabled
-        ? { tone: 'warning', text: '已保存配置。变更应用、区域、主 Bot、Webhook 或重填 App Secret 会关闭主动收发。请核对绑定后重新开启并更新任务引用。' }
+      const saved = snap.bots.find(b => b.id === botId)
+      const warnings: string[] = []
+      if (d.enableActiveMessaging && !saved?.enableActiveMessaging) {
+        warnings.push('变更应用、区域、主 Bot、Webhook 或重填 App Secret 会关闭主动收发。请核对绑定后重新开启并更新任务引用。')
+      }
+      if (saved && resolveNeedsYouMode(d) !== 'off' && resolveNeedsYouMode(saved) === 'off') {
+        warnings.push('Needs you 决定卡片已关闭。请核对主 Bot 绑定和自动连接后重新开启。')
+      }
+      set(noticeAtom, warnings.length
+        ? { tone: 'warning', text: '已保存配置。' + warnings.join('') }
         : { tone: 'success', text: '已保存配置' })
       patchDrafts({ editingBotId: null, edit: { ...EMPTY_EDIT_DRAFT } }, false)
       await clearDraftScope('edit')
@@ -843,6 +851,7 @@ export async function submitCreateBot(): Promise<void> {
         name: d.name.trim() || explicitTarget, appId: d.appId.trim(), appSecret: d.appSecret.trim(),
         domain: d.domain, targetBot: explicitTarget || d.name.trim() || 'MyBot',
         ...reuseArgs(d.webhookUrl.trim(), explicitTarget),
+        ...needsYouSettings(resolveNeedsYouMode(d)),
         ...(d.copyOwnerFromBotId ? { copyOwnerFromBotId: d.copyOwnerFromBotId } : {})
       }),
     '已创建机器人',
@@ -900,7 +909,7 @@ export async function startOneClickRegistration(targetBotId?: string): Promise<v
   await rpcAction(
     () =>
       plugin.request('registration.start', {
-        ...(targetBotId ? { botId: targetBotId } : {}),
+        ...(targetBotId ? { botId: targetBotId } : needsYouSettings(resolveNeedsYouMode(d))),
         ...(d.name.trim() ? { name: d.name.trim() } : {}),
         ...(targetBot ? { targetBot } : {}),
         ...reuseArgs(d.webhookUrl.trim(), targetBot),

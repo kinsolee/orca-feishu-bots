@@ -25,6 +25,7 @@ import {
   DEFAULT_GROUP_RELAY_MAX_ROUNDS,
   HARD_MAX_GROUP_RELAY_ROUNDS,
   MIN_GROUP_RELAY_MAX_ROUNDS,
+  assertValidNeedsYouMode,
   type BridgeSnapshot,
   type GlobalSettings,
   type LocalOrcaBot,
@@ -252,6 +253,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   const startRegistration = async (input?: StartRegistrationInput): Promise<RegistrationSnapshot> => {
+    assertValidNeedsYouMode(input?.needsYouMode)
     cancelRegistration()
     const ctrl = new AbortController()
     registrationAbort = ctrl
@@ -287,7 +289,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               name: input?.name?.trim() || targetBotName, appId: result.appId, appSecret: result.appSecret,
               domain, targetBot: targetBotName, webhookUrl: input?.webhookUrl?.trim() ?? '',
               ...(input?.reuseWebhookFromBot?.trim() ? { reuseWebhookFromBot: input.reuseWebhookFromBot.trim() } : {}),
-              autoConnect: true
+              autoConnect: true, needsYouMode: input?.needsYouMode, enableNeedsYou: input?.enableNeedsYou
             }, { deferConnect: true })
         await manager.prebindOwner(profile.id, result.appId, result.openId, input?.copyOwnerFromBotId)
         if (profile.autoConnect && settings.autoConnect) await manager.connectBot(profile.id)
