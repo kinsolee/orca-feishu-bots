@@ -8,10 +8,10 @@ import { parseQuestionAction, readAnswers, type QuestionAction } from '../feishu
 import { FRAME_METHOD_DATA, marshalPbbp2Frame, unmarshalPbbp2Frame } from '../feishu/pbbp2'
 import type { FeishuClient } from '../feishu/types'
 import { FeishuWsClient } from '../feishu/ws-client'
-import { DEFAULT_GLOBAL_SETTINGS, type BotProfile } from '../types'
+import { DEFAULT_GLOBAL_SETTINGS, FEISHU_OPEN_DOMAIN, LARK_OPEN_DOMAIN, type BotProfile } from '../types'
 import { BotManager } from './bot-manager'
 import { CARD_KEY, NeedsYou } from './needs-you'
-import { decisionRequest, digest, localItems, type Detail, type ItemReader } from './needs-you-items'
+import { classifyNeedsYouUrgency, decisionRequest, digest, localItems, type Detail, type ItemReader } from './needs-you-items'
 import { BridgeStore, STORAGE_KEYS, type KeyValueStorage } from './store'
 import type { BotDispatchPayload, BotDispatchResult } from './webhook'
 
@@ -99,7 +99,178 @@ async function fixture() {
   return { state, store, db, detail, sync, client, restart, click, action, answered, options }
 }
 
+async function crossDomainImport(...failOwnerWrites: number[]) {
+  const { store, state, options, client, detail } = await fixture()
+  await store.saveBot({ ...store.getBot(profile.id)!, domain: FEISHU_OPEN_DOMAIN, needsYouMode: 'all' })
+  const stopped: string[] = [], sentBy: Pick<BotProfile, 'domain' | 'appId'>[] = []
+  const manager = new BotManager({
+    store, dispatcher: options.dispatcher, questions: options, now: options.now,
+    secrets: { get: async () => 'fixture', set: async () => {}, delete: async () => {} },
+    getSettings: () => DEFAULT_GLOBAL_SETTINGS,
+    clientFactory: ({ domain, appId }) => ({
+      ...client, start: async () => {}, stop: async () => { stopped.push(domain) },
+      sendCard: async (params, check) => {
+        sentBy.push({ domain, appId })
+        return client.sendCard(params, check)
+      }
+    })
+  })
+  await manager.connectBot(profile.id)
+  const { backup } = await manager.exportConfig()
+  const nextOwner = { ownerOpenId: 'next-owner', ownerDmChatId: 'next-chat', pairedAt: 20 }
+  const restore = () => manager.importConfig(JSON.stringify({
+    ...backup, bots: [{ ...backup.bots[0], domain: 'lark', owner: nextOwner }]
+  }))
+  const { storage } = options
+  const write = storage.set.bind(storage)
+  let writes = 0
+  storage.set = async (key, value) => {
+    if (key === STORAGE_KEYS.owners && failOwnerWrites.includes(++writes)) throw new Error('owner write failed')
+    await write(key, value)
+  }
+  return { manager, store, state, storage, restore, nextOwner, stopped, sentBy, detail }
+}
+
 describe('Needs you owner DM', () => {
+  test('classifies urgency in titles, context and any decision, ignoring reply options', () => {
+    const normal = { number: 1, title: 'Choose a color', context: 'A routine update',
+      decisions: [{ question: 'Choose a theme', replies: [{ label: '[URGENT]', detail: 'payment' }] }] }
+    assert.deepEqual(classifyNeedsYouUrgency(normal), { urgent: false })
+    assert.deepEqual(classifyNeedsYouUrgency({ ...normal, title: 'resurgent trends and hotpot' }), { urgent: false })
+    for (const tag of ['[URGENT]', '[p0]', '[P1]', '[紧急]', '【紧急】', '⚠️ 紧急', '紧急：']) {
+      assert.ok(classifyNeedsYouUrgency({ ...normal, title: tag + normal.title }).urgent)
+    }
+    for (const term of ['UrGeNt', 'critical', 'outage', 'incident', 'captcha', '2FA', 'OTP', 'verification code',
+      'login expired', 'session expired', 'credential', 'payment', 'billing', 'deadline', '紧急', '故障', '中断',
+      '验证码', '滑块', '掉登录', '登录过期', '登录失效', '扫码', '续期', '凭据', '授权过期', '扣费', '付款', '截止']) {
+      assert.ok(classifyNeedsYouUrgency({ ...normal, context: 'Check: ' + term }).urgent)
+      assert.ok(classifyNeedsYouUrgency({ ...normal, decisions: [...normal.decisions, { question: term + '?' }] }).urgent)
+    }
+  })
+
+  test('ignores negated urgency without hiding other signals', () => {
+    const classify = (title: string) => classifyNeedsYouUrgency({ number: 1, title, context: '', decisions: [] })
+    for (const title of ['Non-urgent', 'NOT urgent', '非紧急：请选择', '不紧急']) {
+      assert.deepEqual(classify(title), { urgent: false })
+      assert.ok(classify(title + ' / outage').urgent)
+    }
+    for (const tag of ['【P0】', '【p1】', '【URGENT】']) assert.equal(classify(tag).reason, 'tag')
+    for (const word of ['credentials', 'payments', 'outages', 'incidents', 'deadlines', 'verification codes', 'captchas', 'OTPs']) {
+      assert.ok(classify(word).urgent)
+    }
+  })
+
+  test('a missing list version cannot suppress an uncached urgent ask', async () => {
+    const { sync, state, store, detail, options } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    detail.item.title = '[P0] Review'
+    const row = structuredClone(detail.item)
+    Reflect.deleteProperty(row, 'version')
+    options.reader.list = async () => ({ botId: actor.botId, items: [row] })
+    await sync.poll()
+    assert.deepEqual([state.reads, state.sent.length], [1, 1])
+  })
+
+  test('rechecks a suppressed ask when its title changes without a new event', async () => {
+    const { sync, state, store, detail } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    await sync.poll()
+    assert.deepEqual([state.reads, state.sent.length], [2, 0])
+    detail.item.title = '[P0] Review'
+    detail.item.version++
+    await sync.poll()
+    assert.deepEqual([state.reads, state.sent.length], [4, 1])
+  })
+
+  test('evicts the oldest suppressed ask after 2048 distinct entries', async () => {
+    const { sync, store, detail, options } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    const items = Array.from({ length: 2049 }, (_, i) => ({ ...detail.item, number: i + 1, uid: 'item-' + i }))
+    const reads: number[] = []
+    options.reader.list = async () => ({ botId: actor.botId, items })
+    options.reader.show = async n => {
+      reads.push(n)
+      return { item: items[n - 1], events: detail.events }
+    }
+    await sync.poll()
+    assert.equal(reads.length, items.length)
+    reads.length = 0
+    options.reader.list = async () => ({ botId: actor.botId, items: [...items].reverse() })
+    await sync.poll()
+    assert.deepEqual(reads, [1])
+  })
+
+  test('suppression is memory-only, skips repeat detail reads and lifts immediately in all mode', async () => {
+    const { sync, state, store, db } = await fixture()
+    const bot = store.getBot(profile.id)!
+    await store.saveBot({ ...bot, needsYouMode: 'urgent-only' })
+    await sync.poll()
+    await sync.poll()
+    assert.deepEqual([state.reads, state.writes, state.sent.length, db.has(CARD_KEY)], [3, 0, 0, false])
+    await store.saveBot({ ...bot, needsYouMode: 'all' })
+    await sync.poll()
+    assert.equal(state.sent.length, 1)
+  })
+
+  test('a new ask on the same item is re-evaluated against its own context', async () => {
+    const { sync, state, store, detail } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    await sync.poll()
+    assert.equal(state.sent.length, 0)
+    detail.item.question!.eventId = 'e42'
+    detail.item.version++
+    detail.events.push({ ...ask, id: 'e42', data: { ask: { context: 'Session expired' } } })
+    await sync.poll()
+    assert.deepEqual([state.reads, state.sent.length], [4, 1])
+  })
+
+  test('uses free-text context for filtering without adding it to the card', async () => {
+    const { sync, state, store, detail } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    detail.item.question = { eventId: ask.id, text: 'Please review' }
+    detail.events[0].data.ask = { context: 'Login expired' }
+    await sync.poll()
+    assert.equal(state.sent.length, 1)
+    assert.ok(!JSON.stringify(state.sent[0].card).includes('Login expired'))
+  })
+
+  test('checks the current mode when a detail read overlaps an edit', async () => {
+    const { sync, state, store, detail, options } = await fixture()
+    options.reader.show = async () => {
+      await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+      return detail
+    }
+    await sync.poll()
+    assert.deepEqual([state.sent.length, state.writes], [0, 0])
+  })
+
+  test('suppressed questions leave all three send slots for urgent questions', async () => {
+    const { sync, state, store, detail, options } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    const items = Array.from({ length: 8 }, (_, i) => ({
+      ...detail.item, number: i + 1, uid: 'item-' + i, title: i < 4 ? 'Routine' : '[P1] Review'
+    }))
+    options.reader.list = async () => ({ botId: actor.botId, items })
+    options.reader.show = async n => ({ item: items[n - 1], events: detail.events })
+    await sync.poll()
+    assert.equal(state.sent.length, 3)
+    assert.ok(state.sent.every(s => JSON.stringify(s.card).includes('[P1]')))
+    await sync.poll()
+    assert.equal(state.sent.length, 4)
+  })
+
+  test('non-urgent pending cards still reconcile and accept owner clicks in urgent-only mode', async () => {
+    const { sync, state, store, click, answered } = await fixture()
+    await sync.poll()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    await sync.poll()
+    state.onDispatch = answered
+    assert.equal(click(), 'info')
+    await sync.poll()
+    assert.deepEqual([state.sent.length, state.calls.length], [1, 1])
+    assert.ok(JSON.stringify(state.patched).includes('绿'))
+  })
+
   test('never reads or sends for disabled, legacy, offline or unpaired profiles', async () => {
     const { sync, store, state } = await fixture()
     const enabled = store.getBot(profile.id)!
@@ -114,6 +285,75 @@ describe('Needs you owner DM', () => {
     await store.saveOwnerState(profile.id, {})
     await sync.poll()
     assert.deepEqual([state.reads, state.writes, state.sent.length], [0, 0, 0])
+  })
+
+  test('a failed cross-domain owner clear leaves delivery off before and after reload', async () => {
+    const { manager, store, state, storage, restore } = await crossDomainImport(1)
+    try {
+      await assert.rejects(restore, /owner write failed/)
+      await manager['questions']!.poll()
+      assert.equal(state.sent.length, 0)
+      const reloaded = new BridgeStore(storage)
+      await reloaded.load()
+      for (const current of [store, reloaded]) {
+        assert.deepEqual(current.getOwnerState(profile.id), owner)
+        assert.equal(current.getBot(profile.id)?.needsYouMode, 'off')
+        assert.equal(current.getBot(profile.id)?.enableNeedsYou, false)
+        assert.equal(current.getBot(profile.id)?.needsYouSince, undefined)
+      }
+    } finally { await manager.dispose() }
+  })
+
+  test('a cross-domain retry after a failed owner replacement sends only through the new client', async () => {
+    const { manager, store, state, restore, stopped, sentBy, nextOwner, detail } = await crossDomainImport(2)
+    try {
+      await assert.rejects(restore, /owner write failed/)
+      assert.equal(store.getBot(profile.id)?.domain, LARK_OPEN_DOMAIN)
+      assert.equal(store.getBot(profile.id)?.needsYouMode, 'off')
+      assert.deepEqual(store.getOwnerState(profile.id), {})
+      assert.equal(manager.hasRuntime(profile.id), false)
+      assert.deepEqual(stopped, [FEISHU_OPEN_DOMAIN])
+      await restore()
+      detail.events[0].at = ++state.now
+      await manager['questions']!.poll()
+      assert.deepEqual(sentBy, [{ domain: LARK_OPEN_DOMAIN, appId: profile.appId }])
+      assert.equal(state.sent[0].target.receiveId, nextOwner.ownerOpenId)
+    } finally { await manager.dispose() }
+  })
+
+  test('an import retry isolates a stale client left by a failed domain update', async () => {
+    const { manager, store, state, restore, stopped, sentBy, nextOwner, detail } = await crossDomainImport(1, 2)
+    try {
+      await assert.rejects(() => manager.updateBot({ botId: profile.id, domain: LARK_OPEN_DOMAIN }), /owner write failed/)
+      assert.equal(store.getBot(profile.id)?.domain, LARK_OPEN_DOMAIN)
+      assert.equal(manager.hasRuntime(profile.id), true)
+      await assert.rejects(restore, /owner write failed/)
+      assert.equal(manager.hasRuntime(profile.id), false)
+      assert.deepEqual(stopped, [FEISHU_OPEN_DOMAIN])
+      await restore()
+      detail.events[0].at = ++state.now
+      await manager['questions']!.poll()
+      assert.deepEqual(sentBy, [{ domain: LARK_OPEN_DOMAIN, appId: profile.appId }])
+      assert.equal(state.sent[0].target.receiveId, nextOwner.ownerOpenId)
+    } finally { await manager.dispose() }
+  })
+
+  test('delivery rejects a stale app client until an edit reconnects it', async () => {
+    const { manager, store, stopped, sentBy, nextOwner } = await crossDomainImport(1)
+    try {
+      await assert.rejects(() => manager.updateBot({ botId: profile.id, appId: 'alternate-app' }), /owner write failed/)
+      const updated = store.getBot(profile.id)!
+      assert.equal(updated.appId, 'alternate-app')
+      await store.saveOwnerState(profile.id, nextOwner)
+      await store.saveBot({ ...updated, needsYouMode: 'all', needsYouSince: 100 })
+      await manager['questions']!.poll()
+      assert.deepEqual(sentBy, [])
+      const edited = await manager.updateBot({ botId: profile.id, needsYouMode: 'off' })
+      assert.deepEqual(stopped, [FEISHU_OPEN_DOMAIN])
+      await store.saveBot({ ...edited, needsYouMode: 'all', needsYouSince: 100 })
+      await manager['questions']!.poll()
+      assert.deepEqual(sentBy, [{ domain: FEISHU_OPEN_DOMAIN, appId: updated.appId }])
+    } finally { await manager.dispose() }
   })
 
   test('manager skips disabled app on startup, bulk reconnect and edit, legacy opt-in is explicit', async () => {

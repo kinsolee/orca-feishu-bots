@@ -11,6 +11,9 @@ import {
   DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
   secretKeyForBot,
+  assertValidNeedsYouMode,
+  needsYouSettings,
+  resolveNeedsYouMode,
   type BotConnectionSnapshot,
   type BotCoreFields,
   type BotProfile,
@@ -32,7 +35,7 @@ import {
   type UsageReportInput,
   type UsageReportResult
 } from '../types'
-import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup } from './config-backup'
+import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup, type ValidatedImportBot } from './config-backup'
 import { handleActive } from './active-messaging'
 import { buildBotScope, generatePairingCode, parseAllowedChatIds } from './guard'
 import { normalizeFileRoots, type OutboundMessageInput } from './outbound-message'
@@ -149,7 +152,7 @@ export class BotManager {
     if (opts.questions) this.questions = new NeedsYou({
       relay: this.engine.reliable,
       now: this.now, ...opts.questions, store: this.store, log: this.log,
-      client: id => this.getSettings().autoConnect ? this.runtimes.get(id)?.client : undefined
+      client: id => this.getSettings().autoConnect ? this.scopedClient(this.store.getBot(id)) : undefined
     })
   }
 
@@ -217,6 +220,12 @@ export class BotManager {
   hasRuntime = (botId: string): boolean => this.runtimes.has(botId)
   hasPendingStartupUsageTimer = (): boolean => this.startupUsageTimer !== null
 
+  private scopedClient(bot: BotProfile | undefined): FeishuClient | undefined {
+    if (!bot) return
+    const runtime = this.runtimes.get(bot.id)
+    return runtime?.scope === buildBotScope(bot.domain, bot.id, bot.appId) ? runtime.client : undefined
+  }
+
   /** Reacts to runtime `enableUsageAttribution` setting changes by cancelling pending timers and invalidating in-flight scans. */
   syncUsageAttributionSetting(): void {
     this.usageGeneration++
@@ -276,11 +285,21 @@ export class BotManager {
     return saved ?? ''
   }
 
+  private configureNeedsYou(profile: BotProfile, input: Pick<BotCoreFields, 'needsYouMode' | 'enableNeedsYou'>, existing?: BotProfile) {
+    if (input.needsYouMode === undefined && input.enableNeedsYou === undefined) return
+    const mode = profile.autoConnect ? resolveNeedsYouMode(input) : 'off'
+    Object.assign(profile, needsYouSettings(mode))
+    if (mode !== 'off') {
+      profile.needsYouSince = existing?.autoConnect && resolveNeedsYouMode(existing) !== 'off' && existing.needsYouSince || profile.updatedAt
+    }
+  }
+
   private makeProfile = (fields: BotCoreFields, now: number, existing?: BotProfile): BotProfile => ({
     id: existing?.id ?? `bot_${randomUUID().slice(0, 8)}`, ...fields, createdAt: existing?.createdAt ?? now, updatedAt: now
   })
 
   async createBot(input: CreateBotInput, options?: { deferConnect?: boolean }): Promise<BotProfile> {
+    assertValidNeedsYouMode(input.needsYouMode)
     await this.store.load()
     const name = input.name.trim(), appId = input.appId.trim(), appSecret = input.appSecret.trim()
     const targetBot = input.targetBot.trim() || name || 'MyBot'
@@ -315,10 +334,7 @@ export class BotManager {
       profile.enableActiveMessaging = true
       profile.activeNonce = randomUUID()
     }
-    if (input.enableNeedsYou === true && profile.autoConnect) {
-      profile.enableNeedsYou = true
-      profile.needsYouSince = this.now()
-    }
+    this.configureNeedsYou(profile, input)
     await this.secrets.set(secretKeyForBot(profile.id), appSecret)
     this.secretPresence.set(profile.id, true)
     await this.store.saveBot(profile)
@@ -331,6 +347,7 @@ export class BotManager {
   }
 
   async updateBot(input: UpdateBotInput, options?: { deferConnect?: boolean }): Promise<BotProfile> {
+    assertValidNeedsYouMode(input.needsYouMode)
     if (input.appId !== undefined || input.domain !== undefined || Boolean(input.appSecret?.trim()) || Boolean(options?.deferConnect) || input.autoConnect === false) {
       this.bumpBotGeneration(input.botId)
     }
@@ -392,10 +409,9 @@ export class BotManager {
         updated.enableActiveMessaging = true
         updated.activeNonce = existing.activeNonce ?? randomUUID()
       }
-      if (sameBinding && updated.autoConnect && (input.enableNeedsYou ?? existing.enableNeedsYou) === true) {
-        updated.enableNeedsYou = true
-        updated.needsYouSince = existing.autoConnect && existing.enableNeedsYou && existing.needsYouSince || this.now()
-      }
+      const requested = input.needsYouMode !== undefined || input.enableNeedsYou !== undefined ? input : existing
+      if (sameBinding && updated.autoConnect) this.configureNeedsYou(updated, requested, existing)
+      else if (input.needsYouMode !== undefined) Object.assign(updated, needsYouSettings('off'))
       if (nextSecret) { await this.secrets.set(secretKeyForBot(updated.id), nextSecret); this.secretPresence.set(updated.id, true) }
       await this.store.saveBot(updated)
       if (nextAppId !== existing.appId || nextDomain !== existing.domain) {
@@ -404,11 +420,13 @@ export class BotManager {
       }
 
       const superseded = this.disposed || (this.connectGeneration.get(updated.id) ?? 0) !== entryGen
-      if (existing.autoConnect && !updated.autoConnect && this.runtimes.has(updated.id)) {
+      const hasRuntime = this.runtimes.has(updated.id)
+      const replaceClient = hasRuntime && (credsChanged || !this.scopedClient(updated))
+      if (existing.autoConnect && !updated.autoConnect && hasRuntime) {
         await this.disconnectBotInternal(updated.id, false)
       } else if (options?.deferConnect) {
-        if (credsChanged && this.runtimes.has(updated.id)) await this.disconnectBotInternal(updated.id, false)
-      } else if (!superseded && ((credsChanged && this.runtimes.has(updated.id)) || (updated.autoConnect && this.getSettings().autoConnect && !this.runtimes.has(updated.id) && this.secretPresence.get(updated.id)))) {
+        if (replaceClient) await this.disconnectBotInternal(updated.id, false)
+      } else if (!superseded && (replaceClient || (updated.autoConnect && this.getSettings().autoConnect && !hasRuntime && this.secretPresence.get(updated.id)))) {
         await this.connectBotInternal(updated.id, this.bumpBotGeneration(updated.id))
       }
       this.emitSnapshot({ immediate: true })
@@ -549,6 +567,43 @@ export class BotManager {
     return { backup, json: serializeConfigBackup(backup) }
   }
 
+  private async importProfile({ owner, ...fields }: ValidatedImportBot, existing?: BotProfile) {
+    const domainChanged = Boolean(existing && existing.domain !== fields.domain)
+    const profile = this.makeProfile(domainChanged
+      ? { ...fields, enableMemberAccess: false, groupAccess: {} }
+      : { ...fields, groupAccess: pruneGroupAccess(fields.groupAccess, parseAllowedChatIds(fields.allowedChatIds)) }, this.now(), existing)
+    const reconnect = this.runtimes.has(profile.id) && (domainChanged || !this.scopedClient(profile))
+    await this.serializeGuard(profile.id, async () => {
+      const previous = this.store.getOwnerState(profile.id)
+      const sameOwner = (previous.ownerOpenId?.trim() || undefined) === owner?.ownerOpenId &&
+        (previous.ownerDmChatId?.trim() || undefined) === owner?.ownerDmChatId &&
+        previous.pairedAt === owner?.pairedAt
+      const sameBinding = existing && !domainChanged && sameOwner && existing.targetBot === profile.targetBot &&
+        existing.webhookUrl === profile.webhookUrl && (existing.groupWebhookUrl?.trim() ?? '') === (profile.groupWebhookUrl?.trim() ?? '')
+      // An unpaired backup retains the local pairing, but cannot opt that owner into delivery.
+      if (!owner && previous.ownerOpenId && !domainChanged) Object.assign(profile, needsYouSettings('off'))
+      else this.configureNeedsYou(profile, fields, sameBinding ? existing : undefined)
+
+      if (!existing) this.secretPresence.set(profile.id, false)
+      // Profile and owner writes can fail independently. Disable delivery before touching either binding.
+      if (existing && (domainChanged || owner) && resolveNeedsYouMode(existing) !== 'off') {
+        await this.store.saveBot({ ...existing, ...needsYouSettings('off') })
+      }
+      // A failed update can leave a stale client even when the stored domain already matches.
+      if (reconnect) await this.disconnectBotInternal(profile.id, false)
+      if (domainChanged) {
+        await this.store.clearMemberRejections(profile.id)
+        await this.store.saveOwnerState(profile.id, {})
+      }
+      if (owner) {
+        if (!existing || domainChanged) await this.store.saveBot({ ...profile, ...needsYouSettings('off') })
+        await this.store.saveOwnerState(profile.id, owner)
+      }
+      await this.store.saveBot(profile)
+    })
+    return { profile, reconnect }
+  }
+
   async importConfig(rawJson: string): Promise<ConfigImportResult> {
     const validated = parseAndValidateConfigBackup(rawJson)
     await this.store.load()
@@ -556,24 +611,22 @@ export class BotManager {
     for (const b of this.store.listBots()) if (b.appId.trim() && !byAppId.has(b.appId.trim())) byAppId.set(b.appId.trim(), b)
 
     let added = 0, updated = 0, needsAppSecret = 0
-    const now = this.now()
-    for (const { owner, ...fields } of validated.bots) {
-      const existing = byAppId.get(fields.appId)
-      const domainChanged = Boolean(existing && existing.domain !== fields.domain)
-      const profile = this.makeProfile(domainChanged
-        ? { ...fields, enableMemberAccess: false, groupAccess: {} }
-        : { ...fields, groupAccess: pruneGroupAccess(fields.groupAccess, parseAllowedChatIds(fields.allowedChatIds)) }, now, existing)
-      if (domainChanged && existing) await this.store.clearMemberRejections(existing.id)
-      if (!existing) this.secretPresence.set(profile.id, false)
-      await this.store.saveBot(profile)
-      if (owner || domainChanged) await this.serializeGuard(profile.id, () => this.store.saveOwnerState(profile.id, owner ?? {}))
+    for (const bot of validated.bots) {
+      const existing = byAppId.get(bot.appId)
+      const { profile, reconnect } = existing
+        ? await this.withBotLifecycleLock(existing.id, () => {
+            const current = this.requireBot(existing.id)
+            if (current.appId.trim() !== bot.appId) throw new Error('机器人 App ID 已变更，请重新导入')
+            return this.importProfile(bot, current)
+          })
+        : await this.importProfile(bot)
 
       this.engine.pruneFollowups()
       if (existing) {
         const hasSecret = Boolean(await this.refreshSecretPresence(existing.id))
         if (!hasSecret) { needsAppSecret++; await this.disconnectBot(existing.id, false) }
         else if (!profile.autoConnect) await this.disconnectBot(existing.id, false)
-        else if ((domainChanged && this.runtimes.has(existing.id)) || (profile.autoConnect && this.getSettings().autoConnect && !this.runtimes.has(existing.id))) {
+        else if ((reconnect || this.getSettings().autoConnect) && !this.scopedClient(this.store.getBot(existing.id))) {
           await this.connectBot(existing.id)
         }
         updated++
@@ -663,10 +716,7 @@ export class BotManager {
     this.engine.handleBotComplete(i)
   handleBotFail = (i: { requestId: string; error: string }) => this.engine.handleBotFail(i)
   handleBotNotify = (i: { conversationKey: string; text: string }) => this.engine.handleBotNotify(i)
-  handleActive = (input: Record<string, unknown>) => handleActive(this.store, (bot) => {
-    const runtime = this.runtimes.get(bot.id)
-    return runtime?.scope === buildBotScope(bot.domain, bot.id, bot.appId) ? runtime.client : undefined
-  }, input)
+  handleActive = (input: Record<string, unknown>) => handleActive(this.store, bot => this.scopedClient(bot), input)
   handleBotMessage = (i: OutboundMessageInput) => this.engine.handleBotMessage(i)
   handleBotContext = (i: { requestId: string }) => this.engine.handleBotContext(i)
   handleBotAttachments = (i: { requestId: string }) => this.engine.handleBotAttachments(i)

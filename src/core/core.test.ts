@@ -12,7 +12,7 @@ import type {
   FeishuMessageItem,
   FeishuStatusHandler
 } from '../feishu/types'
-import { DEFAULT_GLOBAL_SETTINGS, secretKeyForBot, type BotConnectionSnapshot } from '../types'
+import { DEFAULT_GLOBAL_SETTINGS, resolveNeedsYouMode, secretKeyForBot, type BotConnectionSnapshot } from '../types'
 import { BotManager, type SecretStore } from './bot-manager'
 import { PAIRING_MAX_ATTEMPTS, PAIRING_TTL_MS } from './guard'
 import { makeTokenCounts, PRICING_TABLE_VERSION } from './pricing'
@@ -184,6 +184,54 @@ async function setupOutbound(attachmentDirectory?: string) {
   await manager.handleIncomingMessage(bot.id, makeMsg({ text: `/pair ${code}` }))
   return { manager, store, storage, secrets, client, bot, payloads, urls, logs, advance: () => { clock += 31_000 } }
 }
+
+describe('Needs you configuration', () => {
+  test('legacy flags are fallbacks, and explicit modes take precedence', () => {
+    assert.equal(resolveNeedsYouMode({}), 'off')
+    assert.equal(resolveNeedsYouMode({ enableNeedsYou: false }), 'off')
+    assert.equal(resolveNeedsYouMode({ enableNeedsYou: true }), 'all')
+    assert.equal(resolveNeedsYouMode({ needsYouMode: 'off', enableNeedsYou: true }), 'off')
+    assert.equal(resolveNeedsYouMode({ needsYouMode: 'urgent-only', enableNeedsYou: false }), 'urgent-only')
+    assert.equal(resolveNeedsYouMode({ needsYouMode: 'unknown' as never, enableNeedsYou: true }), 'all')
+  })
+
+  test('updates synchronize snapshots and keep the original cutoff across active modes', async () => {
+    const { manager, store, bot, advance } = await setupOutbound()
+    const botId = bot.id
+    try {
+      const active = await manager.updateBot({ botId, needsYouMode: 'urgent-only', enableNeedsYou: false })
+      assert.equal(active.enableNeedsYou, true)
+      assert.equal(active.needsYouSince, 1_000_000)
+      assert.equal(manager.getSnapshot().bots[0].needsYouMode, 'urgent-only')
+      advance()
+      assert.equal((await manager.updateBot({ botId, name: 'Example' })).needsYouMode, 'urgent-only')
+      for (const needsYouMode of ['all', 'urgent-only'] as const) {
+        assert.equal((await manager.updateBot({ botId, needsYouMode })).needsYouSince, active.needsYouSince)
+      }
+      const off = await manager.updateBot({ botId, needsYouMode: 'off', enableNeedsYou: true })
+      assert.deepEqual([off.enableNeedsYou, off.needsYouSince], [false, undefined])
+      const legacy = await manager.updateBot({ botId, enableNeedsYou: true })
+      assert.deepEqual([legacy.needsYouMode, legacy.needsYouSince], ['all', 1_031_000])
+      await manager.updateBot({ botId, enableNeedsYou: false })
+      assert.equal(store.getBot(botId)?.needsYouMode, 'off')
+    } finally { await manager.dispose() }
+  })
+
+  test('direct writes sync the legacy flag and reject invalid modes before mutation', async () => {
+    const { manager, store, bot } = await setupOutbound()
+    try {
+      const active = await store.saveBot({ ...bot, needsYouMode: 'all', enableNeedsYou: false })
+      assert.ok(active.needsYouSince)
+      assert.equal(active.enableNeedsYou, true)
+      for (const value of ['urgent', 'ALL', '', null, false, 1]) {
+        const needsYouMode = value as never
+        await assert.rejects(() => store.saveBot({ ...active, needsYouMode }), /needsYouMode/)
+        await assert.rejects(() => manager.updateBot({ botId: bot.id, needsYouMode }), /needsYouMode/)
+      }
+      assert.deepEqual(store.getBot(bot.id), active)
+    } finally { await manager.dispose() }
+  })
+})
 
 describe('Attachment request integration', () => {
   const ownerMessage = (overrides: Partial<FeishuIncomingMessage> = {}) => makeMsg({ chatId: 'oc_group', chatType: 'group', text: '@bot 处理文件', mentions: [{ key: '@bot', openId: 'ou_bot_cli_out' }], createTimeMs: 1_000_000, ...overrides })

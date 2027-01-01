@@ -60,7 +60,135 @@ class StubClient implements FeishuClient {
   }
 }
 
+async function pairedImport(mode: 'all' | 'off' = 'all') {
+  const storage = new MemoryStorage()
+  const store = new BridgeStore(storage)
+  let now = 100
+  const manager = new BotManager({
+    store, secrets: new MemorySecrets(), dispatcher: { dispatch: async () => ({ accepted: true }) },
+    getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, autoConnect: false }), now: () => now
+  })
+  const { id } = await manager.createBot({
+    name: 'Example', appId: 'example', targetBot: 'Example', appSecret: 'fixture',
+    webhookUrl: 'https://example.invalid/hook', needsYouMode: mode
+  })
+  const owner = { ownerOpenId: 'owner-a', ownerDmChatId: 'chat-a', pairedAt: 10 }
+  await store.saveOwnerState(id, owner)
+  const { backup } = await manager.exportConfig()
+  now = 200
+  const restore = (fields: Partial<typeof backup.bots[number]>) => manager.importConfig(JSON.stringify({
+    ...backup, bots: [{ ...backup.bots[0], needsYouMode: 'urgent-only', ...fields }]
+  }))
+  return { storage, store, manager, id, owner, restore }
+}
+
 describe('Config backup export & import validation', () => {
+  test('backs up the delivery mode without carrying over the source cutoff', async () => {
+    const store = new BridgeStore(new MemoryStorage())
+    let now = 100
+    const manager = new BotManager({
+      store, secrets: new MemorySecrets(), dispatcher: { dispatch: async () => ({ accepted: true }) },
+      getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, autoConnect: false }), now: () => now
+    })
+    try {
+      const bot = await manager.createBot({ name: 'Example', appId: 'example', targetBot: 'Example',
+        appSecret: 'fixture', needsYouMode: 'urgent-only' })
+      const { backup, json } = await manager.exportConfig()
+      assert.equal(backup.bots[0].needsYouMode, 'urgent-only')
+      assert.equal(json.includes('needsYouSince'), false)
+      now = 200
+      await manager.updateBot({ botId: bot.id, needsYouMode: 'all' })
+      await manager.importConfig(json)
+      assert.equal(store.getBot(bot.id)?.needsYouSince, 100)
+      await manager.updateBot({ botId: bot.id, needsYouMode: 'off' })
+      const restored = await manager.importConfig(json)
+      assert.equal(restored.snapshot.bots[0].needsYouMode, 'urgent-only')
+      assert.equal(restored.snapshot.bots[0].enableNeedsYou, true)
+      assert.equal(store.getBot(bot.id)?.needsYouSince, 200)
+    } finally { await manager.dispose() }
+  })
+
+  test('starts a fresh delivery window for each change to the imported owner binding', async () => {
+    for (const change of [{ ownerOpenId: 'owner-b' }, { ownerDmChatId: 'chat-b' }, { pairedAt: 20 }]) {
+      const { store, manager, id, owner, restore } = await pairedImport()
+      try {
+        await restore({ owner: { ...owner, ...change } })
+        assert.deepEqual(store.getOwnerState(id), { ...owner, ...change })
+        assert.equal(store.getBot(id)?.needsYouSince, 200)
+      } finally { await manager.dispose() }
+    }
+  })
+
+  test('preserves the delivery window for equivalent owner and group bindings', async () => {
+    const { store, manager, id, owner, restore } = await pairedImport()
+    try {
+      await store.saveBot({ ...store.getBot(id)!, groupWebhookUrl: ' https://example.invalid/group ' })
+      await store.saveOwnerState(id, { ...owner, ownerOpenId: ' owner-a ', ownerDmChatId: ' chat-a ' })
+      await restore({ owner, groupWebhookUrl: 'https://example.invalid/group' })
+      assert.equal(store.getBot(id)?.needsYouSince, 100)
+    } finally { await manager.dispose() }
+  })
+
+  test('an unpaired backup cannot opt a local owner into delivery', async () => {
+    const { store, manager, id, owner, restore } = await pairedImport('off')
+    try {
+      await restore({ owner: null })
+      assert.deepEqual(store.getOwnerState(id), owner)
+      assert.equal(store.getBot(id)?.needsYouMode, 'off')
+      assert.equal(store.getBot(id)?.needsYouSince, undefined)
+    } finally { await manager.dispose() }
+  })
+
+  test('a failed owner write leaves delivery disabled in memory and after restart', async () => {
+    for (const mode of ['off', 'all'] as const) {
+      const { storage, store, manager, id, owner, restore } = await pairedImport(mode)
+      try {
+        storage.onSet = key => {
+          if (key === STORAGE_KEYS.owners) throw new Error('owner write failed')
+        }
+        await assert.rejects(() => restore({ owner: { ...owner, ownerOpenId: 'owner-b' } }), /owner write failed/)
+        const reloaded = new BridgeStore(storage)
+        await reloaded.load()
+        for (const state of [store, reloaded]) {
+          assert.deepEqual(state.getOwnerState(id), owner)
+          assert.equal(state.getBot(id)?.needsYouMode, 'off')
+          assert.equal(state.getBot(id)?.enableNeedsYou, false)
+          assert.equal(state.getBot(id)?.needsYouSince, undefined)
+        }
+      } finally { await manager.dispose() }
+    }
+  })
+
+  test('a failed activation cannot expose the previous delivery window to the new owner', async () => {
+    const { storage, store, manager, id, owner, restore } = await pairedImport()
+    try {
+      const next = { ...owner, ownerOpenId: 'owner-b' }
+      storage.onSet = key => {
+        if (key === STORAGE_KEYS.bots && store.getOwnerState(id).ownerOpenId === next.ownerOpenId) {
+          throw new Error('activation failed')
+        }
+      }
+      await assert.rejects(() => restore({ owner: next }), /activation failed/)
+      const reloaded = new BridgeStore(storage)
+      await reloaded.load()
+      assert.deepEqual(reloaded.getOwnerState(id), next)
+      assert.equal(reloaded.getBot(id)?.needsYouMode, 'off')
+      assert.equal(reloaded.getBot(id)?.needsYouSince, undefined)
+    } finally { await manager.dispose() }
+  })
+
+  test('rejects invalid delivery modes in both drafts even with a legacy flag', () => {
+    for (const key of ['addDraft', 'editDraft']) {
+      assert.throws(() => normalizePanelDraft({ [key]: { needsYouMode: 'unknown', enableNeedsYou: true } }), /needsYouMode/)
+    }
+  })
+
+  test('restores delivery preferences in both panel drafts, including legacy edits', () => {
+    const draft = normalizePanelDraft({ addDraft: { needsYouMode: 'urgent-only' }, editDraft: { enableNeedsYou: true } })
+    assert.equal(draft?.addDraft?.needsYouMode, 'urgent-only')
+    assert.equal(draft?.editDraft?.needsYouMode, 'all')
+  })
+
   test('exports versioned schema v1 with routes, allowlist, and owner while strictly excluding App Secret', async () => {
     const storage = new MemoryStorage()
     const secrets = new MemorySecrets()
@@ -203,6 +331,17 @@ describe('Config backup export & import validation', () => {
         ...overrides
       })
 
+    const parse = (fields: Record<string, unknown>) =>
+      parseAndValidateConfigBackup(wrap({ bots: [{ ...validBot, ...fields }] })).bots[0]
+    assert.equal(parse({}).needsYouMode, 'off')
+    assert.equal(parse({ enableNeedsYou: true }).needsYouMode, 'all')
+    assert.equal(parse({ enableNeedsYou: false }).needsYouMode, 'off')
+    assert.equal(parse({ enableNeedsYou: true, needsYouMode: 'off' }).enableNeedsYou, false)
+    assert.equal(parse({ enableNeedsYou: false, needsYouMode: 'urgent-only' }).enableNeedsYou, true)
+    for (const needsYouMode of ['urgent', 'ALL', 'off ', '', null, true, 1, []]) {
+      assert.throws(() => parse({ needsYouMode }), /needsYouMode/)
+    }
+    assert.throws(() => parse({ enableNeedsYou: 'yes' }), /enableNeedsYou/)
     assert.throws(() => parseAndValidateConfigBackup(''), /请粘贴/)
     assert.throws(() => parseAndValidateConfigBackup('{bad json'), /JSON 格式无效/)
     assert.throws(() => parseAndValidateConfigBackup('[]'), /JSON 对象/)

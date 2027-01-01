@@ -8,6 +8,9 @@ import {
   DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
   LARK_OPEN_DOMAIN,
+  isNeedsYouMode,
+  needsYouSettings,
+  resolveNeedsYouMode,
   type BotCoreFields,
   type BotProfile,
   type BotSessionMode,
@@ -88,6 +91,7 @@ export function buildConfigBackup(
         botRoutes: parseExtraBotRoutes(bot.botRoutes).map(({ name, webhookUrl }) => ({ name, webhookUrl })),
         allowedGroups: parseAllowedChatIds(bot.allowedChatIds),
         enableOutboundMessages: bot.enableOutboundMessages === true,
+        needsYouMode: resolveNeedsYouMode(bot),
         enableAttachments: bot.enableAttachments === true,
         attachmentLookbackMinutes: normalizeAttachmentLookback(bot.attachmentLookbackMinutes),
         enableMemberAccess: bot.enableMemberAccess === true,
@@ -230,6 +234,11 @@ export function parseAndValidateConfigBackup(rawJson: string): ValidatedConfigBa
       )
     )).join('\n')
 
+    const needsYouMode = rawBot.needsYouMode
+    if (needsYouMode !== undefined && !isNeedsYouMode(needsYouMode)) {
+      throw new Error(`${p}的 needsYouMode 仅支持 all、urgent-only 或 off`)
+    }
+    const enableNeedsYou = optBool(rawBot.enableNeedsYou, `${p}的 enableNeedsYou`, false)
     const mode = rawBot.groupReplyMode
     if (mode !== undefined && mode !== 'in-place' && mode !== 'owner-dm') {
       throw new Error(`${p}的 groupReplyMode 仅支持 in-place 或 owner-dm`)
@@ -251,6 +260,7 @@ export function parseAndValidateConfigBackup(rawJson: string): ValidatedConfigBa
       ...(fastWebhookUrl ? { fastWebhookUrl } : {}),
       botRoutes, allowedChatIds,
       enableOutboundMessages: optBool(rawBot.enableOutboundMessages, `${p}的 enableOutboundMessages`, false),
+      ...needsYouSettings(resolveNeedsYouMode({ needsYouMode, enableNeedsYou })),
       enableAttachments: optBool(rawBot.enableAttachments, `${p}的 enableAttachments`, false),
       attachmentLookbackMinutes: normalizeAttachmentLookback(rawBot.attachmentLookbackMinutes),
       enableMemberAccess: optBool(rawBot.enableMemberAccess, `${p}的 enableMemberAccess`, false),
