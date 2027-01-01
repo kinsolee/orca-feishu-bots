@@ -292,7 +292,7 @@ export class NeedsYou {
         const id = key(entry)
         if (this.pending.has(id) || this.done.has(id)) continue
         const current = this.check(b)
-        if (current.mode === 'urgent-only' && this.suppressedUrgentOnly.get(id) === item.version) continue
+        if (current.mode === 'urgent-only' && positive(item.version) && this.suppressedUrgentOnly.get(id) === item.version) continue
         await this.serial(() => this.post(current, entry)).catch(() => this.env.log('Needs you: could not verify or send card'))
         // Unknown delivery consumes a slot too. Never let a page boundary reset the budget.
         if (this.pending.has(id) && --remaining === 0) return

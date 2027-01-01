@@ -564,6 +564,7 @@ export class BotManager {
     const profile = this.makeProfile(domainChanged
       ? { ...fields, enableMemberAccess: false, groupAccess: {} }
       : { ...fields, groupAccess: pruneGroupAccess(fields.groupAccess, parseAllowedChatIds(fields.allowedChatIds)) }, this.now(), existing)
+    const reconnect = domainChanged && this.runtimes.has(profile.id)
     await this.serializeGuard(profile.id, async () => {
       const previous = this.store.getOwnerState(profile.id)
       const sameOwner = (previous.ownerOpenId?.trim() || undefined) === owner?.ownerOpenId &&
@@ -576,22 +577,23 @@ export class BotManager {
       else this.configureNeedsYou(profile, fields, sameBinding ? existing : undefined)
 
       if (!existing) this.secretPresence.set(profile.id, false)
+      // Profile and owner writes can fail independently. Disable delivery before touching either binding.
+      if (existing && (domainChanged || owner) && resolveNeedsYouMode(existing) !== 'off') {
+        await this.store.saveBot({ ...existing, ...needsYouSettings('off') })
+      }
       if (domainChanged) {
+        // A retry may already see the new domain, so detach the old client before persisting it.
+        await this.disconnectBotInternal(profile.id, false)
         await this.store.clearMemberRejections(profile.id)
         await this.store.saveOwnerState(profile.id, {})
       }
       if (owner) {
-        // Separate storage keys: neither a crash nor a failed write may pair a new owner with the old delivery window.
-        if (!existing || domainChanged) {
-          await this.store.saveBot({ ...profile, ...needsYouSettings('off') })
-        } else if (!sameOwner && resolveNeedsYouMode(existing) !== 'off') {
-          await this.store.saveBot({ ...existing, ...needsYouSettings('off') })
-        }
+        if (!existing || domainChanged) await this.store.saveBot({ ...profile, ...needsYouSettings('off') })
         await this.store.saveOwnerState(profile.id, owner)
       }
       await this.store.saveBot(profile)
     })
-    return { profile, domainChanged }
+    return { profile, reconnect }
   }
 
   async importConfig(rawJson: string): Promise<ConfigImportResult> {
@@ -603,7 +605,7 @@ export class BotManager {
     let added = 0, updated = 0, needsAppSecret = 0
     for (const bot of validated.bots) {
       const existing = byAppId.get(bot.appId)
-      const { profile, domainChanged } = existing
+      const { profile, reconnect } = existing
         ? await this.withBotLifecycleLock(existing.id, () => {
             const current = this.requireBot(existing.id)
             if (current.appId.trim() !== bot.appId) throw new Error('机器人 App ID 已变更，请重新导入')
@@ -616,7 +618,7 @@ export class BotManager {
         const hasSecret = Boolean(await this.refreshSecretPresence(existing.id))
         if (!hasSecret) { needsAppSecret++; await this.disconnectBot(existing.id, false) }
         else if (!profile.autoConnect) await this.disconnectBot(existing.id, false)
-        else if ((domainChanged && this.runtimes.has(existing.id)) || (profile.autoConnect && this.getSettings().autoConnect && !this.runtimes.has(existing.id))) {
+        else if ((reconnect || this.getSettings().autoConnect) && !this.runtimes.has(existing.id)) {
           await this.connectBot(existing.id)
         }
         updated++

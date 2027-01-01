@@ -8,7 +8,7 @@ import { parseQuestionAction, readAnswers, type QuestionAction } from '../feishu
 import { FRAME_METHOD_DATA, marshalPbbp2Frame, unmarshalPbbp2Frame } from '../feishu/pbbp2'
 import type { FeishuClient } from '../feishu/types'
 import { FeishuWsClient } from '../feishu/ws-client'
-import { DEFAULT_GLOBAL_SETTINGS, type BotProfile } from '../types'
+import { DEFAULT_GLOBAL_SETTINGS, FEISHU_OPEN_DOMAIN, LARK_OPEN_DOMAIN, type BotProfile } from '../types'
 import { BotManager } from './bot-manager'
 import { CARD_KEY, NeedsYou } from './needs-you'
 import { classifyNeedsYouUrgency, decisionRequest, digest, localItems, type Detail, type ItemReader } from './needs-you-items'
@@ -99,6 +99,38 @@ async function fixture() {
   return { state, store, db, detail, sync, client, restart, click, action, answered, options }
 }
 
+async function crossDomainImport(failOwnerWrite: number) {
+  const { store, state, options, client, detail } = await fixture()
+  await store.saveBot({ ...store.getBot(profile.id)!, domain: FEISHU_OPEN_DOMAIN, needsYouMode: 'all' })
+  const stopped: string[] = [], sentBy: string[] = []
+  const manager = new BotManager({
+    store, dispatcher: options.dispatcher, questions: options, now: options.now,
+    secrets: { get: async () => 'fixture', set: async () => {}, delete: async () => {} },
+    getSettings: () => DEFAULT_GLOBAL_SETTINGS,
+    clientFactory: ({ domain }) => ({
+      ...client, start: async () => {}, stop: async () => { stopped.push(domain) },
+      sendCard: async (params, check) => {
+        sentBy.push(domain)
+        return client.sendCard(params, check)
+      }
+    })
+  })
+  await manager.connectBot(profile.id)
+  const { backup } = await manager.exportConfig()
+  const nextOwner = { ownerOpenId: 'next-owner', ownerDmChatId: 'next-chat', pairedAt: 20 }
+  const restore = () => manager.importConfig(JSON.stringify({
+    ...backup, bots: [{ ...backup.bots[0], domain: 'lark', owner: nextOwner }]
+  }))
+  const { storage } = options
+  const write = storage.set.bind(storage)
+  let writes = 0
+  storage.set = async (key, value) => {
+    if (key === STORAGE_KEYS.owners && ++writes === failOwnerWrite) throw new Error('owner write failed')
+    await write(key, value)
+  }
+  return { manager, store, state, storage, restore, nextOwner, stopped, sentBy, detail }
+}
+
 describe('Needs you owner DM', () => {
   test('classifies urgency in titles, context and any decision, ignoring reply options', () => {
     const normal = { number: 1, title: 'Choose a color', context: 'A routine update',
@@ -123,7 +155,20 @@ describe('Needs you owner DM', () => {
       assert.ok(classify(title + ' / outage').urgent)
     }
     for (const tag of ['【P0】', '【p1】', '【URGENT】']) assert.equal(classify(tag).reason, 'tag')
-    for (const word of ['credentials', 'payments', 'outages', 'incidents', 'deadlines']) assert.ok(classify(word).urgent)
+    for (const word of ['credentials', 'payments', 'outages', 'incidents', 'deadlines', 'verification codes', 'captchas', 'OTPs']) {
+      assert.ok(classify(word).urgent)
+    }
+  })
+
+  test('a missing list version cannot suppress an uncached urgent ask', async () => {
+    const { sync, state, store, detail, options } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    detail.item.title = '[P0] Review'
+    const row = structuredClone(detail.item)
+    Reflect.deleteProperty(row, 'version')
+    options.reader.list = async () => ({ botId: actor.botId, items: [row] })
+    await sync.poll()
+    assert.deepEqual([state.reads, state.sent.length], [1, 1])
   })
 
   test('rechecks a suppressed ask when its title changes without a new event', async () => {
@@ -240,6 +285,40 @@ describe('Needs you owner DM', () => {
     await store.saveOwnerState(profile.id, {})
     await sync.poll()
     assert.deepEqual([state.reads, state.writes, state.sent.length], [0, 0, 0])
+  })
+
+  test('a failed cross-domain owner clear leaves delivery off before and after reload', async () => {
+    const { manager, store, state, storage, restore } = await crossDomainImport(1)
+    try {
+      await assert.rejects(restore, /owner write failed/)
+      await manager['questions']!.poll()
+      assert.equal(state.sent.length, 0)
+      const reloaded = new BridgeStore(storage)
+      await reloaded.load()
+      for (const current of [store, reloaded]) {
+        assert.deepEqual(current.getOwnerState(profile.id), owner)
+        assert.equal(current.getBot(profile.id)?.needsYouMode, 'off')
+        assert.equal(current.getBot(profile.id)?.enableNeedsYou, false)
+        assert.equal(current.getBot(profile.id)?.needsYouSince, undefined)
+      }
+    } finally { await manager.dispose() }
+  })
+
+  test('a cross-domain retry after a failed owner replacement sends only through the new client', async () => {
+    const { manager, store, state, restore, stopped, sentBy, nextOwner, detail } = await crossDomainImport(2)
+    try {
+      await assert.rejects(restore, /owner write failed/)
+      assert.equal(store.getBot(profile.id)?.domain, LARK_OPEN_DOMAIN)
+      assert.equal(store.getBot(profile.id)?.needsYouMode, 'off')
+      assert.deepEqual(store.getOwnerState(profile.id), {})
+      assert.equal(manager.hasRuntime(profile.id), false)
+      assert.deepEqual(stopped, [FEISHU_OPEN_DOMAIN])
+      await restore()
+      detail.events[0].at = ++state.now
+      await manager['questions']!.poll()
+      assert.deepEqual(sentBy, [LARK_OPEN_DOMAIN])
+      assert.equal(state.sent[0].target.receiveId, nextOwner.ownerOpenId)
+    } finally { await manager.dispose() }
   })
 
   test('manager skips disabled app on startup, bulk reconnect and edit, legacy opt-in is explicit', async () => {
