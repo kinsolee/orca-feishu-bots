@@ -99,18 +99,18 @@ async function fixture() {
   return { state, store, db, detail, sync, client, restart, click, action, answered, options }
 }
 
-async function crossDomainImport(failOwnerWrite: number) {
+async function crossDomainImport(...failOwnerWrites: number[]) {
   const { store, state, options, client, detail } = await fixture()
   await store.saveBot({ ...store.getBot(profile.id)!, domain: FEISHU_OPEN_DOMAIN, needsYouMode: 'all' })
-  const stopped: string[] = [], sentBy: string[] = []
+  const stopped: string[] = [], sentBy: Pick<BotProfile, 'domain' | 'appId'>[] = []
   const manager = new BotManager({
     store, dispatcher: options.dispatcher, questions: options, now: options.now,
     secrets: { get: async () => 'fixture', set: async () => {}, delete: async () => {} },
     getSettings: () => DEFAULT_GLOBAL_SETTINGS,
-    clientFactory: ({ domain }) => ({
+    clientFactory: ({ domain, appId }) => ({
       ...client, start: async () => {}, stop: async () => { stopped.push(domain) },
       sendCard: async (params, check) => {
-        sentBy.push(domain)
+        sentBy.push({ domain, appId })
         return client.sendCard(params, check)
       }
     })
@@ -125,7 +125,7 @@ async function crossDomainImport(failOwnerWrite: number) {
   const write = storage.set.bind(storage)
   let writes = 0
   storage.set = async (key, value) => {
-    if (key === STORAGE_KEYS.owners && ++writes === failOwnerWrite) throw new Error('owner write failed')
+    if (key === STORAGE_KEYS.owners && failOwnerWrites.includes(++writes)) throw new Error('owner write failed')
     await write(key, value)
   }
   return { manager, store, state, storage, restore, nextOwner, stopped, sentBy, detail }
@@ -316,8 +316,43 @@ describe('Needs you owner DM', () => {
       await restore()
       detail.events[0].at = ++state.now
       await manager['questions']!.poll()
-      assert.deepEqual(sentBy, [LARK_OPEN_DOMAIN])
+      assert.deepEqual(sentBy, [{ domain: LARK_OPEN_DOMAIN, appId: profile.appId }])
       assert.equal(state.sent[0].target.receiveId, nextOwner.ownerOpenId)
+    } finally { await manager.dispose() }
+  })
+
+  test('an import retry isolates a stale client left by a failed domain update', async () => {
+    const { manager, store, state, restore, stopped, sentBy, nextOwner, detail } = await crossDomainImport(1, 2)
+    try {
+      await assert.rejects(() => manager.updateBot({ botId: profile.id, domain: LARK_OPEN_DOMAIN }), /owner write failed/)
+      assert.equal(store.getBot(profile.id)?.domain, LARK_OPEN_DOMAIN)
+      assert.equal(manager.hasRuntime(profile.id), true)
+      await assert.rejects(restore, /owner write failed/)
+      assert.equal(manager.hasRuntime(profile.id), false)
+      assert.deepEqual(stopped, [FEISHU_OPEN_DOMAIN])
+      await restore()
+      detail.events[0].at = ++state.now
+      await manager['questions']!.poll()
+      assert.deepEqual(sentBy, [{ domain: LARK_OPEN_DOMAIN, appId: profile.appId }])
+      assert.equal(state.sent[0].target.receiveId, nextOwner.ownerOpenId)
+    } finally { await manager.dispose() }
+  })
+
+  test('delivery rejects a stale app client until an edit reconnects it', async () => {
+    const { manager, store, stopped, sentBy, nextOwner } = await crossDomainImport(1)
+    try {
+      await assert.rejects(() => manager.updateBot({ botId: profile.id, appId: 'alternate-app' }), /owner write failed/)
+      const updated = store.getBot(profile.id)!
+      assert.equal(updated.appId, 'alternate-app')
+      await store.saveOwnerState(profile.id, nextOwner)
+      await store.saveBot({ ...updated, needsYouMode: 'all', needsYouSince: 100 })
+      await manager['questions']!.poll()
+      assert.deepEqual(sentBy, [])
+      const edited = await manager.updateBot({ botId: profile.id, needsYouMode: 'off' })
+      assert.deepEqual(stopped, [FEISHU_OPEN_DOMAIN])
+      await store.saveBot({ ...edited, needsYouMode: 'all', needsYouSince: 100 })
+      await manager['questions']!.poll()
+      assert.deepEqual(sentBy, [{ domain: FEISHU_OPEN_DOMAIN, appId: updated.appId }])
     } finally { await manager.dispose() }
   })
 

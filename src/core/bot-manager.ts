@@ -152,7 +152,7 @@ export class BotManager {
     if (opts.questions) this.questions = new NeedsYou({
       relay: this.engine.reliable,
       now: this.now, ...opts.questions, store: this.store, log: this.log,
-      client: id => this.getSettings().autoConnect ? this.runtimes.get(id)?.client : undefined
+      client: id => this.getSettings().autoConnect ? this.scopedClient(this.store.getBot(id)) : undefined
     })
   }
 
@@ -219,6 +219,12 @@ export class BotManager {
   lazyContextCount = (): number => this.engine.lazyContextCount()
   hasRuntime = (botId: string): boolean => this.runtimes.has(botId)
   hasPendingStartupUsageTimer = (): boolean => this.startupUsageTimer !== null
+
+  private scopedClient(bot: BotProfile | undefined): FeishuClient | undefined {
+    if (!bot) return
+    const runtime = this.runtimes.get(bot.id)
+    return runtime?.scope === buildBotScope(bot.domain, bot.id, bot.appId) ? runtime.client : undefined
+  }
 
   /** Reacts to runtime `enableUsageAttribution` setting changes by cancelling pending timers and invalidating in-flight scans. */
   syncUsageAttributionSetting(): void {
@@ -414,11 +420,13 @@ export class BotManager {
       }
 
       const superseded = this.disposed || (this.connectGeneration.get(updated.id) ?? 0) !== entryGen
-      if (existing.autoConnect && !updated.autoConnect && this.runtimes.has(updated.id)) {
+      const hasRuntime = this.runtimes.has(updated.id)
+      const replaceClient = hasRuntime && (credsChanged || !this.scopedClient(updated))
+      if (existing.autoConnect && !updated.autoConnect && hasRuntime) {
         await this.disconnectBotInternal(updated.id, false)
       } else if (options?.deferConnect) {
-        if (credsChanged && this.runtimes.has(updated.id)) await this.disconnectBotInternal(updated.id, false)
-      } else if (!superseded && ((credsChanged && this.runtimes.has(updated.id)) || (updated.autoConnect && this.getSettings().autoConnect && !this.runtimes.has(updated.id) && this.secretPresence.get(updated.id)))) {
+        if (replaceClient) await this.disconnectBotInternal(updated.id, false)
+      } else if (!superseded && (replaceClient || (updated.autoConnect && this.getSettings().autoConnect && !hasRuntime && this.secretPresence.get(updated.id)))) {
         await this.connectBotInternal(updated.id, this.bumpBotGeneration(updated.id))
       }
       this.emitSnapshot({ immediate: true })
@@ -564,7 +572,7 @@ export class BotManager {
     const profile = this.makeProfile(domainChanged
       ? { ...fields, enableMemberAccess: false, groupAccess: {} }
       : { ...fields, groupAccess: pruneGroupAccess(fields.groupAccess, parseAllowedChatIds(fields.allowedChatIds)) }, this.now(), existing)
-    const reconnect = domainChanged && this.runtimes.has(profile.id)
+    const reconnect = this.runtimes.has(profile.id) && (domainChanged || !this.scopedClient(profile))
     await this.serializeGuard(profile.id, async () => {
       const previous = this.store.getOwnerState(profile.id)
       const sameOwner = (previous.ownerOpenId?.trim() || undefined) === owner?.ownerOpenId &&
@@ -581,9 +589,9 @@ export class BotManager {
       if (existing && (domainChanged || owner) && resolveNeedsYouMode(existing) !== 'off') {
         await this.store.saveBot({ ...existing, ...needsYouSettings('off') })
       }
+      // A failed update can leave a stale client even when the stored domain already matches.
+      if (reconnect) await this.disconnectBotInternal(profile.id, false)
       if (domainChanged) {
-        // A retry may already see the new domain, so detach the old client before persisting it.
-        await this.disconnectBotInternal(profile.id, false)
         await this.store.clearMemberRejections(profile.id)
         await this.store.saveOwnerState(profile.id, {})
       }
@@ -618,7 +626,7 @@ export class BotManager {
         const hasSecret = Boolean(await this.refreshSecretPresence(existing.id))
         if (!hasSecret) { needsAppSecret++; await this.disconnectBot(existing.id, false) }
         else if (!profile.autoConnect) await this.disconnectBot(existing.id, false)
-        else if ((reconnect || this.getSettings().autoConnect) && !this.runtimes.has(existing.id)) {
+        else if ((reconnect || this.getSettings().autoConnect) && !this.scopedClient(this.store.getBot(existing.id))) {
           await this.connectBot(existing.id)
         }
         updated++
@@ -708,10 +716,7 @@ export class BotManager {
     this.engine.handleBotComplete(i)
   handleBotFail = (i: { requestId: string; error: string }) => this.engine.handleBotFail(i)
   handleBotNotify = (i: { conversationKey: string; text: string }) => this.engine.handleBotNotify(i)
-  handleActive = (input: Record<string, unknown>) => handleActive(this.store, (bot) => {
-    const runtime = this.runtimes.get(bot.id)
-    return runtime?.scope === buildBotScope(bot.domain, bot.id, bot.appId) ? runtime.client : undefined
-  }, input)
+  handleActive = (input: Record<string, unknown>) => handleActive(this.store, bot => this.scopedClient(bot), input)
   handleBotMessage = (i: OutboundMessageInput) => this.engine.handleBotMessage(i)
   handleBotContext = (i: { requestId: string }) => this.engine.handleBotContext(i)
   handleBotAttachments = (i: { requestId: string }) => this.engine.handleBotAttachments(i)
