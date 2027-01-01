@@ -62,11 +62,13 @@ export const validId = (id: unknown): id is string => typeof id === 'string' && 
 const nonblank = (s: unknown): s is string => typeof s === 'string' && s.trim().length > 0
 const normalize = (text: string) => text.replace(/\r\n?/g, '\n').trim()
 
-const urgentTag = /\[(?:urgent|p[01]|紧急)\]|【紧急】|⚠️?\s*紧急|紧急：/i
-const urgentTerm = /\b(?:urgent|critical|outage|incident|captcha|2fa|otp|verification\s+code|(?:login|session)\s+expired|credential|payment|billing|deadline)\b|紧急|故障|中断|验证码|滑块|掉登录|登录过期|登录失效|扫码|续期|凭据|授权过期|扣费|付款|截止/i
+const negatedUrgency = /\b(?:non[-\s]+|not\s+)urgent\b|[非不]紧急/gi
+const urgentTag = /\[(?:urgent|p[01]|紧急)\]|【(?:urgent|p[01]|紧急)】|⚠️?\s*紧急|紧急：/i
+const urgentTerm = /\b(?:urgent|critical|outages?|incidents?|captcha|2fa|otp|verification\s+code|(?:login|session)\s+expired|credentials?|payments?|billing|deadlines?)\b|紧急|故障|中断|验证码|滑块|掉登录|登录过期|登录失效|扫码|续期|凭据|授权过期|扣费|付款|截止/i
 
 export function classifyNeedsYouUrgency(question: Question): { urgent: boolean; reason?: string } {
   const fields = [question.title, question.context, ...question.decisions.map(d => d.question)]
+    .map(text => text.replace(negatedUrgency, ' '))
   if (fields.some(text => urgentTag.test(text))) return { urgent: true, reason: 'tag' }
   if (fields.some(text => urgentTerm.test(text))) return { urgent: true, reason: 'keyword' }
   return { urgent: false }

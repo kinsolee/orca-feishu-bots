@@ -444,6 +444,20 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     assert.deepEqual(panel.refusals, [])
   })
 
+  test('shows the restored delivery selector even when it is the only add draft change', async () => {
+    const drafts = createMockDraftHandlers()
+    const makeHost = () => mockHost({ requests: { ...drafts.requests, 'bridge.getSnapshot': () => makeSnapshot() } })
+    panel = await mount(panelModule, { host: makeHost() })
+    await panel.press({ role: 'button', text: '手动接入' })
+    await panel.toggle({ label: '更多选项' })
+    await panel.select({ label: /^Needs you/ }, 'urgent-only')
+    await panel.unmount()
+
+    panel = await mount(panelModule, { host: makeHost() })
+    assert.ok(panel.find({ text: '已恢复未保存草稿' }))
+    assert.equal(panel.valueOf({ label: /^Needs you/ }), 'urgent-only')
+  })
+
   test('preserves manual add form draft across panel unmount/remount and clears on reset', async () => {
     const snap = makeSnapshot()
     const drafts = createMockDraftHandlers()

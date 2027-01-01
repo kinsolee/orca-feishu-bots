@@ -64,7 +64,7 @@ export class NeedsYou {
   private readonly serial = createSerialQueue()
   private readonly cards: BoundedCollection
   private readonly answered: AnsweredItems
-  private readonly suppressedUrgentOnly = new Set<string>()
+  private readonly suppressedUrgentOnly = new Map<string, number>()
   private readonly pending = new Map<string, Entry>()
   private readonly done = new Map<string, DoneRecord>()
   private readonly now: () => number
@@ -292,7 +292,7 @@ export class NeedsYou {
         const id = key(entry)
         if (this.pending.has(id) || this.done.has(id)) continue
         const current = this.check(b)
-        if (current.mode === 'urgent-only' && this.suppressedUrgentOnly.has(id)) continue
+        if (current.mode === 'urgent-only' && this.suppressedUrgentOnly.get(id) === item.version) continue
         await this.serial(() => this.post(current, entry)).catch(() => this.env.log('Needs you: could not verify or send card'))
         // Unknown delivery consumes a slot too. Never let a page boundary reset the budget.
         if (this.pending.has(id) && --remaining === 0) return
@@ -344,9 +344,9 @@ export class NeedsYou {
     // Free-text cards omit the ask context from display, but it can still signal urgency.
     const context = question.context || ask.data.ask?.context || ''
     if (current.mode === 'urgent-only' && !classifyNeedsYouUrgency({ ...question, context }).urgent) {
-      this.suppressedUrgentOnly.add(key(e))
+      this.suppressedUrgentOnly.set(key(e), detail.item.version)
       if (this.suppressedUrgentOnly.size > MAX_SUPPRESSED) {
-        this.suppressedUrgentOnly.delete(this.suppressedUrgentOnly.values().next().value!)
+        this.suppressedUrgentOnly.delete(this.suppressedUrgentOnly.keys().next().value!)
       }
       return
     }

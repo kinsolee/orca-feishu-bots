@@ -1,7 +1,7 @@
 // Transient `+` Add Bot subpage with progressive disclosure (`更多选项` Collapsible).
 import { Badge, Button, Callout, Card, Collapsible, Heading, Input, read, RelativeTime, Row, Select, Spinner, Stack, Text } from 'orca'
 import { lookupKnownWebhookBot } from '../core/routes'
-import type { BotProfileSnapshot, KnownWebhookBotInfo, LocalOrcaBot, RegistrationSnapshot } from '../types'
+import { resolveNeedsYouMode, type BotProfileSnapshot, type KnownWebhookBotInfo, type LocalOrcaBot, type RegistrationSnapshot } from '../types'
 import { NeedsYouSelect } from './needs-you-select'
 import { DOMAIN_OPTIONS, OrcaBotPicker, WebhookField, WebhookReuseHint } from './orca-bot-picker'
 import {
@@ -126,7 +126,7 @@ export function AddBotForm(props: {
             />
             {willReuseWebhook && knownWebhook ? <WebhookReuseHint info={knownWebhook} /> : null}
 
-            <Collapsible title="更多选项" defaultOpen={Boolean(draft.webhookUrl.trim() || draft.copyOwnerFromBotId)}>
+            <Collapsible title="更多选项" defaultOpen={Boolean(draft.webhookUrl.trim() || draft.copyOwnerFromBotId || resolveNeedsYouMode(draft) !== 'off')}>
               <Stack gap="sm">
                 <WebhookField
                   label="自定义 Webhook URL（覆盖复用）"

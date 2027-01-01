@@ -116,6 +116,45 @@ describe('Needs you owner DM', () => {
     }
   })
 
+  test('ignores negated urgency without hiding other signals', () => {
+    const classify = (title: string) => classifyNeedsYouUrgency({ number: 1, title, context: '', decisions: [] })
+    for (const title of ['Non-urgent', 'NOT urgent', '非紧急：请选择', '不紧急']) {
+      assert.deepEqual(classify(title), { urgent: false })
+      assert.ok(classify(title + ' / outage').urgent)
+    }
+    for (const tag of ['【P0】', '【p1】', '【URGENT】']) assert.equal(classify(tag).reason, 'tag')
+    for (const word of ['credentials', 'payments', 'outages', 'incidents', 'deadlines']) assert.ok(classify(word).urgent)
+  })
+
+  test('rechecks a suppressed ask when its title changes without a new event', async () => {
+    const { sync, state, store, detail } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    await sync.poll()
+    assert.deepEqual([state.reads, state.sent.length], [2, 0])
+    detail.item.title = '[P0] Review'
+    detail.item.version++
+    await sync.poll()
+    assert.deepEqual([state.reads, state.sent.length], [4, 1])
+  })
+
+  test('evicts the oldest suppressed ask after 2048 distinct entries', async () => {
+    const { sync, store, detail, options } = await fixture()
+    await store.saveBot({ ...store.getBot(profile.id)!, needsYouMode: 'urgent-only' })
+    const items = Array.from({ length: 2049 }, (_, i) => ({ ...detail.item, number: i + 1, uid: 'item-' + i }))
+    const reads: number[] = []
+    options.reader.list = async () => ({ botId: actor.botId, items })
+    options.reader.show = async n => {
+      reads.push(n)
+      return { item: items[n - 1], events: detail.events }
+    }
+    await sync.poll()
+    assert.equal(reads.length, items.length)
+    reads.length = 0
+    options.reader.list = async () => ({ botId: actor.botId, items: [...items].reverse() })
+    await sync.poll()
+    assert.deepEqual(reads, [1])
+  })
+
   test('suppression is memory-only, skips repeat detail reads and lifts immediately in all mode', async () => {
     const { sync, state, store, db } = await fixture()
     const bot = store.getBot(profile.id)!

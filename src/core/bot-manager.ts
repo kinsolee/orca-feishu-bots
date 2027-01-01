@@ -35,7 +35,7 @@ import {
   type UsageReportInput,
   type UsageReportResult
 } from '../types'
-import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup } from './config-backup'
+import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup, type ValidatedImportBot } from './config-backup'
 import { handleActive } from './active-messaging'
 import { buildBotScope, generatePairingCode, parseAllowedChatIds } from './guard'
 import { normalizeFileRoots, type OutboundMessageInput } from './outbound-message'
@@ -559,6 +559,41 @@ export class BotManager {
     return { backup, json: serializeConfigBackup(backup) }
   }
 
+  private async importProfile({ owner, ...fields }: ValidatedImportBot, existing?: BotProfile) {
+    const domainChanged = Boolean(existing && existing.domain !== fields.domain)
+    const profile = this.makeProfile(domainChanged
+      ? { ...fields, enableMemberAccess: false, groupAccess: {} }
+      : { ...fields, groupAccess: pruneGroupAccess(fields.groupAccess, parseAllowedChatIds(fields.allowedChatIds)) }, this.now(), existing)
+    await this.serializeGuard(profile.id, async () => {
+      const previous = this.store.getOwnerState(profile.id)
+      const sameOwner = (previous.ownerOpenId?.trim() || undefined) === owner?.ownerOpenId &&
+        (previous.ownerDmChatId?.trim() || undefined) === owner?.ownerDmChatId &&
+        previous.pairedAt === owner?.pairedAt
+      const sameBinding = existing && !domainChanged && sameOwner && existing.targetBot === profile.targetBot &&
+        existing.webhookUrl === profile.webhookUrl && (existing.groupWebhookUrl?.trim() ?? '') === (profile.groupWebhookUrl?.trim() ?? '')
+      // An unpaired backup retains the local pairing, but cannot opt that owner into delivery.
+      if (!owner && previous.ownerOpenId && !domainChanged) Object.assign(profile, needsYouSettings('off'))
+      else this.configureNeedsYou(profile, fields, sameBinding ? existing : undefined)
+
+      if (!existing) this.secretPresence.set(profile.id, false)
+      if (domainChanged) {
+        await this.store.clearMemberRejections(profile.id)
+        await this.store.saveOwnerState(profile.id, {})
+      }
+      if (owner) {
+        // Separate storage keys: neither a crash nor a failed write may pair a new owner with the old delivery window.
+        if (!existing || domainChanged) {
+          await this.store.saveBot({ ...profile, ...needsYouSettings('off') })
+        } else if (!sameOwner && resolveNeedsYouMode(existing) !== 'off') {
+          await this.store.saveBot({ ...existing, ...needsYouSettings('off') })
+        }
+        await this.store.saveOwnerState(profile.id, owner)
+      }
+      await this.store.saveBot(profile)
+    })
+    return { profile, domainChanged }
+  }
+
   async importConfig(rawJson: string): Promise<ConfigImportResult> {
     const validated = parseAndValidateConfigBackup(rawJson)
     await this.store.load()
@@ -566,20 +601,15 @@ export class BotManager {
     for (const b of this.store.listBots()) if (b.appId.trim() && !byAppId.has(b.appId.trim())) byAppId.set(b.appId.trim(), b)
 
     let added = 0, updated = 0, needsAppSecret = 0
-    const now = this.now()
-    for (const { owner, ...fields } of validated.bots) {
-      const existing = byAppId.get(fields.appId)
-      const domainChanged = Boolean(existing && existing.domain !== fields.domain)
-      const profile = this.makeProfile(domainChanged
-        ? { ...fields, enableMemberAccess: false, groupAccess: {} }
-        : { ...fields, groupAccess: pruneGroupAccess(fields.groupAccess, parseAllowedChatIds(fields.allowedChatIds)) }, now, existing)
-      const sameBinding = existing && !domainChanged && existing.targetBot === profile.targetBot &&
-        existing.webhookUrl === profile.webhookUrl && existing.groupWebhookUrl === profile.groupWebhookUrl
-      this.configureNeedsYou(profile, fields, sameBinding ? existing : undefined)
-      if (domainChanged && existing) await this.store.clearMemberRejections(existing.id)
-      if (!existing) this.secretPresence.set(profile.id, false)
-      await this.store.saveBot(profile)
-      if (owner || domainChanged) await this.serializeGuard(profile.id, () => this.store.saveOwnerState(profile.id, owner ?? {}))
+    for (const bot of validated.bots) {
+      const existing = byAppId.get(bot.appId)
+      const { profile, domainChanged } = existing
+        ? await this.withBotLifecycleLock(existing.id, () => {
+            const current = this.requireBot(existing.id)
+            if (current.appId.trim() !== bot.appId) throw new Error('机器人 App ID 已变更，请重新导入')
+            return this.importProfile(bot, current)
+          })
+        : await this.importProfile(bot)
 
       this.engine.pruneFollowups()
       if (existing) {

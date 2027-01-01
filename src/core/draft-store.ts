@@ -5,7 +5,7 @@ import {
   DEFAULT_SESSION_MODE,
   FEISHU_OPEN_DOMAIN,
   migratePanelTab,
-  isNeedsYouMode,
+  assertValidNeedsYouMode,
   needsYouSettings,
   resolveNeedsYouMode,
   type AddBotDraft,
@@ -39,16 +39,16 @@ const groupDraft = (raw: unknown): Record<string, GroupAccess> => {
 const optNullableId = (v: unknown): string | null | undefined =>
   v === null ? null : typeof v === 'string' && v.trim() ? v.trim().slice(0, 128) : undefined
 
-const baseBotDraft = (r: Record<string, unknown>) => ({
-  name: str(r.name), appId: str(r.appId, 256), appSecret: str(r.appSecret, 512),
-  domain: str(r.domain, 256, FEISHU_OPEN_DOMAIN) || FEISHU_OPEN_DOMAIN,
-  targetBot: str(r.targetBot, 256), ...(r.targetBotCustom ? { targetBotCustom: true as const } : {}),
-  webhookUrl: str(r.webhookUrl, 4096),
-  ...needsYouSettings(resolveNeedsYouMode({
-    enableNeedsYou: r.enableNeedsYou === true,
-    needsYouMode: isNeedsYouMode(r.needsYouMode) ? r.needsYouMode : undefined
-  }))
-})
+function baseBotDraft(r: Record<string, unknown>) {
+  assertValidNeedsYouMode(r.needsYouMode)
+  return {
+    name: str(r.name), appId: str(r.appId, 256), appSecret: str(r.appSecret, 512),
+    domain: str(r.domain, 256, FEISHU_OPEN_DOMAIN) || FEISHU_OPEN_DOMAIN,
+    targetBot: str(r.targetBot, 256), ...(r.targetBotCustom ? { targetBotCustom: true as const } : {}),
+    webhookUrl: str(r.webhookUrl, 4096),
+    ...needsYouSettings(resolveNeedsYouMode({ enableNeedsYou: r.enableNeedsYou === true, needsYouMode: r.needsYouMode }))
+  }
+}
 
 export function normalizePanelDraft(raw: unknown, now = Date.now()): PanelDraftState | null {
   if (!isPlainObject(raw)) return null
