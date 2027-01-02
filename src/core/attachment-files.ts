@@ -1,7 +1,7 @@
 import { createHash, createHmac } from 'node:crypto'
 import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { ATTACHMENT_DOWNLOAD_TIMEOUT_MS, ATTACHMENT_RETENTION_MS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, sanitizeAttachmentName, type AttachmentRef, type DownloadedAttachment, type FailedAttachment } from '../feishu/attachments'
 import type { FeishuClient } from '../feishu/types'
 import { createKeyedSerialQueue } from './utils'
@@ -28,9 +28,12 @@ function cacheNames(ref: AttachmentRef): { name: string; file: string; temporary
   const identity = createHash('sha256').update(JSON.stringify([ref.messageId, ref.key, ref.resourceType, ref.type])).digest('hex')
   return { name, file: `${identity}-${name}`, temporary: `${identity}.part` }
 }
+/** A cache name holding none of the characters `sanitizeAttachmentName` removes. */
+const CACHE_NAME = /^([0-9a-f]{64})-[^\u0000-\u001f\u007f-\u009f/\\<>:"|?*\u202a-\u202e\u2066-\u2069[\]]+$/
 const fileNames = (refs: AttachmentRef[]): string[] => refs.map(cacheNames).flatMap(({ file, temporary }) => [file, temporary])
 /** Lists the names registered for a request next to its directory, because the request record may be gone before the files expire. */
 const registerOf = (directory: string): string => `${directory}.json`
+const registerText = (requestId: string, files: unknown[]): string => JSON.stringify({ requestId, files })
 
 const isRealDirectory = async (path: string): Promise<boolean> => {
   try { return (await lstat(path)).isDirectory() } catch (error) { if (hasCode(error, 'ENOENT', 'ENOTDIR')) return false; throw error }
@@ -65,16 +68,31 @@ async function privateDirectory(path: string): Promise<void> {
   await chmod(path, 0o700)
 }
 
-/** Removes one expired request directory. Anything in it that was not registered for this request keeps the whole directory. */
-async function expireDirectory(path: string, now: number, refs: AttachmentRef[], register?: string): Promise<void> {
+/** The names registered for this request; none if the register is absent. Throws if it is malformed, belongs to another request or contradicts the record. */
+async function registeredNames(path: string, refs?: AttachmentRef[]): Promise<string[]> {
+  const register = registerOf(path)
+  const info = await lstat(register).catch((error) => { if (hasCode(error, 'ENOENT')) return null; throw error })
+  if (!info) return fileNames(refs ?? [])
+  const text = info.isFile() ? await readFile(register, 'utf8') : 'null' // Links, even dangling ones, are never followed.
+  const { files } = JSON.parse(text) as { files?: unknown }
+  // Comparing the whole text also rules out another request and unknown fields.
+  if (!Array.isArray(files) || !files.length || files.length > MAX_ATTACHMENTS * 2 || text !== registerText(basename(path), files)) throw new Error('附件登记表无效')
+  // Each attachment has exactly one cache name, so a derived name such as `<cache name>.txt` cannot be listed next to it.
+  const identities = files.filter((_, i) => i % 2 === 0).map((name) => typeof name === 'string' && CACHE_NAME.exec(name)?.[1])
+  if (new Set(identities).size * 2 !== files.length || !identities.every((identity, i) => identity && files[i * 2 + 1] === `${identity}.part`)) throw new Error('附件登记表无效')
+  if (refs && JSON.stringify(files) !== JSON.stringify(fileNames(refs))) throw new Error('附件登记表与请求记录不符')
+  return files
+}
+
+/** Removes one expired request directory. Anything in it that was not registered for this request, or a register that cannot be trusted, keeps the whole directory. */
+async function expireDirectory(path: string, now: number, refs?: AttachmentRef[], register = false): Promise<void> {
   if (!await isRealDirectory(path) || (await lstat(path)).mtimeMs > now - ATTACHMENT_RETENTION_MS) return
   const entries = await readdir(path, { withFileTypes: true })
-  const listed: unknown = register && await readFile(register, 'utf8').then(JSON.parse).catch(() => null)
-  const registered = new Set<unknown>([...fileNames(refs), ...(Array.isArray(listed) ? listed : [])])
-  if (!entries.every((entry) => entry.isFile() && registered.has(entry.name))) return
+  const registered = register ? await registeredNames(path, refs).catch(() => null) : fileNames(refs ?? [])
+  if (!registered || !entries.every((entry) => entry.isFile() && registered.includes(entry.name))) return
   for (const entry of entries) await rm(join(path, entry.name), { force: true })
   await rmdir(path)
-  if (register) await rm(register, { force: true })
+  if (register) await rm(registerOf(path), { force: true })
 }
 
 /**
@@ -87,9 +105,9 @@ export async function cleanupAttachments(root = attachmentRoot(), now: number, g
   for (const name of await listRoot(root)) {
     const path = join(root, name)
     if (BOT_DIRECTORY.test(name)) {
-      for (const child of await readdir(path)) if (OWN_REQUEST_DIRECTORY.test(child)) await guard(child, (refs = []) => expireDirectory(join(path, child), now, refs, registerOf(join(path, child))))
+      for (const child of await readdir(path)) if (OWN_REQUEST_DIRECTORY.test(child)) await guard(child, (refs) => expireDirectory(join(path, child), now, refs, true))
     } else if (OWN_REQUEST_DIRECTORY.test(name)) {
-      await guard(name, (refs = []) => expireDirectory(path, now, refs))
+      await guard(name, (refs) => expireDirectory(path, now, refs))
       if (await isRealDirectory(path)) oldLayout.push((await lstat(path)).mtimeMs + ATTACHMENT_RETENTION_MS)
     }
   }
@@ -117,7 +135,7 @@ export async function downloadAttachments(input: {
   await sealRoot(root, true)
   await privateDirectory(join(root, input.directory))
   await privateDirectory(directory)
-  await writeFile(registerOf(directory), JSON.stringify(fileNames(input.refs)), { mode: 0o600 })
+  await writeFile(registerOf(directory), registerText(input.requestId, fileNames(input.refs)), { mode: 0o600 })
   const paths: string[] = []
   type SlotResult = { attachment?: DownloadedAttachment; failed?: FailedAttachment }
   const slots = new Array<SlotResult | undefined>(input.refs.length)
