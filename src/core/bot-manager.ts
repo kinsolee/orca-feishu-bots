@@ -34,6 +34,7 @@ import {
 } from '../types'
 import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup } from './config-backup'
 import { handleActive } from './active-messaging'
+import { sealRoot } from './attachment-files'
 import { UNKNOWN_CALLERS, type CallerIdentity } from './caller-identity'
 import { buildBotScope, generatePairingCode, parseAllowedChatIds } from './guard'
 import { normalizeFileRoots, type OutboundMessageInput } from './outbound-message'
@@ -124,6 +125,7 @@ export class BotManager {
   private localOrcaBots: LocalOrcaBot[] = []
   private readonly questions?: NeedsYou
   private readonly engine: RequestEngine
+  private readonly attachmentDirectory?: string
   private attachmentKeyTask?: Promise<string>
   private disposed = false
   private usageGeneration = 0
@@ -133,6 +135,7 @@ export class BotManager {
   private readonly snapshotThrottleMs = 40
 
   constructor(opts: BotManagerOptions) {
+    this.attachmentDirectory = opts.attachmentDirectory
     this.store = opts.store; this.secrets = opts.secrets; this.getSettings = opts.getSettings
     this.discoverOrcaBotsImpl = opts.discoverLocalOrcaBots ?? (() => discoverLocalOrcaBots())
     this.usageTracker = opts.usageTracker ?? null
@@ -169,6 +172,7 @@ export class BotManager {
   })().catch((err) => { this.attachmentKeyTask = undefined; throw err })
 
   async initialize(): Promise<void> {
+    await sealRoot(this.attachmentDirectory).catch(() => this.log('附件根目录权限恢复失败'))
     await this.store.load()
     const bots = this.store.listBots()
     await Promise.all(bots.map((bot) => this.refreshSecretPresence(bot.id)))
@@ -685,7 +689,7 @@ export class BotManager {
   handleBotMessage = (i: OutboundMessageInput) => this.engine.handleBotMessage(i)
   handleBotContext = (i: { requestId: string; session: string | null }) => this.engine.handleBotContext(i)
   handleBotAttachments = (i: { requestId: string; session: string | null }) => this.engine.handleBotAttachments(i)
-  migrateAttachments = (apply: boolean) => this.engine.migrateAttachments(apply)
+  oldAttachments = () => this.engine.oldAttachments
   sweepTimeouts = (nowOverride?: number) => this.engine.sweepTimeouts(nowOverride)
   flushPendingDeliveries = (targetBotId?: string) => this.engine.flushPendingDeliveries(targetBotId)
 

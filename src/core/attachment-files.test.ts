@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { assert, describe, test } from 'orca/testing'
 import { ATTACHMENT_RETENTION_MS, MAX_ATTACHMENT_BYTES, type AttachmentRef } from '../feishu/attachments'
 import type { FeishuClient } from '../feishu/types'
-import { attachmentRoot, botDirectory, cleanupAttachments, downloadAttachments, legacyRequestDirectories, moveLegacyDirectory } from './attachment-files'
+import { attachmentRoot, botDirectory, cleanupAttachments, downloadAttachments } from './attachment-files'
 
 const ref: AttachmentRef = { messageId: 'fixture', key: 'key', resourceType: 'file', type: 'file', name: '../../secret.pdf' }
 const directory = botDirectory('fixture-key', 'FixtureBot')
@@ -114,68 +114,61 @@ describe('Private attachment files', () => {
     } finally { await remove(root) }
   })
 
-  test('deletes only seven-day-old request directories and leaves recent or linked paths', async () => {
-    const root = await sandbox(), now = Date.now()
+  const REQ = (n: number) => `req_00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+  const CACHE = `${'a'.repeat(64)}-file.pdf`, PART = '00000000-0000-4000-8000-000000000000.part'
+  const unguarded = (_: string, expire: () => Promise<void>) => expire()
+
+  test('expires only directories made up entirely of its own cache files and leaves everything else whole', async () => {
+    const root = await sandbox(), now = Date.now(), old = new Date(now - ATTACHMENT_RETENTION_MS - 1)
     try {
-      for (const name of ['req_old', 'req_recent', 'unrelated']) await mkdir(join(root, name))
-      await symlink(join(root, 'unrelated'), join(root, 'req_link'))
-      const old = new Date(now - ATTACHMENT_RETENTION_MS - 1)
-      await utimes(join(root, 'req_old'), old, old)
-      await utimes(join(root, 'unrelated'), old, old)
-      await cleanupAttachments(root, now)
+      const parents = [root, join(root, directory)]
+      const cases: [string, string[], boolean][] = [
+        [REQ(1), [CACHE, PART], false], [REQ(2), [], false], [REQ(3), [CACHE, 'notes.txt'], true], [REQ(4), ['.hidden'], true],
+        ['req_notes', [CACHE], true], ['req_old', [], true], [`${REQ(5)}x`, [CACHE], true], ['unrelated', [CACHE], true]]
+      for (const parent of parents) {
+        for (const [name, files] of cases) {
+          await mkdir(join(parent, name), { recursive: true })
+          for (const file of files) await writeFile(join(parent, name, file), 'x')
+          await utimes(join(parent, name), old, old)
+        }
+        await mkdir(join(parent, REQ(6), CACHE), { recursive: true }) // A directory named like a cache file.
+        await utimes(join(parent, REQ(6)), old, old)
+        await mkdir(join(parent, REQ(7)))
+        await symlink(join(root, 'unrelated'), join(parent, REQ(8)))
+      }
+      const legacyExpiry = await cleanupAttachments(root, now, unguarded)
       await chmod(root, 0o700)
-      assert.deepEqual((await readdir(root)).sort(), ['req_link', 'req_recent', 'unrelated'])
-      await cleanupAttachments(join(root, 'absent'), now)
+      for (const parent of parents) {
+        for (const [name, files, kept] of cases) {
+          assert.deepEqual(await readdir(join(parent, name)).then((found) => found.sort(), () => null), kept ? files.sort() : null)
+        }
+        for (const n of [6, 7, 8]) assert.ok(await lstat(join(parent, REQ(n))))
+      }
+      assert.equal(legacyExpiry.length, 4) // 3, 4 and 6 are expired but not recognised, 7 is recent.
+      assert.equal(legacyExpiry.filter((at) => at <= now).length, 3)
+      assert.deepEqual(await cleanupAttachments(join(root, 'absent'), now, unguarded), [])
     } finally { await remove(root) }
   })
 
-  test('expires both layouts while the root stays unlistable, and repairs an open root', async () => {
-    const root = await sandbox(), now = Date.now(), old = new Date(now - ATTACHMENT_RETENTION_MS - 1)
+  test('the root stays unlistable around cleanup and overlapping downloads', async () => {
+    const root = await sandbox(), now = Date.now()
     try {
-      for (const name of ['req_old', 'req_recent']) {
-        for (const parent of [root, join(root, directory)]) {
-          await mkdir(join(parent, name), { recursive: true })
-          if (name === 'req_old') await utimes(join(parent, name), old, old)
-        }
-      }
       for (const mode of [0o700, 0o300]) {
         await chmod(root, mode)
-        await cleanupAttachments(root, now)
+        await cleanupAttachments(root, now, unguarded)
         assert.equal((await lstat(root)).mode & 0o777, 0o300)
         await assert.rejects(() => readdir(root))
       }
-      assert.deepEqual(await readdir(join(root, directory)), ['req_recent'])
-      assert.deepEqual(await legacyRequestDirectories(root), ['req_recent'])
       // Downloads and cleanup may overlap; the permission window must not leak into either.
-      await Promise.all(Array.from({ length: 20 }, (_, i) => i % 2 ? cleanupAttachments(root, now)
-        : downloadAttachments({ root, directory, requestId: `req_overlap_${i}`, refs: [ref], client: client(async () => new Uint8Array(1)) })))
+      await Promise.all(Array.from({ length: 20 }, (_, i) => i % 2 ? cleanupAttachments(root, now, unguarded)
+        : downloadAttachments({ root, directory, requestId: REQ(i), refs: [ref], client: client(async () => new Uint8Array(1)) })))
       assert.equal((await lstat(root)).mode & 0o777, 0o300)
-    } finally { await remove(root) }
-  })
-
-  test('moves a legacy directory without touching its age and never overwrites or follows links', async () => {
-    const root = await sandbox(), old = new Date(1_700_000_000_000)
-    const move = (requestId: string, apply = true) => moveLegacyDirectory({ root, directory, requestId, apply })
-    try {
-      for (const name of ['req_a', 'req_b', 'outside']) { await mkdir(join(root, name)); await writeFile(join(root, name, 'f'), name) }
-      await symlink(join(root, 'outside'), join(root, 'req_link'))
-      await utimes(join(root, 'req_a'), old, old)
-      assert.equal(await move('req_a', false), 'movable')
-      assert.equal(await move('req_a'), 'moved')
-      assert.equal((await lstat(join(root, directory, 'req_a'))).mtimeMs, old.getTime())
-      assert.equal(await move('req_a'), 'gone')
-      assert.equal(await move('req_link'), 'gone')
-      await mkdir(join(root, directory, 'req_b'))
-      await writeFile(join(root, directory, 'req_b', 'f'), 'newer')
-      assert.equal(await move('req_b'), 'conflict')
-      assert.equal(await readFile(join(root, 'req_b', 'f'), 'utf8'), 'req_b')
-      assert.equal(await readFile(join(root, directory, 'req_b', 'f'), 'utf8'), 'newer')
     } finally { await remove(root) }
   })
 
   test('directory names are stable, keyed and opaque, and headless runs avoid the live root', () => {
     assert.match(directory, /^bot_[0-9a-f]{32}$/)
-    assert.equal(botDirectory('fixture-key', ' fixturebot '), directory)
+    assert.ok(botDirectory('fixture-key', 'fixturebot') !== directory)
     assert.ok(botDirectory('another-key', 'FixtureBot') !== directory && botDirectory('fixture-key', 'Other') !== directory)
     const saved = process.env.ORCA_FEISHU_BOTS_RUNTIME
     try {

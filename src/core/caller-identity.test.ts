@@ -1,48 +1,37 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
-import { DatabaseSync } from 'node:sqlite'
-import { tmpdir } from 'node:os'
+import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { assert, describe, test } from 'orca/testing'
+import { orcaFixture } from '../../tests/orca-fixture'
 import { orcaCallerIdentity } from './caller-identity'
 
-async function fixture() {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'caller-identity-'))), botsDir = join(root, 'bots')
-  const addBot = async (dir: string, name: string) => {
-    await mkdir(join(botsDir, dir), { recursive: true })
-    await writeFile(join(botsDir, dir, 'bot.json'), JSON.stringify({ id: dir, name }))
-  }
-  await addBot('alpha', 'Alpha Bot')
-  await addBot('beta', 'alpha') // A name equal to another bot's folder must not be confused with it.
-  const db = new DatabaseSync(join(root, 'agent-session-domain.db'))
-  db.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)')
-  const addSession = (id: string, launchDirectory: string | null, workspaceId = 'w', executionHostId = 'local') =>
-    db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(id, JSON.stringify({ launchDirectory, location: { workspaceId, executionHostId } }))
-  return { botsDir, addBot, addSession, raw: db, identity: orcaCallerIdentity({ appDataDir: root, botsDir }),
-    close: async () => { db.close(); await rm(root, { recursive: true, force: true }) } }
-}
-
 describe('Orca caller identity', () => {
-  test('maps every session started in a bot home, including several sessions and ones added later', async () => {
-    const f = await fixture()
+  test('maps every session started in a bot home to the stable bot id, including ones added later', async () => {
+    const f = await orcaFixture()
     try {
       assert.equal(await f.identity.botOf('later'), null)
       for (const id of ['chat', 'scheduled', 'topic', 'later']) f.addSession(id, join(f.botsDir, 'alpha'))
       f.addSession('other', join(f.botsDir, 'beta') + '/')
-      for (const id of ['chat', 'scheduled', 'topic', 'later']) assert.equal(await f.identity.botOf(id), 'Alpha Bot')
-      assert.equal(await f.identity.botOf('other'), 'alpha')
+      for (const id of ['chat', 'scheduled', 'topic', 'later']) assert.equal(await f.identity.botOf(id), 'id-alpha')
+      assert.equal(await f.identity.botOf('other'), 'id-beta')
+      assert.equal(await f.identity.idOf(' alpha bot '), 'id-alpha')
+      assert.equal(await f.identity.idOf('alpha'), 'id-beta')
+      assert.equal(await f.identity.idOf('Nobody'), null)
+      await f.addBot('alpha', 'Renamed')
+      assert.equal(await f.identity.botOf('chat'), 'id-alpha')
     } finally { await f.close() }
   })
 
   test('refuses missing, unknown, remote, malformed and non-bot sessions', async () => {
-    const f = await fixture()
+    const f = await orcaFixture()
     try {
       const home = join(f.botsDir, 'alpha')
-      f.addSession('remote', home, 'w', 'ssh-host')
+      await mkdir(join(home, 'project'))
+      f.addSession('remote', home, { executionHostId: 'ssh-host' })
       f.addSession('nested', join(home, 'project'))
       f.addSession('parent', f.botsDir)
       f.addSession('escape', join(f.botsDir, '..', 'alpha'))
       f.addSession('ghost', join(f.botsDir, 'ghost'))
-      f.raw.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run('broken', '{')
+      f.db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run('broken', '{')
       for (const id of [null, '', 'unknown', 'remote', 'nested', 'parent', 'escape', 'ghost', 'broken', "' OR 1=1 --"]) {
         assert.equal(await f.identity.botOf(id), null)
       }
@@ -50,27 +39,99 @@ describe('Orca caller identity', () => {
     } finally { await f.close() }
   })
 
-  test('falls back to the workspace for old sessions only when it has a single home', async () => {
-    const f = await fixture()
+  test('refuses a session without a launch directory instead of borrowing one from its workspace', async () => {
+    const f = await orcaFixture()
     try {
-      f.addSession('old', null, 'one')
+      f.addSession('old', null)
+      f.addSession('remote', join(f.botsDir, 'alpha'), { workspaceId: 'w', executionHostId: 'ssh-host' })
       assert.equal(await f.identity.botOf('old'), null)
-      f.addSession('new', join(f.botsDir, 'alpha'), 'one')
-      assert.equal(await f.identity.botOf('old'), 'Alpha Bot')
-      f.addSession('conflict', join(f.botsDir, 'beta'), 'one')
+      f.addSession('local', join(f.botsDir, 'alpha'))
       assert.equal(await f.identity.botOf('old'), null)
     } finally { await f.close() }
   })
 
-  test('treats duplicate bot names as unidentified', async () => {
-    const f = await fixture()
+  test('accepts only an explicitly local host', async () => {
+    const f = await orcaFixture()
+    try {
+      for (const [i, host] of [undefined, null, '', ' local', 'LOCAL', '{"kind":"local"}', 1].entries()) {
+        f.addSession(`host-${i}`, join(f.botsDir, 'alpha'), { workspaceId: 'w', executionHostId: host })
+        assert.equal(await f.identity.botOf(`host-${i}`), null)
+      }
+    } finally { await f.close() }
+  })
+
+  test('refuses a session id that occurs twice, even for the same bot', async () => {
+    const f = await orcaFixture()
+    try {
+      for (const second of ['beta', 'alpha']) {
+        f.addSession(second, join(f.botsDir, 'alpha'))
+        f.addSession(second, join(f.botsDir, second))
+        assert.equal(await f.identity.botOf(second), null)
+      }
+    } finally { await f.close() }
+  })
+
+  test('refuses duplicate names and duplicate ids without affecting other bots', async () => {
+    const f = await orcaFixture()
+    try {
+      for (const dir of ['alpha', 'beta']) f.addSession(dir, join(f.botsDir, dir))
+      for (const [name, id] of [['ALPHA BOT', 'id-copy'], ['Copy', 'id-alpha']]) {
+        await f.addBot('copy', name, id)
+        assert.equal(await f.identity.botOf('alpha'), null)
+        assert.equal(await f.identity.idOf('Alpha Bot'), null)
+        assert.equal(await f.identity.botOf('beta'), 'id-beta')
+      }
+    } finally { await f.close() }
+  })
+
+  test('refuses everyone while any bot folder cannot be read completely', async () => {
+    const f = await orcaFixture()
     try {
       f.addSession('chat', join(f.botsDir, 'alpha'))
-      assert.equal(await f.identity.isUnique(' alpha bot '), true)
-      await f.addBot('copy', 'ALPHA BOT')
+      await writeFile(join(f.botsDir, '.DS_Store'), '')
+      await mkdir(join(f.botsDir, 'not-a-bot'))
+      assert.equal(await f.identity.botOf('chat'), 'id-alpha')
+      const copy = join(f.botsDir, 'copy', 'bot.json')
+      await f.addBot('copy', 'Alpha Bot')
+      await chmod(copy, 0)
       assert.equal(await f.identity.botOf('chat'), null)
-      assert.equal(await f.identity.isUnique('Alpha Bot'), false)
-      assert.equal(await f.identity.isUnique('Nobody'), false)
+      assert.equal(await f.identity.idOf('Alpha Bot'), null)
+      await chmod(copy, 0o600)
+      for (const text of ['{', '[]', '{"name":"Copy"}', '{"id":" ","name":"Copy"}', '{"id":"id-copy"}']) {
+        await writeFile(copy, text)
+        assert.equal(await f.identity.botOf('chat'), null)
+      }
+      await rm(join(f.botsDir, 'copy'), { recursive: true })
+      await symlink(join(f.root, 'absent'), join(f.botsDir, 'copy'))
+      assert.equal(await f.identity.botOf('chat'), null)
+      assert.equal(await orcaCallerIdentity({ appDataDir: f.root, botsDir: join(f.root, 'absent') }).idOf('Alpha Bot'), null)
+    } finally { await f.close() }
+  })
+
+  test('resolves links in the home path before comparing', async () => {
+    const f = await orcaFixture()
+    try {
+      const link = join(f.root, 'link')
+      await symlink(f.botsDir, link)
+      f.addSession('real', join(f.botsDir, 'alpha'))
+      f.addSession('linked', join(link, 'alpha'))
+      for (const id of ['real', 'linked']) {
+        assert.equal(await f.identity.botOf(id), 'id-alpha')
+        assert.equal(await orcaCallerIdentity({ appDataDir: f.root, botsDir: link }).botOf(id), 'id-alpha')
+      }
+    } finally { await f.close() }
+  })
+
+  test('gives up quickly when the session database is locked', async () => {
+    const f = await orcaFixture()
+    try {
+      f.addSession('chat', join(f.botsDir, 'alpha'))
+      f.db.exec('BEGIN EXCLUSIVE')
+      const started = Date.now()
+      assert.equal(await f.identity.botOf('chat'), null)
+      assert.ok(Date.now() - started < 700)
+      f.db.exec('ROLLBACK')
+      assert.equal(await f.identity.botOf('chat'), 'id-alpha')
     } finally { await f.close() }
   })
 })

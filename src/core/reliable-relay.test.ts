@@ -18,6 +18,7 @@ async function fixture(rounds = 8) {
   const storage = new MemoryStorage()
   let store = new BridgeStore(storage)
   let clock = 1_800_000_000_000, sequence = 0
+  const identity = { ...TEST_IDENTITY }
   const now = () => clock
   const offline = new Set<string>()
   const settings = { ...DEFAULT_GLOBAL_SETTINGS }
@@ -84,7 +85,7 @@ async function fixture(rounds = 8) {
   }
   let questions: NeedsYou
   function boot() {
-    const engine = new RequestEngine({ identity: TEST_IDENTITY, attachmentKey: async () => 'key', store, dispatcher, getSettings: () => settings, getClient: id => clients.get(id)!,
+    const engine = new RequestEngine({ identity, attachmentKey: async () => 'key', store, dispatcher, getSettings: () => settings, getClient: id => clients.get(id)!,
       now, log() {}, emitSnapshot() {}, updateClientStatus() {}, serializeGuard: (_, fn) => fn(),
       decisionCards: () => questions,
       checkDecision: (id, ref) => questions.verify(id, ref) })
@@ -155,7 +156,7 @@ async function fixture(rounds = 8) {
     detail.item.version++
     detail.item.question = null
   }
-  return { clients, storage, reader, scans, group, settings, calls, urls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm, answerInOrca,
+  return { identity, clients, storage, reader, scans, group, settings, calls, urls, replies, patches, rendered, cards, offline, behavior, detail, click, confirm, answerInOrca,
     get store() { return store }, get engine() { return engine }, get questions() { return questions },
     control, incoming, start, done, walk, restart, advance(ms: number) { clock += ms },
     async close() { engine.dispose(); await questions.stop() } }
@@ -312,6 +313,21 @@ describe('Reliable relay', () => {
       const result = await f.done(id, 'A')
       assert.equal(result.relay?.relay_depth, 6)
       assert.equal((await f.done(result.relay!.request_id!, 'R')).relay?.code, 'relay_direction_limit')
+    } finally { await f.close() }
+  })
+
+  test('a handed-off request stays with the same bot id after a restart and a name takeover', async () => {
+    const f = await fixture()
+    try {
+      const source = await f.start('A'), child = (await f.done(source, 'R')).relay!.request_id!
+      // R was renamed and V took over its name.
+      f.identity.idOf = async (name) => name === 'R' ? 'id:v' : 'id:other'
+      await f.restart()
+      const read = (requestId: string, session: string) => f.engine.handleBotContext({ requestId, session })
+      assert.equal((await read(source, 'R')).ok, true)
+      assert.equal((await read(source, 'V')).error, 'request_unavailable')
+      assert.equal((await read(child, 'V')).error, 'request_unavailable')
+      assert.notEqual((await read(child, 'R')).error, 'request_unavailable')
     } finally { await f.close() }
   })
 

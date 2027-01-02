@@ -429,7 +429,7 @@ export class ReliableRelay {
       messageId: anchor, rootId: anchor, chatId: source.chatId, chatType: 'group', threadId: source.threadId,
       conversationKey: conv.conversationKey, senderOpenId: owner.ownerOpenId!, senderName: displaySenderName(owner.ownerName || source.senderName),
       ...(identity ? { senderRole: identity.role, senderLabel: identity.label } : {}),
-      rawText: job.task, promptText: job.task, targetBot: route.name, status: 'received', progressHistory: [],
+      rawText: job.task, promptText: job.task, targetBot: route.name, targetBotId: await this.env.identity.idOf(route.name), status: 'received', progressHistory: [],
       ...(source.topicSession ? { topicSession: this.ledger.relaySession(source, target) } : {}),
       ...(target.enableNeedsYou ? { decisionSince: target.needsYouSince, ...this.topicDecisions.initial(target, source.chatId) } : {}),
       relayBinding: job.targetBinding, relayDepth: depth, relayMaxRounds: this.ledger.limit(bot, source.chatId),

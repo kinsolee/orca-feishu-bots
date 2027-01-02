@@ -2,15 +2,15 @@
 // Bot progress/complete/fail/notify callbacks, timeout sweeping, and reconnect delivery flush.
 import { randomUUID } from 'node:crypto'
 import { ATTACHMENT_DOWNLOAD_TIMEOUT_MS, ATTACHMENT_RETENTION_MS, attachmentManifest, asksAboutAttachments, collectAttachments } from '../feishu/attachments'
-import { botDirectory, cleanupAttachments, downloadAttachments, legacyRequestDirectories, moveLegacyDirectory } from './attachment-files'
-import { sameBot, type CallerIdentity } from './caller-identity'
+import { botDirectory, cleanupAttachments, downloadAttachments } from './attachment-files'
+import type { CallerIdentity } from './caller-identity'
 import { MemberNoticeThrottle, MemberRateLimiter, memberPayload, neutralizeMemberText, rosterLabels, safeMemberLabel, senderHeader, resolveMemberIdentity } from './member-access'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { activeRef } from './active-scope'
 import { retryDone, uncertainMessage, type RelayDelivery } from './active-delivery'
 import { deliverOutboundMessage, type OutboundMessageInput } from './outbound-message'
 import { buildLocalCommandCard, buildNoticeCard } from '../feishu/cards'
-import { buildMessageContext, CONTEXT_LIMITS, MERGE_FORWARD_LABEL, preparePromptWithContext } from '../feishu/context'
+import { buildMessageContext, CONTEXT_LIMITS, preparePromptWithContext } from '../feishu/context'
 import type { FeishuClient, FeishuIncomingMessage, FeishuReplyResult } from '../feishu/types'
 import {
   DEFAULT_SESSION_MODE,
@@ -109,19 +109,11 @@ export interface RequestEngineEnv {
 type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
 type LocalCommandDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'local_command' }>
 
-export interface AttachmentMigrationReport {
-  applied: boolean
-  /** Uniquely owned directories: moved when applied, otherwise only eligible. */
-  owned: number
-  /** Left in place. */
-  active: number; ambiguous: number; unrecorded: number; conflict: number; failed: number
-}
-
 // Decided before any request lookup, so it reveals nothing about the request.
 const callerUnverified = (): CallbackOutcome => ({ ok: false, code: 'forbidden', error: 'caller_unverified',
   message: '无法确认调用方机器人。请在机器人自己的会话中通过 feishu 工具调用；插件刚升级时请新开会话后重试。' })
-// Identical for missing, notify and foreign requests.
-const requestUnavailable = (): CallbackOutcome => ({ ok: false, code: 'not_found', error: 'request_unavailable', message: '请求不可用' })
+// Identical for missing, notify, foreign and ownerless requests.
+const requestUnavailable = (): CallbackOutcome => ({ ok: false, code: 'not_found', error: 'request_unavailable', message: '请求不可用。如是升级前的旧请求，请让用户重新发送附件或引用内容' })
 
 const FOLLOWUP_TTL = 5000
 const MAX_FOLLOWUPS = 64
@@ -146,6 +138,8 @@ export class RequestEngine {
   private readonly withFollowupLock = createKeyedSerialQueue()
   private readonly withAttachmentLock = createKeyedSerialQueue()
   private readonly withAttachmentThreadLock = createKeyedSerialQueue()
+  /** From the last cleanup scan: when each old-layout directory (owner unknown) expires. */
+  oldAttachments?: { scannedAt: number; expiresAt: number[] }
   private attachmentCleanupTimer?: ReturnType<typeof setInterval>
   private readonly preparingRequestIds = new Set<string>()
   private readonly lateDeliveries = new Set<string>()
@@ -252,7 +246,7 @@ export class RequestEngine {
   async reconcileTimers(): Promise<void> {
     await this.reliable.recover()
     if (!this.attachmentCleanupTimer && !this.disposed) {
-      const cleanup = () => this.trackBackground(cleanupAttachments(this.env.attachmentDirectory, this.env.now()).catch(() => this.env.log('附件临时目录清理失败')))
+      const cleanup = () => this.trackBackground(this.cleanupAttachments())
       cleanup()
       this.attachmentCleanupTimer = setInterval(cleanup, 24 * 60 * 60 * 1000)
       unrefTimer(this.attachmentCleanupTimer)
@@ -264,6 +258,22 @@ export class RequestEngine {
       if (req.deadlineAt <= now) await this.handleTimeout(req.requestId)
       else this.scheduleTimeout(req.requestId, req.deadlineAt - now)
     }
+  }
+
+  /** Any read failure keeps the files: without the history nobody can tell whether a request still needs them. */
+  private async cleanupAttachments(): Promise<void> {
+    const scannedAt = this.env.now()
+    try {
+      const expiresAt = await cleanupAttachments(this.env.attachmentDirectory, scannedAt, (requestId, expire) =>
+        this.withAttachmentLock(requestId, async () => {
+          await this.env.store.load()
+          await this.reliable.ledger.load()
+          const record = this.env.store.peekRequest(requestId)
+          const settled = !record || (record.outcome && record.status === 'posted' && !record.deliveryBlocked && (record.outcome !== 'timeout' || record.deliveredLate))
+          if (settled && !this.reliable.ledger.owns(requestId)) await expire()
+        }).catch(() => this.env.log('一项附件临时目录清理失败，已保留')))
+      this.oldAttachments = { scannedAt, expiresAt }
+    } catch { this.env.log('附件临时目录清理失败') }
   }
 
   dispose(): void {
@@ -400,6 +410,10 @@ export class RequestEngine {
 
       if (session && (decision.action === 'dispatch' || decision.action === 'local_command')) decision.replyInThreadPreferred = true
       const accepted = decision.action === 'dispatch' ? this.buildRequestRecord(msg, decision, bot, ownerState, currentNow) : undefined
+      if (accepted) {
+        accepted.record.targetBotId = await this.env.identity.idOf(accepted.record.targetBot)
+        if (!accepted.record.targetBotId) this.env.log('目标机器人名称在本机没有唯一对应，本请求将无法使用 att / ctx')
+      }
       if (accepted && session) {
         accepted.record.topicSession = session
         if (!msg.threadId) accepted.record.rootId = msg.messageId
@@ -686,11 +700,13 @@ export class RequestEngine {
     if (await this.withRequestLock(requestId, async () => this.isSettled(requestId))) return { handled: true, reason: 'already_settled', requestId }
 
     const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
-    const useFastRoute = Boolean(
+    const fastEligible = Boolean(
       !(msg.chatType === 'group' && bot.groupWebhookUrl?.trim()) &&
-      // The fast Webhook may belong to another Orca Bot, which could not fetch this bot's attachments.
-      !record.topicSession && fastUrl && !hasAttachments && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && isLightweightTextMessage(msg, decision.promptText)))
+      // The fast Webhook may belong to another Orca Bot, which could fetch neither attachments nor a long quote.
+      !record.topicSession && fastUrl && !hasAttachments && !this.lazyContexts.has(requestId) && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && isLightweightTextMessage(msg, decision.promptText)))
     )
+    // Nobody knows which bot runs the fast route, so the request must stop counting as the main bot's. If that cannot be saved, the main bot runs it.
+    const useFastRoute = fastEligible && await this.env.store.updateRequest(requestId, (cur) => ({ ...cur, targetBotId: null }), { flush: true }).then(Boolean, () => false)
     const latest = this.env.store.getRequest(requestId) ?? record
     const registration = latest.decisionSince && !useFastRoute ? await this.reliable.topicDecisions.instruction(latest) : ''
     if (this.isSettled(requestId)) return { handled: true, reason: 'already_settled', requestId }
@@ -905,6 +921,7 @@ export class RequestEngine {
         rawText: handoffSummary,
         promptText: handoffSummary,
         targetBot: targetRouteName,
+        targetBotId: await this.env.identity.idOf(targetRouteName),
         status: 'received',
         progressHistory: [],
         rootRequestId,
@@ -1192,9 +1209,10 @@ export class RequestEngine {
     if (!caller) return { denied: callerUnverified() }
     await this.env.store.load()
     const record = this.env.store.peekRequest(input.requestId)
-    if (!record || record.kind === 'notify') return { denied: requestUnavailable() }
-    if (sameBot(record.targetBot, caller)) return { record, peer: false }
-    const peer = this.env.store.peekAllRequests().some((r) => sameBot(r.targetBot, caller) &&
+    // Older records lack the id. Their name or prompt cannot prove who ran them, so nobody owns them.
+    if (!record || record.kind === 'notify' || record.targetBotId === undefined) return { denied: requestUnavailable() }
+    if (record.targetBotId === caller) return { record, peer: false }
+    const peer = this.env.store.peekAllRequests().some((r) => r.targetBotId === caller &&
       (r.relayParentRequestId === record.requestId || r.requestId === record.relayToRequestId))
     return peer ? { record, peer } : { denied: requestUnavailable() }
   }
@@ -1238,13 +1256,13 @@ export class RequestEngine {
     if (owned.peer) return requestUnavailable()
     return this.withAttachmentLock(input.requestId, async () => {
       const record = this.env.store.getRequest(input.requestId)
-      if (!record) return requestUnavailable()
+      if (!record?.targetBotId) return requestUnavailable()
       if (!this.authorizeAttachments(record)) return { ok: false, code: 'forbidden', message: '附件请求授权已失效或功能未启用' }
       if (record.createdAt <= this.env.now() - ATTACHMENT_RETENTION_MS || !record.attachments?.length) return { ok: false, code: 'not_found', message: '附件请求已过期或没有附件' }
       const client = this.env.getClient(record.botId)
       if (!client) return { ok: false, code: 'unavailable', message: '附件下载连接不可用' }
       try {
-        const directory = botDirectory(await this.env.attachmentKey(), record.targetBot)
+        const directory = botDirectory(await this.env.attachmentKey(), record.targetBotId)
         const result = await downloadAttachments({ directory, requestId: record.requestId, refs: record.attachments, client, root: this.env.attachmentDirectory, signal, log: this.env.log,
           authorize: () => this.authorizeAttachments(record) && record.createdAt > this.env.now() - ATTACHMENT_RETENTION_MS })
         return { ok: result.attachments.length > 0, request_id: record.requestId, ...result,
@@ -1254,36 +1272,6 @@ export class RequestEngine {
         return { ok: false, code: 'unavailable', message: '附件下载失败，请检查文件大小、权限和连接后重试' }
       }
     })
-  }
-
-  /** Dry run unless `apply`. Never opens or deletes files; rerunning continues where an interrupted run stopped. */
-  async migrateAttachments(apply: boolean): Promise<AttachmentMigrationReport> {
-    await this.env.store.load()
-    const root = this.env.attachmentDirectory
-    const report: AttachmentMigrationReport = { applied: apply, owned: 0, active: 0, ambiguous: 0, unrecorded: 0, conflict: 0, failed: 0 }
-    for (const requestId of await legacyRequestDirectories(root)) {
-      await this.withAttachmentLock(requestId, async () => {
-        const record = this.env.store.peekRequest(requestId)
-        if (!record || record.kind === 'notify') { report.unrecorded++; return }
-        // A timed-out bot may still be working with the old paths and deliver late.
-        const late = record.outcome === 'timeout' && !record.deliveredLate
-        if (late || (!record.outcome && record.status !== 'posted')) { report.active++; return }
-        const bot = this.env.store.getBot(record.botId)
-        // Earlier versions could hand attachments to the fast route, whose bot is not recorded. Forwards always
-        // qualified, and the route may have been removed from the settings since.
-        const maybeFast = bot?.fastWebhookUrl?.trim() || record.promptText.includes(MERGE_FORWARD_LABEL)
-        if (!bot || bot.appId !== record.appId || maybeFast || !await this.env.identity.isUnique(record.targetBot)) {
-          report.ambiguous++
-          return
-        }
-        try {
-          const moved = await moveLegacyDirectory({ root, requestId, apply, directory: botDirectory(await this.env.attachmentKey(), record.targetBot) })
-          if (moved === 'conflict') report.conflict++
-          else if (moved !== 'gone') report.owned++
-        } catch { report.failed++ }
-      })
-    }
-    return report
   }
 
   private findActiveConversationRequests(botId: string, msg: FeishuIncomingMessage): readonly BridgeRequestRecord[] {

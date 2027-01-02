@@ -3,8 +3,9 @@ import type { SecretStore } from '../src/core/bot-manager'
 import type { CallerIdentity } from '../src/core/caller-identity'
 import type { KeyValueStorage } from '../src/core/store'
 
-/** Treats the session id as the bot name, so tests state the caller directly. */
-export const TEST_IDENTITY: CallerIdentity = { botOf: async (session) => session, isUnique: async () => true }
+const testBotId = async (name: string | null) => name && `id:${name.trim().toLowerCase()}`
+/** Treats the session id as the caller's bot name. Ids never equal names, so a comparison by name fails. */
+export const TEST_IDENTITY: CallerIdentity = { botOf: testBotId, idOf: testBotId }
 
 export function findUndefined(value: unknown, path = '$'): string | null {
   if (value === undefined) return path

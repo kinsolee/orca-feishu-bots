@@ -392,12 +392,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const s = manager.getSnapshot().stats
       return `${s.connectedBots}/${s.totalBots} bots online · ${s.inFlight} in-flight · ${s.completed} completed`
     }),
-    orca.commands.register('feishu-bots.migrate-attachments', async () => {
-      const apply = (await orca.settings.get() as Record<string, unknown>).applyAttachmentMigration === true
-      const r = await manager.migrateAttachments(apply)
-      return `附件迁移${apply ? '' : '预演（未改动文件）'}：${apply ? '已迁移' : '可迁移'} ${r.owned}；原地保留：进行中 ${r.active}，归属不唯一 ${r.ambiguous}，无请求记录 ${r.unrecorded}，目标已存在 ${r.conflict}，失败 ${r.failed}。` +
-        (apply ? '' : '要实际迁移，请在插件设置中开启 applyAttachmentMigration 后重新运行。') +
-        '保留项的确认方法：在原机器人会话中对原请求重新调用 att，成功即归它；其余 7 天到期后自动清理。'
+    orca.commands.register('feishu-bots.old-attachments', () => {
+      const old = manager.oldAttachments()
+      if (!old) return '旧附件尚未统计，请稍后再试。'
+      const days = old.expiresAt.map((at) => Math.max(0, Math.ceil((at - old.scannedAt) / 86_400_000)))
+      return `归属不明的旧附件目录 ${days.length} 个` + (days.length ? `，最早 ${Math.min(...days)} 天、最晚 ${Math.max(...days)} 天后到期（0 天表示已到期但仍保留）。` : '。')
     }),
     orca.settings.onDidChange(async () => {
       const next = parseGlobalSettings((await orca.settings.get()) as Record<string, unknown>)

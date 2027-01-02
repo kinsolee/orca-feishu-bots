@@ -54,8 +54,8 @@
         "when": "global"
       },
       {
-        "id": "feishu-bots.migrate-attachments",
-        "title": "Feishu Bots: Migrate Old Attachments (preview unless enabled in settings)",
+        "id": "feishu-bots.old-attachments",
+        "title": "Feishu Bots: Count Old Attachments",
         "when": "global"
       }
     ],
@@ -107,13 +107,6 @@
         "default": 3,
         "minimum": 1,
         "maximum": 5
-      },
-      {
-        "key": "applyAttachmentMigration",
-        "title": "Apply Attachment Migration",
-        "description": "When on, the Migrate Old Attachments command moves uniquely owned attachment folders. When off (default), it only reports counts.",
-        "type": "boolean",
-        "default": false
       }
     ]
   },

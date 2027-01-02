@@ -1,55 +1,64 @@
 // Resolves which Orca Bot is calling `att` / `ctx` from the session id Orca puts in the tool process environment.
 // This prevents accidental cross-bot reads. It is NOT a security boundary: every bot runs as the same OS user, so a
 // program that reads runtime.json can forge the header. A bot name supplied as a tool argument is never consulted.
-import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
-import { discoverLocalOrcaBots } from './orca-bots'
-import { defaultOrcaAppDataDir, isRemoteHostScope, openReadOnlySqlite } from './usage-tracker'
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
+import { join } from 'node:path'
+import { defaultOrcaBotsDir } from './orca-bots'
+import { defaultOrcaAppDataDir, openReadOnlySqlite } from './usage-tracker'
 
 export const CALLER_SESSION_HEADER = 'x-orca-agent-session-id'
+// The query blocks the event loop, so a locked database must fail fast.
+const SESSION_DB_BUSY_MS = 50
 
-export const sameBot = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase()
-
+/** Both return the stable Orca Bot id, or null whenever it cannot be established completely and unambiguously. */
 export interface CallerIdentity {
-  /** Orca Bot name owning the session, or null whenever that cannot be established unambiguously. */
   botOf(session: string | null): Promise<string | null>
-  /** Whether exactly one local Orca Bot carries this name. */
-  isUnique(botName: string): Promise<boolean>
+  idOf(botName: string): Promise<string | null>
 }
 
 /** Fail-closed default: nobody is identified. */
-export const UNKNOWN_CALLERS: CallerIdentity = { botOf: async () => null, isUnique: async () => false }
+export const UNKNOWN_CALLERS: CallerIdentity = { botOf: async () => null, idOf: async () => null }
+
+interface BotHome { id: string; name: string; home: string }
+
+const nameKey = (name: string): string => name.trim().toLowerCase()
+const isText = (value: unknown): value is string => typeof value === 'string' && value.trim() !== ''
+
+/** Every bot, or an error: an unreadable entry could hide a duplicate. Unlike `discoverLocalOrcaBots`, nothing is skipped or guessed. */
+async function readAllBots(botsDir: string): Promise<BotHome[]> {
+  const bots = await Promise.all((await readdir(botsDir)).map(async (entry): Promise<BotHome | null> => {
+    const home = await realpath(join(botsDir, entry)), file = join(home, 'bot.json')
+    try { await lstat(file) } catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes((error as { code?: string }).code ?? '')) return null
+      throw error
+    }
+    const bot = JSON.parse(await readFile(file, 'utf8')) as { id?: unknown; name?: unknown } | null
+    if (!isText(bot?.id) || !isText(bot.name)) throw new Error('Incomplete Orca Bot definition')
+    return { id: bot.id.trim(), name: nameKey(bot.name), home }
+  }))
+  return bots.filter((bot) => bot !== null)
+}
 
 export function orcaCallerIdentity(options: { appDataDir?: string; botsDir?: string } = {}): CallerIdentity {
-  const appDataDir = options.appDataDir ?? defaultOrcaAppDataDir()
-  const botsDir = resolve(options.botsDir ?? join(homedir(), '.orca', 'bots'))
+  const appDataDir = options.appDataDir ?? defaultOrcaAppDataDir(), botsDir = options.botsDir ?? defaultOrcaBotsDir()
 
-  const homeOf = async (session: string): Promise<string | null> => {
-    const db = await openReadOnlySqlite(join(appDataDir, 'agent-session-domain.db'))
+  const homeOf = async (session: string | null): Promise<string | null> => {
+    const db = session && await openReadOnlySqlite(join(appDataDir, 'agent-session-domain.db'), SESSION_DB_BUSY_MS)
     if (!db) return null
-    const field = (path: string) => `CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.${path}') END`
     try {
-      const row = db.get(`SELECT ${field('launchDirectory')} AS dir, ${field('location.workspaceId')} AS workspace,
-        ${field('location.executionHostId')} AS host FROM agent_session_records WHERE session_id = ?`, session)
-      if (!row || isRemoteHostScope(row.host)) return null
-      if (typeof row.dir === 'string' && row.dir) return row.dir
-      // Older sessions lack launchDirectory. Accept the workspace only if all its other sessions agree on one home.
-      if (typeof row.workspace !== 'string' || !row.workspace) return null
-      const homes = db.all(`SELECT DISTINCT ${field('launchDirectory')} AS dir FROM agent_session_records
-        WHERE ${field('location.workspaceId')} = ? AND ${field('launchDirectory')} IS NOT NULL LIMIT 2`, row.workspace)
-      return homes.length === 1 && typeof homes[0].dir === 'string' ? homes[0].dir : null
-    } catch { return null } finally { db.close() }
+      const rows = db.all('SELECT record_json AS record FROM agent_session_records WHERE session_id = ? LIMIT 2', session)
+      if (rows.length !== 1) return null
+      const record = JSON.parse(String(rows[0].record)) as { launchDirectory?: unknown; location?: { executionHostId?: unknown } } | null
+      return record?.location?.executionHostId === 'local' && isText(record.launchDirectory) ? await realpath(record.launchDirectory) : null
+    } finally { db.close() }
   }
-  const bots = () => discoverLocalOrcaBots({ baseDir: botsDir, keepDuplicates: true })
-  const isUnique = async (name: string) => (await bots()).filter((b) => sameBot(b.name, name)).length === 1
+  const only = async (match: (bot: BotHome) => boolean): Promise<string | null> => {
+    const all = await readAllBots(botsDir), bot = all.find(match)
+    return bot && all.filter((b) => b.id === bot.id || b.name === bot.name).length === 1 ? bot.id : null
+  }
 
   return {
-    isUnique,
-    async botOf(session) {
-      const home = session && await homeOf(session)
-      if (!home || dirname(resolve(home)) !== botsDir) return null
-      const all = await bots(), bot = all.find((b) => b.dirName === basename(resolve(home)))
-      return bot && all.filter((b) => sameBot(b.name, bot.name)).length === 1 ? bot.name : null
-    }
+    idOf: (botName) => only((bot) => bot.name === nameKey(botName)).catch(() => null),
+    botOf: (session) => homeOf(session).then((home) => home && only((bot) => bot.home === home)).catch(() => null)
   }
 }
