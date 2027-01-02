@@ -5,6 +5,8 @@ import {
   DEFAULT_GROUP_RELAY_MAX_ROUNDS,
   HARD_MAX_GROUP_RELAY_ROUNDS,
   MIN_GROUP_RELAY_MAX_ROUNDS,
+  RELIABLE_RELAY_DIRECTION_MAX,
+  RELIABLE_RELAY_TOPIC_DAILY_MAX,
   type BotProfile,
   type BridgeRequestRecord,
   type GlobalSettings,
@@ -262,10 +264,10 @@ export function validateGroupRelayRequest(params: {
   }
   if (policy) {
     const path = sourceRecord.relayPath ?? []
-    if (path.filter((id, i) => id === sourceBot.appId && path[i + 1] === targetBot.appId).length >= 3) {
-      return { ok: false, code: 'relay_direction_limit', message: '本链同方向交接已达 3 次。' }
+    if (path.filter((id, i) => id === sourceBot.appId && path[i + 1] === targetBot.appId).length >= RELIABLE_RELAY_DIRECTION_MAX) {
+      return { ok: false, code: 'relay_direction_limit', message: `本链同方向交接已达 ${RELIABLE_RELAY_DIRECTION_MAX} 次。` }
     }
-    if (policy.remaining <= 0) return { ok: false, code: 'relay_topic_limit', message: '话题滚动 24 小时交接已达 40 次。' }
+    if (policy.remaining <= 0) return { ok: false, code: 'relay_topic_limit', message: `话题滚动 24 小时交接已达 ${RELIABLE_RELAY_TOPIC_DAILY_MAX} 次。` }
   }
   if (!policy && !env.isBotOnline(targetBot.id)) {
     return {

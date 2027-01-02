@@ -26,7 +26,7 @@ bun run verify         # Runs typecheck, validate, check, test, and test:pbt con
 ## Group Relay & `NO_REPLY` Guard
 
 - Webhook automation (`src/core/setup-commands.ts`) instructs bots to output only `NO_REPLY` after calling `feishu(op="done" | "fail", ...)`. Never send follow-up acknowledgements or re-dispatch an already-settled peer (`already_settled`).
-- Controlled group relay (`src/core/group-relay.ts`) enforces single-target `to` strings, blocks self-relay (`self_relay_forbidden`), multi-target fan-out (`relay_fanout_blocked`), private DMs, `owner-dm` mode, non-owner senders, and caps ordinary groups at `groupRelayMaxRounds` (default 3, max 5). Explicit group overrides use 1–12 hops, at most 3 per direction per chain and 40 across bots per topic in a rolling 24 hours. Keep the relay journal independent of history cleanup and never replay uncertain sends automatically.
+- Controlled group relay (`src/core/group-relay.ts`) enforces single-target `to` strings, blocks self-relay (`self_relay_forbidden`), multi-target fan-out (`relay_fanout_blocked`), private DMs, `owner-dm` mode, non-owner senders, and caps ordinary groups at `groupRelayMaxRounds` (default 3, max 5). Explicit group overrides use 1–48 hops, at most 12 per direction per chain and 120 across bots per topic in a rolling 24 hours. Keep the relay journal independent of history cleanup and never replay uncertain sends automatically.
 
 ## Shell & JSON Pipe Safety (macOS `zsh`)
 

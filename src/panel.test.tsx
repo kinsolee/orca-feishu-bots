@@ -4,6 +4,7 @@ import * as panelModule from './panel'
 import { OrcaBotPicker } from './panel/orca-bot-picker'
 import { sceneLabel, treePrefixes } from './panel/request-feed'
 import type { AddBotRouteInput, CreateBotInput, RemoveBotRouteInput, StartRegistrationInput, UpdateBotInput } from './protocol'
+import { RELIABLE_RELAY_DIRECTION_MAX, RELIABLE_RELAY_MAX, RELIABLE_RELAY_TOPIC_DAILY_MAX } from './types'
 import type {
   BridgeSnapshot,
   ConversationDetail,
@@ -1307,7 +1308,11 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     await panel.toggle({ label: '示例群 · 话题会话' })
     assert.equal(panel.valueOf({ label: '示例群 · 原话题决定卡' }), false)
     await panel.toggle({ label: '示例群 · 原话题决定卡' })
-    await panel.select({ label: '示例群' }, '12')
+    assert.ok(panel.find({ text: new RegExp(`每链同方向最多 ${RELIABLE_RELAY_DIRECTION_MAX} 次，同话题所有机器人滚动 24 小时共 ${RELIABLE_RELAY_TOPIC_DAILY_MAX} 次`) }))
+    const roundOptions = panel.find({ type: 'Select', label: '示例群' })?.props.options as { value: string; label: string }[]
+    assert.deepEqual(roundOptions.map(o => o.value), Array.from({ length: RELIABLE_RELAY_MAX + 1 }, (_, i) => String(i)))
+    assert.equal(roundOptions.at(-1)?.label, RELIABLE_RELAY_MAX + ' 轮')
+    await panel.select({ label: '示例群' }, String(RELIABLE_RELAY_MAX))
     await panel.select({ label: SAMPLE_BOT.name + ' · 回调时限' }, '7200')
     await panel.press({ role: 'button', text: '已核对未送达，重试此步' })
     await panel.press({ role: 'button', text: '已送达，继续' })
@@ -1315,7 +1320,7 @@ describe('Feishu Bots declarative panel (MECE 2-Tab + iOS Push/Pop IA)', () => {
     assert.deepEqual(changes, [
       { group: 'group-key', topicSessions: true },
       { group: 'group-key', topicDecisions: true },
-      { group: 'group-key', rounds: 12 },
+      { group: 'group-key', rounds: RELIABLE_RELAY_MAX },
       { bot: SAMPLE_BOT.id, seconds: 7200 },
       { retry: 'source', revision: 4, confirmed: true },
       { retry: 'source', revision: 4, confirmed: true, action: 'delivered' },

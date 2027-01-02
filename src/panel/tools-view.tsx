@@ -1,7 +1,7 @@
 // Transient `⚙` Data & Connection Tools subpage: connection service, history compact/prune/clear, backup/import.
 import { Button, Callout, Card, Heading, KeyValue, read, Row, Select, set, Stack, Switch, Text, type KeyValueItem } from 'orca'
 import { isGroupRelayEnabled, resolveGroupRelayMaxRounds } from '../core/group-relay'
-import { RELIABLE_RELAY_MAX, type BridgeSnapshot } from '../types'
+import { RELIABLE_RELAY_DIRECTION_MAX, RELIABLE_RELAY_MAX, RELIABLE_RELAY_TOPIC_DAILY_MAX, type BridgeSnapshot } from '../types'
 import { BackupImportView } from './backup-import'
 import {
   busyAtom,
@@ -172,7 +172,7 @@ export function ToolsView(props: { snapshot: BridgeSnapshot }) {
       {snapshot.relayControl ? (
         <Card title="可靠交接与超时">
           <Stack gap="sm">
-            <Text>仅对白名单群单独启用。每链同方向最多 3 次，同话题所有机器人滚动 24 小时共 40 次。清空历史保留额度和待处理交接。</Text>
+            <Text>{`仅对白名单群单独启用。每链同方向最多 ${RELIABLE_RELAY_DIRECTION_MAX} 次，同话题所有机器人滚动 24 小时共 ${RELIABLE_RELAY_TOPIC_DAILY_MAX} 次。清空历史保留额度和待处理交接。`}</Text>
             {snapshot.relayControl.groups.map(group => (
               <Select key={group.key} label={group.label} value={String(group.rounds)}
                 options={Array.from({ length: RELIABLE_RELAY_MAX + 1 }, (_, i) => ({
