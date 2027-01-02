@@ -279,22 +279,23 @@ describe('Attachment request integration', () => {
 
   test('separates two bots: each reads its own attachment and learns nothing about the other request', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
-    const { manager, bot, client, secrets, logs } = await setupOutbound(root)
+    const { manager, store, bot, client, payloads, secrets, logs } = await setupOutbound(root)
     try {
       await manager.updateBot({ botId: bot.id, enableAttachments: true, botRoutes: 'Other=https://hooks.local/other' })
       client.attachmentHistory = [fileMessage('om_file', 999_000)]
       // One Feishu connection, two executing bots: ownership follows the route, not the connection.
       const mine = (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
       const other = (await manager.handleIncomingMessage(bot.id, ownerMessage({ text: '@bot /Other 处理文件' }))).requestId!
-      const notify = { requestId: 'req_absent' }
+      await manager.handleBotNotify({ conversationKey: payloads[0].conversation_key, text: '通知' })
+      const notify = store.peekAllRequests().find((r) => r.kind === 'notify')!.requestId
       for (const [requestId, session] of [[mine, 'Other'], [other, 'Bot']]) {
         for (const read of [manager.handleBotAttachments, manager.handleBotContext]) {
           const denied = await read({ requestId, session })
           assert.deepEqual(denied, { ok: false, code: 'not_found', error: 'request_unavailable', message: '请求不可用' })
-          assert.deepEqual(denied, await read({ ...notify, session }))
+          for (const hidden of ['req_absent', notify]) assert.deepEqual(denied, await read({ requestId: hidden, session }))
           const unknown = await read({ requestId, session: null })
           assert.equal(unknown.error, 'caller_unverified')
-          assert.deepEqual(unknown, await read({ ...notify, session: null }))
+          for (const hidden of ['req_absent', notify]) assert.deepEqual(unknown, await read({ requestId: hidden, session: null }))
         }
       }
       assert.equal(client.attachmentDownloads, 0)
@@ -312,6 +313,11 @@ describe('Attachment request integration', () => {
       await assert.rejects(() => readdir(root))
       assert.equal([...secrets.map.keys()].filter((key) => key.includes('attachment')).length, 1)
       assert.ok(!logs.join('').includes(a) && !logs.join('').includes(b))
+      // A returned path can be sent back with msg. Bun cannot resolve an unreadable root; the worker runs on Node.
+      for (const allowed of process.versions?.bun ? [join(root, a)] : [root, join(root, a)]) {
+        await manager.updateBot({ botId: bot.id, enableOutboundMessages: true, allowedFileRoots: [allowed] })
+        assert.equal((await manager.handleBotMessage({ requestId: mine, type: 'file', file: paths[0] })).ok, true)
+      }
     } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
   })
 
@@ -343,7 +349,7 @@ describe('Attachment request integration', () => {
   test('migration previews by default, moves only settled uniquely owned directories and can resume', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
     let unique = true
-    const { manager, bot, client } = await setupOutbound(root, { ...TEST_IDENTITY, isUnique: async () => unique })
+    const { manager, bot, client, advance } = await setupOutbound(root, { ...TEST_IDENTITY, isUnique: async () => unique })
     try {
       await manager.updateBot({ botId: bot.id, enableAttachments: true })
       client.attachmentHistory = [fileMessage('om_file', 999_000)]
@@ -384,6 +390,15 @@ describe('Attachment request integration', () => {
       assert.equal((await manager.handleBotAttachments({ requestId: first, session: 'Bot' })).attachments![0].path, target)
       assert.equal(client.attachmentDownloads, downloads)
       assert.ok((await lstat(join(root, 'req_orphan'))).isDirectory() && (await lstat(join(root, active))).isDirectory())
+      // A forward may have run on a fast route that has since been removed; a timed-out bot may still deliver.
+      const forward = (await manager.handleIncomingMessage(bot.id, makeMsg({ messageType: 'merge_forward', rawContent: '{}', text: '[合并转发聊天记录]', createTimeMs: 1_000_000 }))).requestId!
+      await manager.handleBotComplete({ requestId: forward, answer: 'ok' })
+      await mkdir(join(root, forward))
+      advance()
+      assert.deepEqual(await manager.sweepTimeouts(), [active])
+      assert.deepEqual(await manager.migrateAttachments(true), { applied: true, owned: 0, ...rest, ambiguous: 1 })
+      await manager.handleBotComplete({ requestId: active, answer: 'late' })
+      assert.equal((await manager.migrateAttachments(false)).owned, 1)
     } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
   })
 

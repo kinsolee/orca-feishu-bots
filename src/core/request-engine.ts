@@ -10,7 +10,7 @@ import { activeRef } from './active-scope'
 import { retryDone, uncertainMessage, type RelayDelivery } from './active-delivery'
 import { deliverOutboundMessage, type OutboundMessageInput } from './outbound-message'
 import { buildLocalCommandCard, buildNoticeCard } from '../feishu/cards'
-import { buildMessageContext, CONTEXT_LIMITS, preparePromptWithContext } from '../feishu/context'
+import { buildMessageContext, CONTEXT_LIMITS, MERGE_FORWARD_LABEL, preparePromptWithContext } from '../feishu/context'
 import type { FeishuClient, FeishuIncomingMessage, FeishuReplyResult } from '../feishu/types'
 import {
   DEFAULT_SESSION_MODE,
@@ -1265,10 +1265,14 @@ export class RequestEngine {
       await this.withAttachmentLock(requestId, async () => {
         const record = this.env.store.peekRequest(requestId)
         if (!record || record.kind === 'notify') { report.unrecorded++; return }
-        if (!record.outcome && record.status !== 'posted') { report.active++; return }
+        // A timed-out bot may still be working with the old paths and deliver late.
+        const late = record.outcome === 'timeout' && !record.deliveredLate
+        if (late || (!record.outcome && record.status !== 'posted')) { report.active++; return }
         const bot = this.env.store.getBot(record.botId)
-        // Earlier versions could hand attachments to the fast route, whose bot is not recorded.
-        if (!bot || bot.appId !== record.appId || bot.fastWebhookUrl?.trim() || !await this.env.identity.isUnique(record.targetBot)) {
+        // Earlier versions could hand attachments to the fast route, whose bot is not recorded. Forwards always
+        // qualified, and the route may have been removed from the settings since.
+        const maybeFast = bot?.fastWebhookUrl?.trim() || record.promptText.includes(MERGE_FORWARD_LABEL)
+        if (!bot || bot.appId !== record.appId || maybeFast || !await this.env.identity.isUnique(record.targetBot)) {
           report.ambiguous++
           return
         }

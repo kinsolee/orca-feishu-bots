@@ -6,6 +6,7 @@ declare const process: {
   readonly platform?: string
   readonly argv: string[]
   readonly env: Record<string, string | undefined>
+  readonly versions?: Record<string, string | undefined>
   readonly stdin: unknown
   readonly stdout: { write(chunk: string): boolean }
   readonly stderr: { write(chunk: string): boolean }
