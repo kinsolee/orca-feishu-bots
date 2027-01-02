@@ -178,6 +178,49 @@ describe('Private attachment files', () => {
     } finally { await remove(root) }
   })
 
+  test('a register that is malformed or belongs to another request keeps the whole directory', async () => {
+    const root = await sandbox(), old = new Date(0), path = join(root, directory, REQ(1)), register = `${path}.json`
+    const derived = `${CACHE}.txt`, other = { ...ref, key: 'other' }
+    try {
+      const fetch = (n: number, refs: AttachmentRef[]) => downloadAttachments({ root, directory, requestId: REQ(n), refs, client: client(async () => new Uint8Array(1)) })
+      await fetch(1, [ref])
+      await fetch(2, [ref, other])
+      const own = await readFile(register, 'utf8'), foreign = await readFile(join(root, directory, `${REQ(2)}.json`), 'utf8')
+      const files = [CACHE, PART], listed = [...files, derived]
+      const registers: [string, unknown][] = [
+        ['bare list', listed], ['no request', { files: listed }], ['other request', { requestId: REQ(2), files: listed }], ['request of another type', { requestId: 1, files: listed }],
+        ['derived name', { requestId: REQ(1), files: listed }], ['derived pair', { requestId: REQ(1), files: [...files, derived, PART] }],
+        ['non-text entry', { requestId: REQ(1), files: [...listed, 1] }], ['files as an object', { requestId: REQ(1), files: { ...listed } }], ['files as text', { requestId: REQ(1), files: listed.join() }]]
+      const sweep = async (refs?: AttachmentRef[]) => {
+        await utimes(path, old, old)
+        await cleanupAttachments(root, Date.now(), async (id, expire) => { if (id === REQ(1)) await expire(refs) })
+      }
+      await writeFile(join(path, derived), 'derived')
+      for (const refs of [undefined, [ref], []]) for (const [label, value] of registers) {
+        await writeFile(register, JSON.stringify(value))
+        await sweep(refs)
+        assert.deepEqual(await readdir(path).then((names) => names.sort(), () => null), [CACHE, derived].sort(), label)
+      }
+      // Without the derived file, a register that is not this request's own still decides nothing.
+      await rm(join(path, derived))
+      for (const text of [foreign, '{', 'null']) for (const refs of [undefined, [ref]]) {
+        await writeFile(register, text)
+        await sweep(refs)
+        assert.deepEqual(await readdir(path).catch(() => null), [CACHE])
+      }
+      await writeFile(register, own)
+      for (const refs of [[other], [ref, other], []]) { // The request record disagrees.
+        await sweep(refs)
+        assert.deepEqual(await readdir(path).catch(() => null), [CACHE])
+      }
+      await sweep([ref])
+      assert.ok(!(await readdir(join(root, directory))).some((name) => name.startsWith(REQ(1))))
+      await utimes(join(root, directory, REQ(2)), old, old) // Several attachments, and no request record.
+      await cleanupAttachments(root, Date.now(), (_, expire) => expire())
+      assert.deepEqual(await readdir(join(root, directory)), [])
+    } finally { await remove(root) }
+  })
+
   test('the root stays unlistable around cleanup and overlapping downloads', async () => {
     const root = await sandbox(), now = Date.now()
     try {

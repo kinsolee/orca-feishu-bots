@@ -1,7 +1,7 @@
 // Resolves which Orca Bot is calling `att` / `ctx` from the session id Orca puts in the tool process environment.
 // This prevents accidental cross-bot reads. It is NOT a security boundary: every bot runs as the same OS user, so a
 // program that reads runtime.json can forge the header. A bot name supplied as a tool argument is never consulted.
-import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { defaultOrcaBotsDir } from './orca-bots'
 import { defaultOrcaAppDataDir, openReadOnlySqlite } from './usage-tracker'
@@ -10,20 +10,14 @@ export const CALLER_SESSION_HEADER = 'x-orca-agent-session-id'
 // The query blocks the event loop, so a locked database must fail fast.
 const SESSION_DB_BUSY_MS = 50
 
-/** What was known about a bot name while some config could not be read. `unread` maps those entries to the version of their config. */
-export interface PendingBotId { name: string; bots: { id: string; name: string }[]; unread: Record<string, string> }
-
 /** Each returns the stable Orca Bot id, or null whenever it cannot be established completely and unambiguously. */
 export interface CallerIdentity {
   botOf(session: string | null): Promise<string | null>
-  /** Pending, rather than null, while an unreadable config may still decide the answer. */
-  idOf(botName: string): Promise<string | null | PendingBotId>
-  /** The id the name had when `pending` was recorded. Names in use now are never consulted. */
-  settle(pending: PendingBotId): Promise<string | null>
+  idOf(botName: string): Promise<string | null>
 }
 
 /** Fail-closed default: nobody is identified. */
-export const UNKNOWN_CALLERS: CallerIdentity = { botOf: async () => null, idOf: async () => null, settle: async () => null }
+export const UNKNOWN_CALLERS: CallerIdentity = { botOf: async () => null, idOf: async () => null }
 
 // Orca saves a config by overwriting it, so it can be empty for a moment.
 const READ_ATTEMPTS = 3, READ_RETRY_MS = 50
@@ -57,14 +51,8 @@ async function readBot(entry: string, onDangling?: () => void): Promise<BotHome 
   return { id: bot.id.trim(), name: nameKey(bot.name), home }
 }
 
-/** Changes with every save, but not with a permission change. */
-const configVersion = async (entry: string): Promise<string> => {
-  const info = await stat(join(entry, 'bot.json'))
-  return [info.ino, info.mtimeMs, info.size].join(':')
-}
-
 /** The id of the one match, unless another bot shares its id or name. */
-function only<T extends { id: string; name: string }>(all: T[], match: (bot: T) => boolean): string | null {
+function only(all: BotHome[], match: (bot: BotHome) => boolean): string | null {
   const bot = all.find(match)
   return bot && all.filter((b) => b.id === bot.id || b.name === bot.name).length === 1 ? bot.id : null
 }
@@ -83,48 +71,23 @@ export function orcaCallerIdentity(options: { appDataDir?: string; botsDir?: str
     } finally { db.close() }
   }
   const reported = new Set<string>()
-  /** Every bot, plus each entry that stayed unreadable: it could hide a duplicate. */
-  const scan = async () => {
-    const bots: BotHome[] = [], unread: Record<string, string> = {}
-    await Promise.all((await retrying(() => readdir(botsDir))).map(async (name) => {
-      // Taken before reading, so a config saved during the scan never counts as unchanged.
-      const entry = join(botsDir, name), version = await configVersion(entry).catch(() => '')
-      try {
-        const bot = await retrying(() => readBot(entry, () => {
-          if (!reported.has(name)) options.log?.('机器人目录里有悬空软链，已跳过')
-          reported.add(name)
-        }))
-        if (bot) bots.push(bot)
-      } catch { unread[name] = version }
-    }))
-    return { bots, unread, complete: !Object.keys(unread).length }
+  /** Every bot. Fails if any entry stays unreadable: it could hide a duplicate. */
+  const scan = async (): Promise<BotHome[]> => {
+    const bots = await Promise.all((await retrying(() => readdir(botsDir))).map((name) => retrying(() => readBot(join(botsDir, name), () => {
+      if (!reported.has(name)) options.log?.('机器人目录里有悬空软链，已跳过')
+      reported.add(name)
+    }))))
+    return bots.filter((bot) => bot !== null)
   }
 
   return {
     idOf: async (botName) => {
-      try {
-        const { bots, unread, complete } = await scan(), name = nameKey(botName)
-        return complete ? only(bots, (bot) => bot.name === name) : { name, bots: bots.map((bot) => ({ id: bot.id, name: bot.name })), unread }
-      } catch { return null }
-    },
-    settle: async (pending) => {
-      try {
-        const bots = [...pending.bots]
-        for (const [name, version] of Object.entries(pending.unread)) {
-          const entry = join(botsDir, name), bot = await readBot(entry)
-          // Checked after the read: the same version means this is what the config said back then.
-          if (!bot || await configVersion(entry) !== version) return null
-          bots.push(bot)
-        }
-        return only(bots, (bot) => bot.name === pending.name)
-      } catch { return null }
+      try { return only(await scan(), (bot) => bot.name === nameKey(botName)) } catch { return null }
     },
     botOf: async (session) => {
       try {
         const home = await homeOf(session)
-        if (!home) return null
-        const { bots, complete } = await scan()
-        return complete ? only(bots, (bot) => bot.home === home) : null
+        return home && only(await scan(), (bot) => bot.home === home)
       } catch { return null }
     }
   }

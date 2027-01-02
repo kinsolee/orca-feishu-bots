@@ -95,7 +95,7 @@ describe('Orca caller identity', () => {
       await f.addBot('copy', 'Alpha Bot')
       await chmod(copy, 0)
       assert.equal(await f.identity.botOf('chat'), null)
-      assert.equal(typeof await f.identity.idOf('Alpha Bot'), 'object')
+      assert.equal(await f.identity.idOf('Alpha Bot'), null)
       await chmod(copy, 0o600)
       for (const text of ['{', '[]', '{"name":"Copy"}', '{"id":" ","name":"Copy"}', '{"id":"id-copy"}']) {
         await writeFile(copy, text)
@@ -106,7 +106,7 @@ describe('Orca caller identity', () => {
     } finally { await f.close() }
   })
 
-  test('rides out a brief failure, and settles nothing when the config version was never seen', async () => {
+  test('rides out a brief failure, but not a lasting one', async () => {
     const f = await orcaFixture()
     try {
       await chmod(f.botsDir, 0)
@@ -116,10 +116,9 @@ describe('Orca caller identity', () => {
       assert.equal(await brief, 'id-alpha')
       const folder = join(f.botsDir, 'beta')
       await chmod(folder, 0)
-      const pending = await f.identity.idOf('Alpha Bot')
+      assert.equal(await f.identity.idOf('Alpha Bot'), null)
       await chmod(folder, 0o700)
-      assert.ok(pending && typeof pending === 'object')
-      assert.equal(await f.identity.settle(pending), null)
+      assert.equal(await f.identity.idOf('Alpha Bot'), 'id-alpha')
     } finally { await f.close() }
   })
 

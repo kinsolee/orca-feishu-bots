@@ -331,22 +331,40 @@ describe('Reliable relay', () => {
     } finally { await f.close() }
   })
 
-  test('a handed-off request whose bot id is pending is settled when its bot reads either record', async () => {
+  test('a handed-off request whose bot could not be identified stays refused after a recovery and restart', async () => {
     const f = await fixture()
     try {
-      const pending = { name: 'r', bots: [], unread: { r: '1' } }
-      let recovered = false
-      f.identity.idOf = async (name) => name === 'R' ? pending : 'id:a'
-      f.identity.settle = async (value) => recovered && value.name === 'r' ? 'id:r' : null
+      const { idOf } = f.identity
+      f.identity.idOf = async (name) => name === 'R' ? null : idOf(name)
       const source = await f.start('A'), child = (await f.done(source, 'R')).relay!.request_id!
+      f.identity.idOf = idOf
       await f.restart()
-      const read = (requestId: string, session: string) => f.engine.handleBotContext({ requestId, session })
-      assert.deepEqual(f.store.getRequest(child)?.targetBotId, pending)
-      assert.equal((await read(source, 'R')).error, 'request_unavailable')
-      recovered = true
-      assert.equal((await read(source, 'V')).error, 'request_unavailable')
-      assert.equal((await read(source, 'R')).ok, true)
-      assert.equal(f.store.getRequest(child)?.targetBotId, 'id:r')
+      for (const requestId of [source, child]) assert.equal((await f.engine.handleBotContext({ requestId, session: 'R' })).error, 'request_unavailable')
+      assert.equal(f.store.getRequest(child)?.targetBotId, null)
+    } finally { await f.close() }
+  })
+
+  test('a source request without a confirmed bot id is refused to everyone, including the bot it was handed to', async () => {
+    const f = await fixture()
+    try {
+      await f.store.saveBot({ ...f.store.getBot('A')!, enableAttachments: true })
+      const legacy = { name: 'a', bots: [{ id: 'id:a', name: 'a' }], unread: {} }
+      for (const [label, stored] of Object.entries({ confirmed: 'id:a', none: null, legacy, blank: ' ', missing: undefined })) {
+        const source = await f.start('A', { rootId: label, threadId: label })
+        assert.equal((await f.done(source, 'R')).relay?.ok, true)
+        await f.store.updateRequest(source, ({ targetBotId: _, ...row }) => stored === undefined ? row : { ...row, targetBotId: stored as string }, { flush: true })
+        await f.restart()
+        assert.deepEqual(f.store.getRequest(source)?.targetBotId, stored, label)
+        const ctx = (session: string) => f.engine.handleBotContext({ requestId: source, session })
+        const att = (session: string) => f.engine.handleBotAttachments({ requestId: source, session })
+        if (label === 'confirmed') {
+          for (const session of ['A', 'R']) assert.ok((await ctx(session)).context?.includes('完成'))
+          assert.equal((await att('A')).message, '附件请求已过期或没有附件') // Past the ownership check.
+          assert.equal((await att('R')).error, 'request_unavailable')
+        } else for (const session of ['A', 'R', 'V']) for (const read of [ctx, att]) {
+          assert.equal((await read(session)).error, 'request_unavailable', `${label} ${session}`)
+        }
+      }
     } finally { await f.close() }
   })
 

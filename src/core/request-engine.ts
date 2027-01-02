@@ -270,7 +270,7 @@ export class RequestEngine {
           await this.reliable.ledger.load()
           const record = this.env.store.peekRequest(requestId)
           const settled = !record || (record.outcome && record.status === 'posted' && !record.deliveryBlocked && (record.outcome !== 'timeout' || record.deliveredLate))
-          if (settled && !this.reliable.ledger.owns(requestId)) await expire(record?.attachments)
+          if (settled && !this.reliable.ledger.owns(requestId)) await expire(record && (record.attachments ?? []))
         }).catch(() => this.env.log('一项附件临时目录清理失败，已保留')))
       this.oldAttachments = { scannedAt, expiresAt }
     } catch { this.env.log('附件临时目录清理失败') }
@@ -412,7 +412,7 @@ export class RequestEngine {
       const accepted = decision.action === 'dispatch' ? this.buildRequestRecord(msg, decision, bot, ownerState, currentNow) : undefined
       if (accepted) {
         accepted.record.targetBotId = await this.env.identity.idOf(accepted.record.targetBot)
-        if (typeof accepted.record.targetBotId === 'object') this.env.log(accepted.record.targetBotId ? '有机器人配置暂时读不到，本请求的归属待确认' : '未能唯一确认目标机器人（名称对不上、重名或机器人目录读取失败），本请求将无法使用 att / ctx')
+        if (!accepted.record.targetBotId) this.env.log('未能唯一确认目标机器人（名称对不上、重名或有机器人配置读取失败），本请求将无法使用 att / ctx，需要时请重新发送附件')
       }
       if (accepted && session) {
         accepted.record.topicSession = session
@@ -1203,29 +1203,17 @@ export class RequestEngine {
     return neutralizeRelayText(strict ? neutralizeMemberText(source.finalAnswer) : source.finalAnswer)
   }
 
-  /** The bot id of a record, settling a pending one for good as soon as the evidence allows it. */
-  private async executorOf(record: Readonly<BridgeRequestRecord>): Promise<string | null> {
-    const pending = record.targetBotId
-    if (!pending || typeof pending === 'string') return pending ?? null
-    const id = await this.env.identity.settle(pending)
-    if (!id) return null
-    const saved = await this.env.store.updateRequest(record.requestId, (cur) => cur.targetBotId && typeof cur.targetBotId === 'object' ? { ...cur, targetBotId: id } : cur)
-    return saved?.targetBotId === id ? id : null
-  }
-
   /** The record if the caller's bot executes it, or (`peer`) was handed its answer through a relay. */
   private async ownedRequest(input: { requestId: string; session: string | null }): Promise<{ denied: CallbackOutcome } | { record: Readonly<BridgeRequestRecord>; peer: boolean }> {
     const caller = await this.env.identity.botOf(input.session)
     if (!caller) return { denied: callerUnverified() }
     await this.env.store.load()
     const record = this.env.store.peekRequest(input.requestId)
-    // Older records lack the id. Their name or prompt cannot prove who ran them, so nobody owns them.
-    if (!record || record.kind === 'notify' || record.targetBotId === undefined) return { denied: requestUnavailable() }
-    if (await this.executorOf(record) === caller) return { record, peer: false }
-    for (const r of this.env.store.peekAllRequests()) {
-      if ((r.relayParentRequestId === record.requestId || r.requestId === record.relayToRequestId) && await this.executorOf(r) === caller) return { record, peer: true }
-    }
-    return { denied: requestUnavailable() }
+    // Without a confirmed id (absent or an object in older records) nothing proves who ran it, so nobody may read it, not even through a relay.
+    if (!record || record.kind === 'notify' || typeof record.targetBotId !== 'string' || !record.targetBotId.trim()) return { denied: requestUnavailable() }
+    if (record.targetBotId === caller) return { record, peer: false }
+    const peer = this.env.store.peekAllRequests().some((r) => (r.relayParentRequestId === record.requestId || r.requestId === record.relayToRequestId) && r.targetBotId === caller)
+    return peer ? { record, peer } : { denied: requestUnavailable() }
   }
 
   async handleBotContext(input: { requestId: string; session: string | null }): Promise<CallbackOutcome> {

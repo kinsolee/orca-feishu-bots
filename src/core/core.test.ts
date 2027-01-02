@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -397,58 +397,52 @@ describe('Attachment request integration', () => {
     } finally { await manager.dispose(); await orca.close() }
   })
 
-  test('a request created while an unrelated bot config is unreadable gets its owner back once that config recovers', async () => {
+  test('a request created while any bot config is unreadable stays refused after that config recovers', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-'))), orca = await orcaFixture()
     const { manager, store, bot, client, payloads } = await setupOutbound(root, orca.identity)
-    const config = join(orca.botsDir, 'gamma', 'bot.json')
     try {
       await manager.updateBot({ botId: bot.id, enableAttachments: true })
       client.attachmentHistory = [fileMessage('om_file', 999_000)]
       for (const dir of ['alpha', 'beta']) orca.addSession(dir, join(orca.botsDir, dir))
-      const create = async () => {
-        await orca.addBot('alpha', 'Bot')
+      const create = async (unreadable: string) => {
+        await orca.addBot('alpha', 'Bot', 'id-alpha')
         await orca.addBot('beta', 'Other')
         await orca.addBot('gamma', 'Third')
+        const config = join(orca.botsDir, unreadable, 'bot.json')
+        await utimes(config, 1000, 1000)
         await chmod(config, 0)
-        return (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
+        const requestId = (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
+        assert.equal((await manager.handleBotAttachments({ requestId, session: 'alpha' })).error, 'caller_unverified')
+        await chmod(config, 0o600)
+        return { requestId, config }
       }
-      const read = (requestId: string, session: string) => manager.handleBotAttachments({ requestId, session })
-
-      const plain = await create()
-      assert.equal(payloads.length, 1)
-      assert.equal((await read(plain, 'alpha')).error, 'caller_unverified')
-      await chmod(config, 0o600)
-      assert.equal((await read(plain, 'beta')).error, 'request_unavailable')
-      assert.equal((await read(plain, 'alpha')).ok, true)
-      assert.equal(store.getRequest(plain)?.targetBotId, 'id-alpha')
-
-      // Renamed, and the old name taken over, before the config recovers.
-      const renamed = await create()
-      await orca.addBot('alpha', 'Renamed')
-      await orca.addBot('beta', 'Bot')
-      await chmod(config, 0o600)
-      assert.equal((await read(renamed, 'beta')).error, 'request_unavailable')
-      assert.equal((await read(renamed, 'alpha')).ok, true)
-
-      // A rewritten config no longer proves which name it held when the request was created.
-      const rewritten = await create()
-      await chmod(config, 0o600)
-      await orca.addBot('gamma', 'Third again')
-      for (const session of ['alpha', 'beta']) {
-        const denied = await read(rewritten, session)
-        assert.equal(denied.error, 'request_unavailable')
-        assert.ok(denied.message!.includes('未能确认归属') && denied.message!.includes('重新发送'))
+      const refused = async (requestId: string) => {
+        for (const session of ['alpha', 'beta']) for (const read of [manager.handleBotAttachments, manager.handleBotContext]) {
+          const denied = await read.call(manager, { requestId, session })
+          assert.equal(denied.error, 'request_unavailable')
+          assert.ok(denied.message!.includes('未能确认归属') && denied.message!.includes('重新发送'))
+        }
       }
 
-      // The unreadable config held the same name all along.
-      const duplicate = await create()
-      await chmod(config, 0o600)
-      await orca.addBot('gamma', 'Bot')
-      await chmod(config, 0)
-      const ambiguous = (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
-      await chmod(config, 0o600)
-      await orca.addBot('alpha', 'Unique')
-      for (const id of [duplicate, ambiguous]) for (const session of ['alpha', 'beta']) assert.equal((await read(id, session)).error, 'request_unavailable')
+      // Another id of the same length, written in place with the old modification time: no file metadata tells them apart.
+      const swapped = await create('alpha'), before = await lstat(swapped.config)
+      await orca.addBot('alpha', 'Bot', 'id-omega')
+      await utimes(swapped.config, 1000, 1000)
+      const after = await lstat(swapped.config)
+      assert.deepEqual([after.ino, after.mtimeMs, after.size], [before.ino, before.mtimeMs, before.size])
+      assert.equal(await orca.identity.botOf('alpha'), 'id-omega')
+      await refused(swapped.requestId)
+
+      // Not even an untouched config restores ownership.
+      const { requestId } = await create('gamma')
+      await refused(requestId)
+      assert.equal(store.getRequest(requestId)?.targetBotId, null)
+      // A development version stored an object here.
+      await store.updateRequest(requestId, (row) => ({ ...row, targetBotId: { name: 'bot', bots: [{ id: 'id-alpha', name: 'bot' }], unread: {} } as unknown as null }))
+      await refused(requestId)
+      assert.equal(payloads.length, 2)
+      assert.equal(client.attachmentDownloads, 0)
+      assert.equal((await manager.handleBotAttachments({ requestId: (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!, session: 'alpha' })).ok, true)
     } finally { await manager.dispose(); await orca.close(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
   })
 
@@ -564,6 +558,53 @@ describe('Attachment request integration', () => {
       engine.reliable.ledger.load = load
       await engine['cleanupAttachments']()
       assert.equal(await exists(path), false)
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  for (const recorded of [true, false]) test(`a forged or unusable register keeps everything, request record ${recorded ? 'present' : 'cleared'}`, async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, store, bot, client, advance } = await setupOutbound(root)
+    const pair = (hash: string, name: string) => [`${hash}-${name}`, `${hash}.part`], other = 'b'.repeat(64)
+    // Each case starts from the genuine register and the files its attachment really has.
+    const cases: Record<string, { files?: (own: string[]) => string[]; extra?: object; link?: boolean; holds?: 'nothing' | 'derived' }> = {
+      'newline in a temporary name': { files: (own) => [...own, `${own[0]}.txt`, `x\n${own[1]}`], holds: 'derived' },
+      'newline in a cache name': { files: (own) => [...own, ...pair(other, 'a\nb')] },
+      'carriage return': { files: (own) => [...own, ...pair(other, 'a\rb')] },
+      'null character': { files: (own) => [...own, ...pair(other, 'a\0b')] },
+      'path separator': { files: (own) => [...own, ...pair(other, 'a\\b')] },
+      'temporary name of another attachment': { files: (own) => [own[0], `${other}.part`] },
+      'no files, derived file': { files: () => [], holds: 'derived' },
+      'no files, empty directory': { files: () => [], holds: 'nothing' },
+      'unknown field': { extra: { version: 2 } },
+      'dangling link': { link: true },
+      'dangling link, empty directory': { link: true, holds: 'nothing' }
+    }
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.attachmentHistory = [fileMessage('om_file', 999_000)]
+      const dirs: Record<string, string> = {}
+      for (const [label, { files, extra, link, holds }] of [...Object.entries(cases), ['genuine', {}] as [string, typeof cases[string]]]) {
+        const requestId = (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
+        const path = (await manager.handleBotAttachments({ requestId, session: 'Bot' })).attachments![0].path
+        const dir = dirs[label] = resolve(path, '..'), register = `${dir}.json`
+        const own = JSON.parse(await readFile(register, 'utf8')) as { requestId: string; files: string[] }
+        if (link) { await rm(register); await symlink(join(root, 'absent'), register) }
+        else await writeFile(register, JSON.stringify({ ...own, files: files?.(own.files) ?? own.files, ...extra }))
+        if (holds === 'derived') await writeFile(`${path}.txt`, 'derived')
+        if (holds === 'nothing') await rm(path)
+        await utimes(dir, 1000, 1000)
+        await manager.handleBotComplete({ requestId, answer: 'ok' })
+      }
+      if (!recorded) await store.clearHistoryAndStats()
+      advance(8 * DAY)
+      await manager['engine']['cleanupAttachments']()
+      const lost: string[] = []
+      for (const [label, { holds }] of Object.entries(cases)) {
+        const left = await readdir(dirs[label]).then((names) => names.length, () => -1)
+        if (left !== (holds === 'nothing' ? 0 : holds === 'derived' ? 2 : 1) || !await exists(`${dirs[label]}.json`)) lost.push(label)
+      }
+      assert.deepEqual(lost, [])
+      for (const path of [dirs.genuine, `${dirs.genuine}.json`]) assert.equal(await exists(path), false)
     } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
   })
 
