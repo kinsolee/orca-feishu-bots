@@ -100,6 +100,7 @@ declare module 'node:fs/promises' {
     isSymbolicLink(): boolean
     isDirectory(): boolean
     isFile(): boolean
+    readonly ino: number
     readonly size: number
     readonly mtimeMs: number
   }

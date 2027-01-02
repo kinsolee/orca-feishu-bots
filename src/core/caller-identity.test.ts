@@ -95,16 +95,43 @@ describe('Orca caller identity', () => {
       await f.addBot('copy', 'Alpha Bot')
       await chmod(copy, 0)
       assert.equal(await f.identity.botOf('chat'), null)
-      assert.equal(await f.identity.idOf('Alpha Bot'), null)
+      assert.equal(typeof await f.identity.idOf('Alpha Bot'), 'object')
       await chmod(copy, 0o600)
       for (const text of ['{', '[]', '{"name":"Copy"}', '{"id":" ","name":"Copy"}', '{"id":"id-copy"}']) {
         await writeFile(copy, text)
         assert.equal(await f.identity.botOf('chat'), null)
       }
       await rm(join(f.botsDir, 'copy'), { recursive: true })
-      await symlink(join(f.root, 'absent'), join(f.botsDir, 'copy'))
-      assert.equal(await f.identity.botOf('chat'), null)
       assert.equal(await orcaCallerIdentity({ appDataDir: f.root, botsDir: join(f.root, 'absent') }).idOf('Alpha Bot'), null)
+    } finally { await f.close() }
+  })
+
+  test('rides out a brief failure, and settles nothing when the config version was never seen', async () => {
+    const f = await orcaFixture()
+    try {
+      await chmod(f.botsDir, 0)
+      const brief = f.identity.idOf('Alpha Bot')
+      await new Promise((done) => setTimeout(done, 20))
+      await chmod(f.botsDir, 0o700)
+      assert.equal(await brief, 'id-alpha')
+      const folder = join(f.botsDir, 'beta')
+      await chmod(folder, 0)
+      const pending = await f.identity.idOf('Alpha Bot')
+      await chmod(folder, 0o700)
+      assert.ok(pending && typeof pending === 'object')
+      assert.equal(await f.identity.settle(pending), null)
+    } finally { await f.close() }
+  })
+
+  test('skips dangling links in the bots folder and logs them once', async () => {
+    const f = await orcaFixture()
+    try {
+      f.addSession('chat', join(f.botsDir, 'alpha'))
+      await symlink(join(f.root, 'absent'), join(f.botsDir, 'copy'))
+      await mkdir(join(f.botsDir, 'other'))
+      await symlink(join(f.root, 'absent'), join(f.botsDir, 'other', 'bot.json'))
+      for (let i = 0; i < 2; i++) assert.equal(await f.identity.botOf('chat'), 'id-alpha')
+      assert.equal(f.logs.length, 2)
     } finally { await f.close() }
   })
 

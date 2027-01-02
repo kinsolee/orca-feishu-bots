@@ -331,6 +331,25 @@ describe('Reliable relay', () => {
     } finally { await f.close() }
   })
 
+  test('a handed-off request whose bot id is pending is settled when its bot reads either record', async () => {
+    const f = await fixture()
+    try {
+      const pending = { name: 'r', bots: [], unread: { r: '1' } }
+      let recovered = false
+      f.identity.idOf = async (name) => name === 'R' ? pending : 'id:a'
+      f.identity.settle = async (value) => recovered && value.name === 'r' ? 'id:r' : null
+      const source = await f.start('A'), child = (await f.done(source, 'R')).relay!.request_id!
+      await f.restart()
+      const read = (requestId: string, session: string) => f.engine.handleBotContext({ requestId, session })
+      assert.deepEqual(f.store.getRequest(child)?.targetBotId, pending)
+      assert.equal((await read(source, 'R')).error, 'request_unavailable')
+      recovered = true
+      assert.equal((await read(source, 'V')).error, 'request_unavailable')
+      assert.equal((await read(source, 'R')).ok, true)
+      assert.equal(f.store.getRequest(child)?.targetBotId, 'id:r')
+    } finally { await f.close() }
+  })
+
   test('90 minutes with progress, durable renewal, late result once and cancellation', async () => {
     const f = await fixture()
     try {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -115,15 +116,17 @@ describe('Private attachment files', () => {
   })
 
   const REQ = (n: number) => `req_00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
-  const CACHE = `${'a'.repeat(64)}-file.pdf`, PART = '00000000-0000-4000-8000-000000000000.part'
-  const unguarded = (_: string, expire: () => Promise<void>) => expire()
+  const HASH = createHash('sha256').update(JSON.stringify(['fixture', 'key', 'file', 'file'])).digest('hex')
+  const CACHE = `${HASH}-_.._secret.pdf`, PART = `${HASH}.part`
+  const unguarded = (_: string, expire: (refs?: AttachmentRef[]) => Promise<void>) => expire([ref])
 
-  test('expires only directories made up entirely of its own cache files and leaves everything else whole', async () => {
+  test('expires only directories made up entirely of files registered for the request and leaves everything else whole', async () => {
     const root = await sandbox(), now = Date.now(), old = new Date(now - ATTACHMENT_RETENTION_MS - 1)
     try {
       const parents = [root, join(root, directory)]
       const cases: [string, string[], boolean][] = [
         [REQ(1), [CACHE, PART], false], [REQ(2), [], false], [REQ(3), [CACHE, 'notes.txt'], true], [REQ(4), ['.hidden'], true],
+        [REQ(10), [CACHE, `${CACHE}.txt`], true], [REQ(11), [`${HASH}-other.pdf`], true], [REQ(12), ['00000000-0000-4000-8000-000000000000.part'], true],
         ['req_notes', [CACHE], true], ['req_old', [], true], [`${REQ(5)}x`, [CACHE], true], ['unrelated', [CACHE], true]]
       for (const parent of parents) {
         for (const [name, files] of cases) {
@@ -144,9 +147,34 @@ describe('Private attachment files', () => {
         }
         for (const n of [6, 7, 8]) assert.ok(await lstat(join(parent, REQ(n))))
       }
-      assert.equal(legacyExpiry.length, 4) // 3, 4 and 6 are expired but not recognised, 7 is recent.
-      assert.equal(legacyExpiry.filter((at) => at <= now).length, 3)
+      assert.equal(legacyExpiry.length, 7) // 3, 4, 6 and 10 to 12 are expired but not recognised, 7 is recent.
+      assert.equal(legacyExpiry.filter((at) => at <= now).length, 6)
       assert.deepEqual(await cleanupAttachments(join(root, 'absent'), now, unguarded), [])
+    } finally { await remove(root) }
+  })
+
+  test('files of a request whose record is gone expire by the registered names, and a crash leftover blocks nothing', async () => {
+    const root = await sandbox(), old = new Date(0), path = join(root, directory, REQ(1))
+    const noRecord = (_: string, expire: () => Promise<void>) => expire()
+    try {
+      const fetch = () => downloadAttachments({ root, directory, requestId: REQ(1), refs: [ref], client: client(async () => new Uint8Array(1)) })
+      await fetch()
+      await rm(join(path, CACHE))
+      await writeFile(join(path, PART), 'half')
+      assert.equal((await fetch()).attachments.length, 1)
+      assert.deepEqual(await readdir(path), [CACHE])
+      await writeFile(join(path, PART), 'half')
+      const register = `${path}.json`, names = await readFile(register, 'utf8')
+      for (const broken of ['', '{}']) {
+        await writeFile(register, broken)
+        await utimes(path, old, old)
+        await cleanupAttachments(root, Date.now(), noRecord)
+        assert.equal((await readdir(path)).length, 2)
+      }
+      await writeFile(register, names)
+      await utimes(path, old, old)
+      await cleanupAttachments(root, Date.now(), noRecord)
+      assert.deepEqual(await readdir(join(root, directory)), [])
     } finally { await remove(root) }
   })
 

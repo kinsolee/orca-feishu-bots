@@ -207,7 +207,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       dispatcher: testOverrides?.dispatcher ?? new OrcaWebhookDispatcher({ retryDelaysMs: [0] }) },
     store, secrets: orca.secrets, dispatcher, getSettings: () => settings,
     clientFactory: testOverrides?.clientFactory, discoverLocalOrcaBots: testOverrides?.discoverLocalOrcaBots,
-    usageTracker, identity: testOverrides?.identity ?? orcaCallerIdentity(), attachmentDirectory: testOverrides?.attachmentDirectory,
+    usageTracker, identity: testOverrides?.identity ?? orcaCallerIdentity({ log }), attachmentDirectory: testOverrides?.attachmentDirectory,
     startupUsageRefreshDelayMs: testOverrides?.startupUsageRefreshDelayMs,
     getRegistrationSnapshot: () => ({ ...registrationState }),
     getSetupSnapshot: () => ({ ...pluginDirInfo, callbackUrl: callbackServer?.getCallbackUrl() ?? undefined }),

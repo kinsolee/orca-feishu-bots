@@ -17,6 +17,7 @@ export async function orcaFixture() {
   db.exec('CREATE TABLE agent_session_records (session_id TEXT, record_json TEXT NOT NULL)')
   const addSession = (id: string, launchDirectory: string | null, location: Record<string, unknown> = { workspaceId: 'w', executionHostId: 'local' }) =>
     db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(id, JSON.stringify({ launchDirectory, location }))
-  return { root, botsDir, addBot, addSession, db, identity: orcaCallerIdentity({ appDataDir: root, botsDir }),
+  const logs: string[] = []
+  return { root, logs, botsDir, addBot, addSession, db, identity: orcaCallerIdentity({ appDataDir: root, botsDir, log: (line: string) => logs.push(line) }),
     close: async () => { db.close(); await rm(root, { recursive: true, force: true }) } }
 }
