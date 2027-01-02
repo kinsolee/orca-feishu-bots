@@ -1,11 +1,51 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { chmod, lstat, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { ATTACHMENT_DOWNLOAD_TIMEOUT_MS, ATTACHMENT_RETENTION_MS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, sanitizeAttachmentName, type AttachmentRef, type DownloadedAttachment, type FailedAttachment } from '../feishu/attachments'
 import type { FeishuClient } from '../feishu/types'
+import { createKeyedSerialQueue } from './utils'
 
-export const attachmentRoot = (): string => join(homedir(), '.orca-feishu-bots', 'attachments')
+// Headless checks and tests must never touch the live directory.
+export const attachmentRoot = (): string => process.env.ORCA_FEISHU_BOTS_RUNTIME === 'none'
+  ? join(tmpdir(), `orca-feishu-bots-headless-${process.pid}`, 'attachments')
+  : join(homedir(), '.orca-feishu-bots', 'attachments')
+
+// Write + traverse, no read: the plugin can create entries and full paths open, but `ls` and globs on the root fail.
+const ROOT_MODE = 0o300
+const REQUEST_DIRECTORY = /^req_[A-Za-z0-9_-]{1,150}$/
+const BOT_DIRECTORY = /^bot_[0-9a-f]{32}$/
+const withRootLock = createKeyedSerialQueue()
+const hasCode = (error: unknown, ...codes: string[]): boolean => codes.includes((error as { code?: string }).code ?? '')
+
+/** Opaque per-bot directory name; not derivable from the bot name without the locally stored key. */
+export const botDirectory = (key: string, botName: string): string =>
+  `bot_${createHmac('sha256', key).update(botName.trim().toLowerCase()).digest('hex').slice(0, 32)}`
+
+const isRealDirectory = async (path: string): Promise<boolean> => {
+  try { return (await lstat(path)).isDirectory() } catch (error) { if (hasCode(error, 'ENOENT', 'ENOTDIR')) return false; throw error }
+}
+
+// Resolve the parent only: some runtimes cannot realpath a directory that lacks read permission.
+const isRealRoot = async (root: string): Promise<boolean> =>
+  await isRealDirectory(root) && await realpath(dirname(resolve(root))) === dirname(resolve(root))
+
+async function sealRoot(root: string): Promise<void> {
+  await mkdir(root, { recursive: true, mode: 0o700 })
+  if (!await isRealRoot(root)) throw new Error('附件目录必须是本机真实目录')
+  await withRootLock(root, () => chmod(root, ROOT_MODE))
+}
+
+/** Lists the root inside a brief, serialized permission window; also repairs a root left open by a crash. */
+async function listRoot(root: string): Promise<string[]> {
+  if (!await isRealRoot(root)) return []
+  return withRootLock(root, async () => {
+    try {
+      await chmod(root, 0o700)
+      return (await readdir(root, { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+    } finally { await chmod(root, ROOT_MODE) }
+  })
+}
 
 async function privateDirectory(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 })
@@ -15,26 +55,43 @@ async function privateDirectory(path: string): Promise<void> {
 }
 
 export async function cleanupAttachments(root = attachmentRoot(), now = Date.now()): Promise<void> {
-  try {
-    const info = await lstat(root)
-    if (!info.isDirectory() || info.isSymbolicLink() || await realpath(root) !== resolve(root)) return
-  } catch (error) { if ((error as { code?: string }).code === 'ENOENT') return; throw error }
-  for (const entry of await readdir(root, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.isSymbolicLink() || !/^req_[A-Za-z0-9_-]+$/.test(entry.name)) continue
-    const path = join(root, entry.name), info = await lstat(path)
-    if (info.isDirectory() && !info.isSymbolicLink() && info.mtimeMs <= now - ATTACHMENT_RETENTION_MS) await rm(path, { recursive: true, force: true })
+  const expire = async (path: string): Promise<void> => {
+    if (await isRealDirectory(path) && (await lstat(path)).mtimeMs <= now - ATTACHMENT_RETENTION_MS) await rm(path, { recursive: true, force: true })
   }
+  for (const name of await listRoot(root)) {
+    if (REQUEST_DIRECTORY.test(name)) await expire(join(root, name))
+    else if (BOT_DIRECTORY.test(name)) {
+      for (const child of await readdir(join(root, name))) if (REQUEST_DIRECTORY.test(child)) await expire(join(root, name, child))
+    }
+  }
+}
+
+/** Request directories still in the pre-isolation layout (directly below the root). */
+export const legacyRequestDirectories = async (root = attachmentRoot()): Promise<string[]> =>
+  (await listRoot(root)).filter((name) => REQUEST_DIRECTORY.test(name))
+
+/** Atomically moves one legacy directory without opening files. rename keeps its mtime, so retention is unchanged. */
+export async function moveLegacyDirectory(input: { root?: string; directory: string; requestId: string; apply: boolean }): Promise<'movable' | 'moved' | 'conflict' | 'gone'> {
+  const root = input.root ?? attachmentRoot(), source = join(root, input.requestId), target = join(root, input.directory, input.requestId)
+  if (!await isRealDirectory(source)) return 'gone'
+  try { if ((await readdir(target)).length) return 'conflict' } catch (error) { if (!hasCode(error, 'ENOENT')) return 'conflict' }
+  if (!input.apply) return 'movable'
+  await privateDirectory(join(root, input.directory))
+  try { await rename(source, target) } catch (error) { if (hasCode(error, 'ENOTEMPTY', 'EEXIST', 'ENOTDIR')) return 'conflict'; throw error }
+  return 'moved'
 }
 
 const ATTACHMENT_DOWNLOAD_CONCURRENCY = 4
 
 export async function downloadAttachments(input: {
-  requestId: string; refs: AttachmentRef[]; client: FeishuClient; root?: string; authorize?: () => boolean; signal?: AbortSignal; log?: (message: string) => void
+  /** Opaque per-bot directory name from `botDirectory`. */
+  directory: string; requestId: string; refs: AttachmentRef[]; client: FeishuClient; root?: string; authorize?: () => boolean; signal?: AbortSignal; log?: (message: string) => void
 }): Promise<{ attachments: DownloadedAttachment[]; failed: FailedAttachment[] }> {
-  if (!/^req_[A-Za-z0-9_-]{1,150}$/.test(input.requestId)) throw new Error('无效的附件请求标识')
+  if (!BOT_DIRECTORY.test(input.directory)) throw new Error('无效的附件目录标识')
+  if (!REQUEST_DIRECTORY.test(input.requestId)) throw new Error('无效的附件请求标识')
   if (input.refs.length > MAX_ATTACHMENTS) throw new Error('每个请求最多 20 个附件')
   if (!input.client.downloadAttachment) throw new Error('附件下载不可用')
-  const root = input.root ?? attachmentRoot(), directory = join(root, input.requestId)
+  const root = input.root ?? attachmentRoot(), directory = join(root, input.directory, input.requestId), legacy = join(root, input.requestId)
   const outerSignal = input.signal ?? AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS)
   const batchAbort = new AbortController()
   const signal = AbortSignal.any([outerSignal, batchAbort.signal])
@@ -42,8 +99,11 @@ export async function downloadAttachments(input: {
     if (input.authorize && !input.authorize()) throw new Error('附件请求授权已失效')
   }
   ensureAuthorized()
-  await privateDirectory(root)
+  await sealRoot(root)
+  await privateDirectory(join(root, input.directory))
   await privateDirectory(directory)
+  // Files fetched before the per-bot layout stay usable in place; anything new goes to the bot's own directory.
+  const reusable = await isRealDirectory(legacy) ? [directory, legacy] : [directory]
   const paths: string[] = []
   type SlotResult = { attachment?: DownloadedAttachment; failed?: FailedAttachment }
   const slots = new Array<SlotResult | undefined>(input.refs.length)
@@ -73,15 +133,20 @@ export async function downloadAttachments(input: {
       const temporary = join(directory, `${randomUUID()}.part`)
       try {
         if (ref.size !== undefined && ref.size > MAX_ATTACHMENT_BYTES) throw new Error('附件超过 100MB 上限')
-        try {
-          const cached = await lstat(path)
-          if (!cached.isFile() || cached.isSymbolicLink()) throw new Error('附件缓存必须是本机真实文件')
-          if (cached.size > 0 && cached.size <= MAX_ATTACHMENT_BYTES && (ref.size === undefined || ref.size === cached.size)) {
-            await chmod(path, 0o600)
-            slots[index] = { attachment: { path, name, size: cached.size, type: ref.type } }
-            continue
-          }
-        } catch (error) { if ((error as { code?: string }).code !== 'ENOENT') throw error }
+        let reused: DownloadedAttachment | undefined
+        for (const parent of reusable) {
+          const candidate = join(parent, `${identity}-${name}`)
+          try {
+            const cached = await lstat(candidate)
+            if (!cached.isFile() || cached.isSymbolicLink()) throw new Error('附件缓存必须是本机真实文件')
+            if (cached.size > 0 && cached.size <= MAX_ATTACHMENT_BYTES && (ref.size === undefined || ref.size === cached.size)) {
+              await chmod(candidate, 0o600)
+              reused = { path: candidate, name, size: cached.size, type: ref.type }
+              break
+            }
+          } catch (error) { if (!hasCode(error, 'ENOENT')) throw error }
+        }
+        if (reused) { slots[index] = { attachment: reused }; continue }
         signal.throwIfAborted()
         const bytes = await abortableDownload(() => input.client.downloadAttachment!(ref, signal), signal)
         if (bytes.byteLength > MAX_ATTACHMENT_BYTES) throw new Error('附件超过 100MB 上限')

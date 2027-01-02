@@ -14,6 +14,8 @@ interface RuntimeDescriptor {
 }
 
 const RUNTIME_PATH = process.env.ORCA_FEISHU_BOTS_RUNTIME || join(homedir(), '.orca-feishu-bots', 'runtime.json')
+// Set by Orca for the session that launched this process. Never taken from tool arguments.
+const CALLER_SESSION = /^[\w-]{1,128}$/.exec(process.env.ORCA_AGENT_SESSION_ID ?? '')?.[0]
 const REQUEST_TIMEOUT_MS = 30_000
 const ATTACHMENT_BRIDGE_TIMEOUT_MS = 130_000
 let cachedRuntime: RuntimeDescriptor | null = null
@@ -47,7 +49,8 @@ async function forwardToWorker(msg: Record<string, unknown>): Promise<Record<str
     try {
       res = await fetch(`${rt.callbackUrl}/mcp`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${rt.token}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${rt.token}`, 'Content-Type': 'application/json',
+          ...(CALLER_SESSION ? { 'X-Orca-Agent-Session-Id': CALLER_SESSION } : {}) },
         body: JSON.stringify(msg),
         signal: AbortSignal.timeout(timeoutMs)
       })

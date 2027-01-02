@@ -58,9 +58,9 @@ async function readBotCandidate(baseDir: string, entry: Dirent): Promise<LocalOr
  * Scans `baseDir` (default `~/.orca/bots`) for valid `<dir>/bot.json` definitions.
  * Safely ignores missing directories, non-directories, unreadable/malformed JSON,
  * and invalid bot names (empty, containing `=`, starting with `#`, or control chars).
- * Deduplicates by bot name (case-insensitively) and returns a deterministically sorted list.
+ * Deduplicates by bot name (case-insensitively, unless `keepDuplicates`) and returns a deterministically sorted list.
  */
-export async function discoverLocalOrcaBots(options?: { baseDir?: string }): Promise<LocalOrcaBot[]> {
+export async function discoverLocalOrcaBots(options?: { baseDir?: string; keepDuplicates?: boolean }): Promise<LocalOrcaBot[]> {
   const baseDir = options?.baseDir ?? defaultOrcaBotsDir()
   let entries: Dirent[]
   try {
@@ -93,7 +93,7 @@ export async function discoverLocalOrcaBots(options?: { baseDir?: string }): Pro
     const candidate = candidates[i]
     if (!candidate) continue
     const dedupeKey = candidate.name.toLowerCase()
-    if (seenNames.has(dedupeKey)) continue
+    if (!options?.keepDuplicates && seenNames.has(dedupeKey)) continue
     seenNames.add(dedupeKey)
     bots.push(candidate)
   }

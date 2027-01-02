@@ -6,6 +6,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { CALLER_SESSION_HEADER } from '../core/caller-identity'
 import { errText, isPlainObject } from '../core/utils'
 import type { OutboundMessageInput } from '../core/outbound-message'
 import type { DownloadedAttachment, FailedAttachment } from '../feishu/attachments'
@@ -47,8 +48,9 @@ export interface CallbackHandlers {
   onComplete(input: { requestId: string; answer: string; type?: 'text'; relayTo?: unknown; relayPrompt?: string }): Promise<CallbackOutcome>
   onFail(input: { requestId: string; error: string }): Promise<CallbackOutcome>
   onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
-  onContext?(input: { requestId: string }): Promise<CallbackOutcome>
-  onAttachments?(input: { requestId: string }): Promise<CallbackOutcome>
+  /** `session` comes from the request header only, never from the body or tool arguments. */
+  onContext?(input: { requestId: string; session: string | null }): Promise<CallbackOutcome>
+  onAttachments?(input: { requestId: string; session: string | null }): Promise<CallbackOutcome>
   onActive?(input: Record<string, unknown>): Promise<CallbackOutcome>
   onMessage?(input: OutboundMessageInput): Promise<CallbackOutcome>
 }
@@ -229,6 +231,11 @@ const verifyBearer = (header: string | undefined, expected: string): boolean => 
   return a.length === b.length && timingSafeEqual(a, b)
 }
 
+const callerSession = (req: IncomingMessage): string | null => {
+  const raw = req.headers[CALLER_SESSION_HEADER]
+  return typeof raw === 'string' && /^[\w-]{1,128}$/.test(raw) ? raw : null
+}
+
 const reqAnyField = (body: Record<string, unknown>, keys: readonly string[], trim = true): string | CallbackOutcome => {
   for (const key of keys) {
     if (typeof body[key] === 'string') {
@@ -329,7 +336,7 @@ export class LocalCallbackServer {
     }
   }
 
-  private async dispatchCallback(kind: CallbackKind, body: Record<string, unknown>): Promise<CallbackOutcome> {
+  private async dispatchCallback(kind: CallbackKind, body: Record<string, unknown>, session: string | null): Promise<CallbackOutcome> {
     if (kind === 'active') {
       if (!this.activeEnabled() || !this.handlers.onActive) return { ok: false, code: 'forbidden', message: '主动收发未开启' }
       return this.handlers.onActive(body)
@@ -356,11 +363,11 @@ export class LocalCallbackServer {
       return this.handlers.onDecision(requestId, body.st, body.t)
     }
     if (kind === 'attachments') {
-      return this.handlers.onAttachments ? this.handlers.onAttachments({ requestId }) : { ok: false, code: 'unavailable', message: 'Attachments are unavailable.' }
+      return this.handlers.onAttachments ? this.handlers.onAttachments({ requestId, session }) : { ok: false, code: 'unavailable', message: 'Attachments are unavailable.' }
     }
     if (kind === 'context') {
       return this.handlers.onContext
-        ? this.handlers.onContext({ requestId })
+        ? this.handlers.onContext({ requestId, session })
         : { ok: false, code: 'not_found', error: 'context_not_found', message: 'Lazy context is unavailable.' }
     }
     if (kind === 'progress') {
@@ -390,7 +397,7 @@ export class LocalCallbackServer {
     return this.handlers.onFail({ requestId, error: optAnyField(body, ['error', 't']) ?? 'Unknown error' })
   }
 
-  private async handleMcpJsonRpc(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async handleMcpJsonRpc(body: Record<string, unknown>, session: string | null): Promise<Record<string, unknown>> {
     const id = body.id ?? null, method = typeof body.method === 'string' ? body.method : ''
     if (method === 'initialize') {
       return {
@@ -423,7 +430,7 @@ export class LocalCallbackServer {
         kind = Object.prototype.hasOwnProperty.call(TOOL_TO_KIND, toolName) ? TOOL_TO_KIND[toolName] : undefined
         if (!kind) return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${toolName}` } }
       }
-      const outcome = await this.dispatchCallback(kind, args)
+      const outcome = await this.dispatchCallback(kind, args, session)
       return { jsonrpc: '2.0', id, result: { isError: !outcome.ok, content: [{ type: 'text', text: JSON.stringify(outcome) }] } }
     }
     return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported MCP method: ${method}` } }
@@ -449,10 +456,10 @@ export class LocalCallbackServer {
       if (urlPath === '/callback/hello') return sendJson(res, 200, { ok: true })
       const kind = Object.prototype.hasOwnProperty.call(PATH_TO_KIND, urlPath) ? PATH_TO_KIND[urlPath] : undefined
       if (kind) {
-        const outcome = await this.dispatchCallback(kind, body)
+        const outcome = await this.dispatchCallback(kind, body, callerSession(req))
         return sendJson(res, outcome.ok ? 200 : STATUS_BY_CODE[outcome.code ?? 'invalid_params'], outcome as unknown as Record<string, unknown>)
       }
-      if (urlPath === '/mcp') return sendJson(res, 200, await this.handleMcpJsonRpc(body))
+      if (urlPath === '/mcp') return sendJson(res, 200, await this.handleMcpJsonRpc(body, callerSession(req)))
       sendJson(res, 404, { ok: false, error: 'not_found' })
     } catch (err) {
       const msg = errText(err)

@@ -162,6 +162,33 @@ describe('LocalCallbackServer + scripts/mcp-bridge.ts end-to-end', () => {
     } finally { await server.stop(); await rm(dir, { recursive: true, force: true }) }
   })
 
+  test('takes the caller session from the process environment header only, never from arguments or the body', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'feishu-caller-'))
+    const seen: Array<string | null> = []
+    const record = async (input: { session: string | null }) => { seen.push(input.session); return { ok: false, code: 'not_found' as const } }
+    const unused = async () => ({ ok: true })
+    const server = new LocalCallbackServer({ port: 0, runtimeFilePath: join(dir, 'runtime.json'), handlers: {
+      onProgress: unused, onComplete: unused, onFail: unused, onNotify: unused, onContext: record, onAttachments: record } })
+    try {
+      const started = await server.start()
+      const forged = { id: 'req_x', session: 'forged', bot: 'forged', caller: 'forged', 'x-orca-agent-session-id': 'forged' }
+      const lines = ['att', 'ctx'].map((op, id) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'feishu', arguments: { op, ...forged } } }))
+      const runtime = { ORCA_FEISHU_BOTS_RUNTIME: join(dir, 'runtime.json') }
+      await runMcpLines(lines, { ...runtime, ORCA_AGENT_SESSION_ID: 'session-1' })
+      await runMcpLines(lines, { ...runtime, ORCA_AGENT_SESSION_ID: 'bad\nvalue' })
+      await runMcpLines(lines, { ...runtime, ORCA_AGENT_SESSION_ID: undefined })
+      const statuses: number[] = []
+      for (const path of ['attachments', 'context']) {
+        for (const extra of [{}, { 'X-Orca-Agent-Session-Id': 'session-2' }] as Record<string, string>[]) {
+          statuses.push((await fetch(`${started.callbackUrl}/callback/${path}`, { method: 'POST', body: JSON.stringify(forged),
+            headers: { Authorization: `Bearer ${started.token}`, 'Content-Type': 'application/json', ...extra } })).status)
+        }
+      }
+      assert.deepEqual(seen, ['session-1', 'session-1', null, null, null, null, null, 'session-2', null, 'session-2'])
+      assert.deepEqual(statuses, [404, 404, 404, 404])
+    } finally { await server.stop(); await rm(dir, { recursive: true, force: true }) }
+  })
+
   test('waits beyond the normal bridge deadline for att and preserves per-file results', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'feishu-slow-attachment-'))
     const preload = join(dir, 'timeout-scale.ts')

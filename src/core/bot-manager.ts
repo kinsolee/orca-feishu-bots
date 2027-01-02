@@ -1,6 +1,6 @@
 // Multi-bot concurrent runtime manager: owns per-bot WebSocket clients, secrets, CRUD,
 // owner pairing management, and delegates incoming/callback execution to RequestEngine.
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { normalizeAttachmentLookback } from '../feishu/attachments'
 import { normalizeGroupAccess, normalizeMemberRejection, pruneGroupAccess } from './member-access'
 import type { CallbackOutcome } from '../bridge/callback-server'
@@ -34,6 +34,7 @@ import {
 } from '../types'
 import { buildConfigBackup, parseAndValidateConfigBackup, serializeConfigBackup } from './config-backup'
 import { handleActive } from './active-messaging'
+import { UNKNOWN_CALLERS, type CallerIdentity } from './caller-identity'
 import { buildBotScope, generatePairingCode, parseAllowedChatIds } from './guard'
 import { normalizeFileRoots, type OutboundMessageInput } from './outbound-message'
 import { discoverLocalOrcaBots } from './orca-bots'
@@ -53,6 +54,7 @@ export type { IncomingResult } from './request-engine'
 const IDLE_REGISTRATION: RegistrationSnapshot = { state: 'idle' }
 const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved' }
 const INVALID_TARGET_BOT_MSG = '绑定 Orca Bot 名称格式无效（不能为空、不能以 # 开头、不能包含 = 或换行符）'
+const ATTACHMENT_KEY_SECRET = 'feishu.attachmentDirectoryKey'
 const STARTUP_USAGE_REFRESH_DELAY_MS = 1_500
 const CONVERSATION_MAX_ITEMS = 50
 const STALE_FAILED_RETRY_SKIP_MS = 15 * 60_000
@@ -74,6 +76,8 @@ export interface BotManagerOptions {
   now?: () => number; log?: (msg: string) => void
   questions?: QuestionOptions
   attachmentDirectory?: string
+  /** Defaults to identifying nobody, which denies `att` and `ctx`. */
+  identity?: CallerIdentity
 }
 interface BotRuntime { scope: string; client: FeishuClient; status: BotConnectionSnapshot }
 
@@ -120,6 +124,7 @@ export class BotManager {
   private localOrcaBots: LocalOrcaBot[] = []
   private readonly questions?: NeedsYou
   private readonly engine: RequestEngine
+  private attachmentKeyTask?: Promise<string>
   private disposed = false
   private usageGeneration = 0
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null
@@ -144,7 +149,8 @@ export class BotManager {
       updateClientStatus: (id, status) => { const rt = this.runtimes.get(id); if (rt) rt.status = status },
       serializeGuard: (botId, fn) => this.serializeGuard(botId, fn), emitSnapshot: () => this.emitSnapshot(),
       onRequestSettled: (requestId) => this.scheduleUsageAttribution(requestId),
-      onNotify: opts.onNotify, now: this.now, log: this.log, attachmentDirectory: opts.attachmentDirectory
+      onNotify: opts.onNotify, now: this.now, log: this.log, attachmentDirectory: opts.attachmentDirectory,
+      attachmentKey: this.attachmentKey, identity: opts.identity ?? UNKNOWN_CALLERS
     })
     if (opts.questions) this.questions = new NeedsYou({
       relay: this.engine.reliable,
@@ -152,6 +158,15 @@ export class BotManager {
       client: id => this.getSettings().autoConnect ? this.runtimes.get(id)?.client : undefined
     })
   }
+
+  // One shared lookup, so concurrent first downloads cannot create two keys. A failed read is never treated as absent.
+  private attachmentKey = (): Promise<string> => this.attachmentKeyTask ??= (async () => {
+    const saved = await this.secrets.get(ATTACHMENT_KEY_SECRET)
+    if (saved) return saved
+    const key = randomBytes(32).toString('hex')
+    await this.secrets.set(ATTACHMENT_KEY_SECRET, key)
+    return key
+  })().catch((err) => { this.attachmentKeyTask = undefined; throw err })
 
   async initialize(): Promise<void> {
     await this.store.load()
@@ -668,8 +683,9 @@ export class BotManager {
     return runtime?.scope === buildBotScope(bot.domain, bot.id, bot.appId) ? runtime.client : undefined
   }, input)
   handleBotMessage = (i: OutboundMessageInput) => this.engine.handleBotMessage(i)
-  handleBotContext = (i: { requestId: string }) => this.engine.handleBotContext(i)
-  handleBotAttachments = (i: { requestId: string }) => this.engine.handleBotAttachments(i)
+  handleBotContext = (i: { requestId: string; session: string | null }) => this.engine.handleBotContext(i)
+  handleBotAttachments = (i: { requestId: string; session: string | null }) => this.engine.handleBotAttachments(i)
+  migrateAttachments = (apply: boolean) => this.engine.migrateAttachments(apply)
   sweepTimeouts = (nowOverride?: number) => this.engine.sweepTimeouts(nowOverride)
   flushPendingDeliveries = (targetBotId?: string) => this.engine.flushPendingDeliveries(targetBotId)
 

@@ -1,6 +1,10 @@
 import type { JsonValue } from 'orca/host'
 import type { SecretStore } from '../src/core/bot-manager'
+import type { CallerIdentity } from '../src/core/caller-identity'
 import type { KeyValueStorage } from '../src/core/store'
+
+/** Treats the session id as the bot name, so tests state the caller directly. */
+export const TEST_IDENTITY: CallerIdentity = { botOf: async (session) => session, isUnique: async () => true }
 
 export function findUndefined(value: unknown, path = '$'): string | null {
   if (value === undefined) return path

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
@@ -67,6 +67,24 @@ afterEach(async () => {
 })
 
 describe('worker activation, RPCs, commands, and registration', () => {
+  test('attachment migration command previews unless the setting is on and prints counts only', async () => {
+    const attachmentDirectory = await realpath(await mkdtemp(join(tmpdir(), 'feishu-migrate-command-')))
+    try {
+      await mkdir(join(attachmentDirectory, 'req_orphan'))
+      workerModule.setWorkerTestOverrides({ runtimeFilePath: null, attachmentDirectory })
+      for (const applyAttachmentMigration of [undefined, true]) {
+        const host = mockHost({ capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+          settings: { callbackPort: 0, autoConnect: false, ...(applyAttachmentMigration ? { applyAttachmentMigration } : {}) } })
+        worker = await mountWorker(workerModule, { host })
+        const text = String(await worker.command('feishu-bots.migrate-attachments'))
+        assert.equal(text.includes('预演'), !applyAttachmentMigration)
+        assert.ok(text.includes('无请求记录 1') && !text.includes('req_orphan') && !text.includes(attachmentDirectory))
+        await worker.deactivate()
+        worker = undefined
+      }
+    } finally { await chmod(attachmentDirectory, 0o700); await rm(attachmentDirectory, { recursive: true, force: true }) }
+  })
+
   test('manages multi-bot CRUD, pairing, commands, and statusBar with zero host refusals', async () => {
     workerModule.setWorkerTestOverrides({
       runtimeFilePath: null,

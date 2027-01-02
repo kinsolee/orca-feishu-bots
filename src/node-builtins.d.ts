@@ -30,6 +30,7 @@ declare module 'node:crypto' {
     digest(encoding: 'hex' | 'base64'): string
   }
   export function createHash(algorithm: 'sha256' | 'sha1'): Hash
+  export function createHmac(algorithm: 'sha256', key: string): Hash
   export function randomBytes(size: number): Uint8Array & { toString(encoding: 'hex' | 'base64'): string }
   export function randomInt(min: number, max: number): number
   export function randomUUID(): string

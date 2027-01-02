@@ -2,6 +2,7 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { defaultRuntimeDescriptorPath, LocalCallbackServer } from './bridge/callback-server'
 import { BotManager, type FeishuClientFactory } from './core/bot-manager'
+import { orcaCallerIdentity, type CallerIdentity } from './core/caller-identity'
 import { PanelDraftStore } from './core/draft-store'
 import { findBotHomeWorkspace } from './core/orca-bots'
 import {
@@ -35,6 +36,7 @@ export interface WorkerTestOverrides {
   clientFactory?: FeishuClientFactory; dispatcher?: BotDispatcher; registrationClient?: AppRegistrationClient
   discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>; usageTracker?: UsageTracker | null
   startupUsageRefreshDelayMs?: number
+  identity?: CallerIdentity; attachmentDirectory?: string
   runtimeFilePath?: string | null; mcpBridgeTargetPath?: string | null; now?: () => number
 }
 
@@ -205,7 +207,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       dispatcher: testOverrides?.dispatcher ?? new OrcaWebhookDispatcher({ retryDelaysMs: [0] }) },
     store, secrets: orca.secrets, dispatcher, getSettings: () => settings,
     clientFactory: testOverrides?.clientFactory, discoverLocalOrcaBots: testOverrides?.discoverLocalOrcaBots,
-    usageTracker,
+    usageTracker, identity: testOverrides?.identity ?? orcaCallerIdentity(), attachmentDirectory: testOverrides?.attachmentDirectory,
     startupUsageRefreshDelayMs: testOverrides?.startupUsageRefreshDelayMs,
     getRegistrationSnapshot: () => ({ ...registrationState }),
     getSetupSnapshot: () => ({ ...pluginDirInfo, callbackUrl: callbackServer?.getCallbackUrl() ?? undefined }),
@@ -389,6 +391,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.commands.register('feishu-bots.status', () => {
       const s = manager.getSnapshot().stats
       return `${s.connectedBots}/${s.totalBots} bots online · ${s.inFlight} in-flight · ${s.completed} completed`
+    }),
+    orca.commands.register('feishu-bots.migrate-attachments', async () => {
+      const apply = (await orca.settings.get() as Record<string, unknown>).applyAttachmentMigration === true
+      const r = await manager.migrateAttachments(apply)
+      return `附件迁移${apply ? '' : '预演（未改动文件）'}：${apply ? '已迁移' : '可迁移'} ${r.owned}；原地保留：进行中 ${r.active}，归属不唯一 ${r.ambiguous}，无请求记录 ${r.unrecorded}，目标已存在 ${r.conflict}，失败 ${r.failed}。` +
+        (apply ? '' : '要实际迁移，请在插件设置中开启 applyAttachmentMigration 后重新运行。') +
+        '保留项的确认方法：在原机器人会话中对原请求重新调用 att，成功即归它；其余 7 天到期后自动清理。'
     }),
     orca.settings.onDidChange(async () => {
       const next = parseGlobalSettings((await orca.settings.get()) as Record<string, unknown>)

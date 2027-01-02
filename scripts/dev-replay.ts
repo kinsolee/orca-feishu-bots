@@ -5,7 +5,7 @@
  * through 11 critical end-to-end scenarios in < 2s without touching live Feishu servers.
  */
 import assert from 'node:assert/strict'
-import { MemorySecrets, MemoryStorage } from '../tests/helpers'
+import { MemorySecrets, MemoryStorage, TEST_IDENTITY } from '../tests/helpers'
 import { BotManager } from '../src/core/bot-manager'
 import { BridgeStore } from '../src/core/store'
 import type { BotDispatchPayload } from '../src/core/webhook'
@@ -61,6 +61,7 @@ const jsonMode = process.argv.includes('--json')
 const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string }> = []
 const clients = new Map<string, ReplayClient>()
 const manager = new BotManager({
+  identity: TEST_IDENTITY,
   store: new BridgeStore(new MemoryStorage()),
   secrets: new MemorySecrets(),
   dispatcher: { dispatch: async (p, opts) => { dispatched.push({ payload: p, webhookUrl: opts?.webhookUrl }); return { accepted: true, statusCode: 200 } } },
@@ -187,14 +188,14 @@ await runScenario('7. 长引用懒加载指针 + op="ctx" 拉取与跨请求隔�
   assert.ok(payload.text.includes(`feishu(op="ctx", id="${res.requestId}")`))
   assert.ok(!payload.text.includes('超长历史上下文说明'))
 
-  const fetched = await manager.handleBotContext({ requestId: res.requestId! })
+  const fetched = await manager.handleBotContext({ requestId: res.requestId!, session: 'Coder' })
   assert.equal(fetched.ok, true)
   assert.ok(fetched.context?.includes('超长历史上下文说明'))
   assert.ok(!fetched.context?.includes('<<< [Owner request]'))
 
-  const crossMiss = await manager.handleBotContext({ requestId: 'req_other_session' })
+  const crossMiss = await manager.handleBotContext({ requestId: 'req_other_session', session: 'Coder' })
   assert.equal(crossMiss.ok, false)
-  assert.equal(crossMiss.error, 'context_not_found')
+  assert.equal(crossMiss.error, 'request_unavailable')
   assert.equal((await manager.handleBotComplete({ requestId: res.requestId!, answer: '不影响发布' })).ok, true)
   assert.equal(manager.hasLazyContext(res.requestId!), false)
 })

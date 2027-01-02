@@ -292,7 +292,7 @@ function resolveTargetSessionId(odb: ReadOnlyDb, raw: unknown): string | null {
   return null
 }
 
-function isRemoteHostScope(raw: unknown): boolean {
+export function isRemoteHostScope(raw: unknown): boolean {
   if (typeof raw !== 'string' || !raw.trim()) return false
   const trimmed = raw.trim()
   if (trimmed === 'local') return false
@@ -313,7 +313,7 @@ function isRemoteHostScope(raw: unknown): boolean {
   return trimmed.toLowerCase() !== 'local'
 }
 
-async function openReadOnlySqlite(dbPath: string): Promise<ReadOnlyDb | null> {
+export async function openReadOnlySqlite(dbPath: string): Promise<ReadOnlyDb | null> {
   try {
     const info = await stat(dbPath)
     if (!info.isFile()) return null
