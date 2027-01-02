@@ -52,6 +52,11 @@
         "id": "feishu-bots.status",
         "title": "Feishu Bots: Show Status",
         "when": "global"
+      },
+      {
+        "id": "feishu-bots.old-attachments",
+        "title": "Feishu Bots: Count Old Attachments",
+        "when": "global"
       }
     ],
     "settings": [

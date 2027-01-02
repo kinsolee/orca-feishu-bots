@@ -129,7 +129,7 @@ export function SetupAndTechSection(props: {
         </Row>
         <CodeView label="1. 挂载 MCP 回传工具（stdio 代理）" language="bash" code={buildMcpToolCommand(setup.mcpBridgePath, bot.targetBot)} wrap />
         <Text size="xs" muted>
-          固定入口 ~/.orca-feishu-bots/mcp-bridge.ts；亦支持直连 Streamable HTTP {buildStreamableHttpMcpEndpoint(setup.callbackUrl)}。
+          固定入口 ~/.orca-feishu-bots/mcp-bridge.ts；亦支持直连 Streamable HTTP {buildStreamableHttpMcpEndpoint(setup.callbackUrl)}（直连无法核对调用会话，不能使用 att / ctx）。
         </Text>
         <CodeView label="2. 创建 Webhook Automation" language="bash" code={buildAutomationCommand(bot.targetBot, bot.sessionMode)} wrap />
         <KeyValue label="技术标识" items={techItems} />

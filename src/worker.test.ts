@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
@@ -67,6 +67,29 @@ afterEach(async () => {
 })
 
 describe('worker activation, RPCs, commands, and registration', () => {
+  test('old attachment command reports counts only, writes nothing and creates no key', async () => {
+    const attachmentDirectory = await realpath(await mkdtemp(join(tmpdir(), 'feishu-old-command-')))
+    const host = () => mockHost({ capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'], settings: { callbackPort: 0, autoConnect: false } })
+    const names = ['req_00000000-0000-4000-8000-000000000001', 'req_00000000-0000-4000-8000-000000000002']
+    try {
+      for (const name of names) await mkdir(join(attachmentDirectory, name))
+      await writeFile(join(attachmentDirectory, names[1], 'private.txt'), 'x')
+      await utimes(join(attachmentDirectory, names[1]), 1, 1)
+      workerModule.setWorkerTestOverrides({ runtimeFilePath: null, attachmentDirectory })
+      worker = await mountWorker(workerModule, { host: host() })
+      let text = ''
+      for (let i = 0; i < 100 && !text.includes('2 个'); i++) {
+        await new Promise((done) => setTimeout(done, 10))
+        text = String(await worker.command('feishu-bots.old-attachments'))
+      }
+      assert.ok(text.includes('目录 2 个，最早 0 天、最晚 7 天后到期'), text)
+      assert.ok(!names.some((name) => text.includes(name)) && !text.includes('private') && !text.includes(attachmentDirectory))
+      await chmod(attachmentDirectory, 0o700)
+      assert.deepEqual((await readdir(attachmentDirectory)).sort(), names)
+      assert.equal(await readFile(join(attachmentDirectory, names[1], 'private.txt'), 'utf8'), 'x')
+    } finally { await chmod(attachmentDirectory, 0o700); await rm(attachmentDirectory, { recursive: true, force: true }) }
+  })
+
   test('manages multi-bot CRUD, pairing, commands, and statusBar with zero host refusals', async () => {
     workerModule.setWorkerTestOverrides({
       runtimeFilePath: null,

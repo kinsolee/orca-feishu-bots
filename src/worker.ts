@@ -2,6 +2,7 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { defaultRuntimeDescriptorPath, LocalCallbackServer } from './bridge/callback-server'
 import { BotManager, type FeishuClientFactory } from './core/bot-manager'
+import { orcaCallerIdentity, type CallerIdentity } from './core/caller-identity'
 import { PanelDraftStore } from './core/draft-store'
 import { findBotHomeWorkspace } from './core/orca-bots'
 import {
@@ -35,6 +36,7 @@ export interface WorkerTestOverrides {
   clientFactory?: FeishuClientFactory; dispatcher?: BotDispatcher; registrationClient?: AppRegistrationClient
   discoverLocalOrcaBots?: () => Promise<LocalOrcaBot[]>; usageTracker?: UsageTracker | null
   startupUsageRefreshDelayMs?: number
+  identity?: CallerIdentity; attachmentDirectory?: string
   runtimeFilePath?: string | null; mcpBridgeTargetPath?: string | null; now?: () => number
 }
 
@@ -205,7 +207,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       dispatcher: testOverrides?.dispatcher ?? new OrcaWebhookDispatcher({ retryDelaysMs: [0] }) },
     store, secrets: orca.secrets, dispatcher, getSettings: () => settings,
     clientFactory: testOverrides?.clientFactory, discoverLocalOrcaBots: testOverrides?.discoverLocalOrcaBots,
-    usageTracker,
+    usageTracker, identity: testOverrides?.identity ?? orcaCallerIdentity({ log }), attachmentDirectory: testOverrides?.attachmentDirectory,
     startupUsageRefreshDelayMs: testOverrides?.startupUsageRefreshDelayMs,
     getRegistrationSnapshot: () => ({ ...registrationState }),
     getSetupSnapshot: () => ({ ...pluginDirInfo, callbackUrl: callbackServer?.getCallbackUrl() ?? undefined }),
@@ -389,6 +391,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.commands.register('feishu-bots.status', () => {
       const s = manager.getSnapshot().stats
       return `${s.connectedBots}/${s.totalBots} bots online · ${s.inFlight} in-flight · ${s.completed} completed`
+    }),
+    orca.commands.register('feishu-bots.old-attachments', () => {
+      const old = manager.oldAttachments()
+      if (!old) return '旧附件尚未统计，请稍后再试。'
+      const days = old.expiresAt.map((at) => Math.max(0, Math.ceil((at - old.scannedAt) / 86_400_000)))
+      return `归属不明的旧附件目录 ${days.length} 个` + (days.length ? `，最早 ${Math.min(...days)} 天、最晚 ${Math.max(...days)} 天后到期（0 天表示已到期但仍保留）。` : '。')
     }),
     orca.settings.onDidChange(async () => {
       const next = parseGlobalSettings((await orca.settings.get()) as Record<string, unknown>)

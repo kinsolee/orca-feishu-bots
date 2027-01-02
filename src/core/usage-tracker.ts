@@ -313,7 +313,7 @@ function isRemoteHostScope(raw: unknown): boolean {
   return trimmed.toLowerCase() !== 'local'
 }
 
-async function openReadOnlySqlite(dbPath: string): Promise<ReadOnlyDb | null> {
+export async function openReadOnlySqlite(dbPath: string, busyMs = 1000): Promise<ReadOnlyDb | null> {
   try {
     const info = await stat(dbPath)
     if (!info.isFile()) return null
@@ -327,7 +327,7 @@ async function openReadOnlySqlite(dbPath: string): Promise<ReadOnlyDb | null> {
     try {
       const mod = await import('bun:sqlite')
       const db = new mod.Database(dbPath, { readonly: true, create: false })
-      try { db.exec('PRAGMA busy_timeout = 1000') } catch { /* ignore */ }
+      try { db.exec(`PRAGMA busy_timeout = ${busyMs}`) } catch { /* ignore */ }
       return {
         all: (sql, ...params) => db.query(sql).all(...params),
         get: (sql, ...params) => db.query(sql).get(...params),
@@ -340,7 +340,7 @@ async function openReadOnlySqlite(dbPath: string): Promise<ReadOnlyDb | null> {
 
   try {
     const mod = await import('node:sqlite')
-    const db = new mod.DatabaseSync(dbPath, { readOnly: true, timeout: 1000 })
+    const db = new mod.DatabaseSync(dbPath, { readOnly: true, timeout: busyMs })
     return {
       all: (sql, ...params) => db.prepare(sql).all(...params),
       get: (sql, ...params) => db.prepare(sql).get(...params),

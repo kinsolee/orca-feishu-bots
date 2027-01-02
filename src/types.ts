@@ -374,6 +374,8 @@ export interface BridgeRequestRecord {
   rawText: string
   promptText: string
   targetBot: string
+  /** Stable Orca Bot id of the executing bot. null: not established; absent: stored by an older version; pending: some config was unreadable. None of these grants `att` / `ctx`. */
+  targetBotId?: string | null | import('./core/caller-identity').PendingBotId
   status: RequestStatus
   outcome?: RequestOutcome
   progressMessageId?: string

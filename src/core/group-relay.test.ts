@@ -1,5 +1,5 @@
 import { assert, describe, test } from 'orca/testing'
-import { MemorySecrets, MemoryStorage } from '../../tests/helpers'
+import { MemorySecrets, MemoryStorage, TEST_IDENTITY } from '../../tests/helpers'
 import type { FeishuClient, FeishuIncomingMessage, FeishuMessageHandler, FeishuStatusHandler } from '../feishu/types'
 import {
   DEFAULT_GLOBAL_SETTINGS,
@@ -101,7 +101,7 @@ async function createRelayFixture(opts: {
   const liveSettings: GlobalSettings = { ...DEFAULT_GLOBAL_SETTINGS, ...opts.settings }
 
   const manager = new BotManager({
-    store,
+    identity: TEST_IDENTITY, store,
     secrets,
     getSettings: () => liveSettings,
     now: () => now,
@@ -373,14 +373,20 @@ describe('Group multi-bot controlled relay (internal handoff)', () => {
       assert.ok(!text.includes('结尾标记'))
       assert.ok(text.includes(`feishu(op="ctx", id="${res.requestId}")`))
       assert.ok(Array.from(text).length < 1600, `relay prompt too long: ${Array.from(text).length}`)
-      const ctx = await fx.manager.handleBotContext({ requestId: res.requestId! })
+      const ctx = await fx.manager.handleBotContext({ requestId: res.requestId!, session: 'ReviewBot' })
       assert.equal(ctx.ok, true)
       assert.equal((ctx as { context?: string }).context, longAnswer)
+      assert.equal((await fx.manager.handleBotContext({ requestId: res.requestId!, session: 'CoderBot' })).context, longAnswer)
+      assert.equal((await fx.manager.handleBotContext({ requestId: res.requestId!, session: 'ArchitectBot' })).error, 'request_unavailable')
+      // The handoff shares the reply, not the source request's attachments; the next bot's own request stays its own.
+      assert.equal((await fx.manager.handleBotAttachments({ requestId: res.requestId!, session: 'ReviewBot' })).error, 'request_unavailable')
+      assert.equal((await fx.manager.handleBotContext({ requestId: done.relay!.request_id!, session: 'ReviewBot' })).error, 'context_not_found')
+      assert.equal((await fx.manager.handleBotContext({ requestId: done.relay!.request_id!, session: 'CoderBot' })).error, 'request_unavailable')
 
       // Short replies stay fully inline; non-relay completed requests never leak via op="ctx".
       const res2 = await fx.manager.handleIncomingMessage(fx.coder.id, makeGroupMsg({ messageId: 'om_short_prev' }))
       await fx.manager.handleBotComplete({ requestId: res2.requestId!, answer: '短回复' })
-      assert.equal((await fx.manager.handleBotContext({ requestId: res2.requestId! })).ok, false)
+      assert.equal((await fx.manager.handleBotContext({ requestId: res2.requestId!, session: 'CoderBot' })).ok, false)
     } finally {
       await fx.manager.dispose()
     }
@@ -398,7 +404,7 @@ describe('Group multi-bot controlled relay (internal handoff)', () => {
         // The plugin's own pointer is added after member-text cleaning, so it must survive verbatim.
         assert.ok(fx.dispatches[1].payload.text.includes(`[RefContext: previous reply ~`))
         assert.ok(fx.dispatches[1].payload.text.includes(`feishu(op="ctx", id="${res.requestId}")`))
-        const context = (await fx.manager.handleBotContext({ requestId: res.requestId! })).context ?? ''
+        const context = (await fx.manager.handleBotContext({ requestId: res.requestId!, session: 'ReviewBot' })).context ?? ''
         assert.ok(context.startsWith('开头') && context.endsWith('结尾标记'))
         assert.ok(!context.includes('<<<'))
         assert.ok(!context.includes('[Owner request]'))
@@ -425,7 +431,7 @@ describe('Group multi-bot controlled relay (internal handoff)', () => {
       fx.store.updateRequest = update
       assert.equal(done.relay?.ok, true)
       assert.equal(fx.store.getRequest(res.requestId!)?.relayToRequestId, undefined)
-      const read = async () => (await fx.manager.handleBotContext({ requestId: res.requestId! })).context ?? ''
+      const read = async () => (await fx.manager.handleBotContext({ requestId: res.requestId!, session: 'ReviewBot' })).context ?? ''
       const first = await read()
       assert.ok(first.endsWith('结尾标记'))
       assert.ok(!first.includes('verified by Feishu open_id'))

@@ -2,7 +2,8 @@
 // Bot progress/complete/fail/notify callbacks, timeout sweeping, and reconnect delivery flush.
 import { randomUUID } from 'node:crypto'
 import { ATTACHMENT_DOWNLOAD_TIMEOUT_MS, ATTACHMENT_RETENTION_MS, attachmentManifest, asksAboutAttachments, collectAttachments } from '../feishu/attachments'
-import { cleanupAttachments, downloadAttachments } from './attachment-files'
+import { botDirectory, cleanupAttachments, downloadAttachments } from './attachment-files'
+import type { CallerIdentity } from './caller-identity'
 import { MemberNoticeThrottle, MemberRateLimiter, memberPayload, neutralizeMemberText, rosterLabels, safeMemberLabel, senderHeader, resolveMemberIdentity } from './member-access'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { activeRef } from './active-scope'
@@ -101,9 +102,18 @@ export interface RequestEngineEnv {
   decisionCards?: () => Pick<NeedsYou, 'verifyRegistration' | 'registered'> | undefined
   checkDecision?: (id: string, ref: DecisionRef) => Promise<boolean>
   attachmentDirectory?: string
+  /** Random per-installation key behind the opaque attachment directory names. */
+  attachmentKey: () => Promise<string>
+  identity: CallerIdentity
 }
 type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
 type LocalCommandDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'local_command' }>
+
+// Decided before any request lookup, so it reveals nothing about the request.
+const callerUnverified = (): CallbackOutcome => ({ ok: false, code: 'forbidden', error: 'caller_unverified',
+  message: '无法确认调用方机器人。请在机器人自己的会话中通过 feishu 工具调用；插件刚升级时请新开会话后重试；有机器人配置暂时读不到时所有机器人都会被拒绝，恢复后重试即可。' })
+// Identical for missing, notify, foreign and ownerless requests.
+const requestUnavailable = (): CallbackOutcome => ({ ok: false, code: 'not_found', error: 'request_unavailable', message: '请求不可用。如是升级前的旧请求，或创建时未能确认归属，请让用户重新发送附件或引用内容' })
 
 const FOLLOWUP_TTL = 5000
 const MAX_FOLLOWUPS = 64
@@ -128,6 +138,8 @@ export class RequestEngine {
   private readonly withFollowupLock = createKeyedSerialQueue()
   private readonly withAttachmentLock = createKeyedSerialQueue()
   private readonly withAttachmentThreadLock = createKeyedSerialQueue()
+  /** From the last cleanup scan: when each old-layout directory (owner unknown) expires. */
+  oldAttachments?: { scannedAt: number; expiresAt: number[] }
   private attachmentCleanupTimer?: ReturnType<typeof setInterval>
   private readonly preparingRequestIds = new Set<string>()
   private readonly lateDeliveries = new Set<string>()
@@ -234,7 +246,7 @@ export class RequestEngine {
   async reconcileTimers(): Promise<void> {
     await this.reliable.recover()
     if (!this.attachmentCleanupTimer && !this.disposed) {
-      const cleanup = () => this.trackBackground(cleanupAttachments(this.env.attachmentDirectory, this.env.now()).catch(() => this.env.log('附件临时目录清理失败')))
+      const cleanup = () => this.trackBackground(this.cleanupAttachments())
       cleanup()
       this.attachmentCleanupTimer = setInterval(cleanup, 24 * 60 * 60 * 1000)
       unrefTimer(this.attachmentCleanupTimer)
@@ -246,6 +258,22 @@ export class RequestEngine {
       if (req.deadlineAt <= now) await this.handleTimeout(req.requestId)
       else this.scheduleTimeout(req.requestId, req.deadlineAt - now)
     }
+  }
+
+  /** Any read failure keeps the files: without the history nobody can tell whether a request still needs them. */
+  private async cleanupAttachments(): Promise<void> {
+    const scannedAt = this.env.now()
+    try {
+      const expiresAt = await cleanupAttachments(this.env.attachmentDirectory, scannedAt, (requestId, expire) =>
+        this.withAttachmentLock(requestId, async () => {
+          await this.env.store.load()
+          await this.reliable.ledger.load()
+          const record = this.env.store.peekRequest(requestId)
+          const settled = !record || (record.outcome && record.status === 'posted' && !record.deliveryBlocked && (record.outcome !== 'timeout' || record.deliveredLate))
+          if (settled && !this.reliable.ledger.owns(requestId)) await expire(record?.attachments)
+        }).catch(() => this.env.log('一项附件临时目录清理失败，已保留')))
+      this.oldAttachments = { scannedAt, expiresAt }
+    } catch { this.env.log('附件临时目录清理失败') }
   }
 
   dispose(): void {
@@ -382,6 +410,10 @@ export class RequestEngine {
 
       if (session && (decision.action === 'dispatch' || decision.action === 'local_command')) decision.replyInThreadPreferred = true
       const accepted = decision.action === 'dispatch' ? this.buildRequestRecord(msg, decision, bot, ownerState, currentNow) : undefined
+      if (accepted) {
+        accepted.record.targetBotId = await this.env.identity.idOf(accepted.record.targetBot)
+        if (typeof accepted.record.targetBotId === 'object') this.env.log(accepted.record.targetBotId ? '有机器人配置暂时读不到，本请求的归属待确认' : '未能唯一确认目标机器人（名称对不上、重名或机器人目录读取失败），本请求将无法使用 att / ctx')
+      }
       if (accepted && session) {
         accepted.record.topicSession = session
         if (!msg.threadId) accepted.record.rootId = msg.messageId
@@ -668,10 +700,13 @@ export class RequestEngine {
     if (await this.withRequestLock(requestId, async () => this.isSettled(requestId))) return { handled: true, reason: 'already_settled', requestId }
 
     const fastUrl = bot.fastWebhookUrl?.trim() ?? ''
-    const useFastRoute = Boolean(
+    const fastEligible = Boolean(
       !(msg.chatType === 'group' && bot.groupWebhookUrl?.trim()) &&
-      !record.topicSession && fastUrl && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && !hasAttachments && isLightweightTextMessage(msg, decision.promptText)))
+      // The fast Webhook may belong to another Orca Bot, which could fetch neither attachments nor a long quote.
+      !record.topicSession && fastUrl && !hasAttachments && !this.lazyContexts.has(requestId) && !decision.routeExplicit && (msg.messageType === 'merge_forward' || (conversationIdle && isLightweightTextMessage(msg, decision.promptText)))
     )
+    // Nobody knows which bot runs the fast route, so the request must stop counting as the main bot's. If that cannot be saved, the main bot runs it.
+    const useFastRoute = fastEligible && await this.env.store.updateRequest(requestId, (cur) => ({ ...cur, targetBotId: null }), { flush: true }).then(Boolean, () => false)
     const latest = this.env.store.getRequest(requestId) ?? record
     const registration = latest.decisionSince && !useFastRoute ? await this.reliable.topicDecisions.instruction(latest) : ''
     if (this.isSettled(requestId)) return { handled: true, reason: 'already_settled', requestId }
@@ -886,6 +921,7 @@ export class RequestEngine {
         rawText: handoffSummary,
         promptText: handoffSummary,
         targetBot: targetRouteName,
+        targetBotId: await this.env.identity.idOf(targetRouteName),
         status: 'received',
         progressHistory: [],
         rootRequestId,
@@ -1167,12 +1203,39 @@ export class RequestEngine {
     return neutralizeRelayText(strict ? neutralizeMemberText(source.finalAnswer) : source.finalAnswer)
   }
 
-  async handleBotContext(input: { requestId: string }): Promise<CallbackOutcome> {
+  /** The bot id of a record, settling a pending one for good as soon as the evidence allows it. */
+  private async executorOf(record: Readonly<BridgeRequestRecord>): Promise<string | null> {
+    const pending = record.targetBotId
+    if (!pending || typeof pending === 'string') return pending ?? null
+    const id = await this.env.identity.settle(pending)
+    if (!id) return null
+    const saved = await this.env.store.updateRequest(record.requestId, (cur) => cur.targetBotId && typeof cur.targetBotId === 'object' ? { ...cur, targetBotId: id } : cur)
+    return saved?.targetBotId === id ? id : null
+  }
+
+  /** The record if the caller's bot executes it, or (`peer`) was handed its answer through a relay. */
+  private async ownedRequest(input: { requestId: string; session: string | null }): Promise<{ denied: CallbackOutcome } | { record: Readonly<BridgeRequestRecord>; peer: boolean }> {
+    const caller = await this.env.identity.botOf(input.session)
+    if (!caller) return { denied: callerUnverified() }
     await this.env.store.load()
-    const req = this.env.store.peekRequest(input.requestId)
+    const record = this.env.store.peekRequest(input.requestId)
+    // Older records lack the id. Their name or prompt cannot prove who ran them, so nobody owns them.
+    if (!record || record.kind === 'notify' || record.targetBotId === undefined) return { denied: requestUnavailable() }
+    if (await this.executorOf(record) === caller) return { record, peer: false }
+    for (const r of this.env.store.peekAllRequests()) {
+      if ((r.relayParentRequestId === record.requestId || r.requestId === record.relayToRequestId) && await this.executorOf(r) === caller) return { record, peer: true }
+    }
+    return { denied: requestUnavailable() }
+  }
+
+  async handleBotContext(input: { requestId: string; session: string | null }): Promise<CallbackOutcome> {
+    const owned = await this.ownedRequest(input)
+    if ('denied' in owned) return owned.denied
+    const { record: req, peer } = owned
     // Relay sources persist their full reply, which the next bot lazily fetches (see buildRelayHandoffPrompt).
-    let context = this.lazyContexts.get(input.requestId) ?? (req ? this.relayAnswerContext(req) : undefined)
-    if (req?.topicSession && !req.outcome && req.kind !== 'notify') {
+    // That bot gets the reply only, never the source request's quotes or topic history.
+    let context = (peer ? undefined : this.lazyContexts.get(input.requestId)) ?? this.relayAnswerContext(req)
+    if (!peer && req.topicSession && !req.outcome) {
       await this.reliable.ledger.load()
       const auth = authorizeRecordDelivery(this.deliveryEnv(), req)
       if (!auth.ok || !this.reliable.ledger.sessionAuthorized(req, auth.bot)) return { ok: false, code: 'forbidden' }
@@ -1180,7 +1243,7 @@ export class RequestEngine {
       if (history === null) return { ok: false, code: 'unavailable', message: '话题历史暂时不可用，请重试 ctx' }
       if (history) context = [context, history].filter(Boolean).join('\n')
     }
-    if (!req || req.kind === 'notify' || !context) {
+    if (!context) {
       return { ok: false, code: 'not_found', error: 'context_not_found', message: `No lazy context found for request_id: ${input.requestId}` }
     }
     const auth = authorizeRecordDelivery(this.deliveryEnv(), req)
@@ -1197,18 +1260,21 @@ export class RequestEngine {
     }))
   }
 
-  async handleBotAttachments(input: { requestId: string }): Promise<CallbackOutcome> {
+  async handleBotAttachments(input: { requestId: string; session: string | null }): Promise<CallbackOutcome> {
     const signal = AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS)
-    await this.env.store.load()
+    const owned = await this.ownedRequest(input)
+    if ('denied' in owned) return owned.denied
+    if (owned.peer) return requestUnavailable()
     return this.withAttachmentLock(input.requestId, async () => {
       const record = this.env.store.getRequest(input.requestId)
-      if (!record || record.kind === 'notify') return { ok: false, code: 'not_found', message: '附件请求不存在' }
+      if (typeof record?.targetBotId !== 'string') return requestUnavailable()
       if (!this.authorizeAttachments(record)) return { ok: false, code: 'forbidden', message: '附件请求授权已失效或功能未启用' }
       if (record.createdAt <= this.env.now() - ATTACHMENT_RETENTION_MS || !record.attachments?.length) return { ok: false, code: 'not_found', message: '附件请求已过期或没有附件' }
       const client = this.env.getClient(record.botId)
       if (!client) return { ok: false, code: 'unavailable', message: '附件下载连接不可用' }
       try {
-        const result = await downloadAttachments({ requestId: record.requestId, refs: record.attachments, client, root: this.env.attachmentDirectory, signal, log: this.env.log,
+        const directory = botDirectory(await this.env.attachmentKey(), record.targetBotId)
+        const result = await downloadAttachments({ directory, requestId: record.requestId, refs: record.attachments, client, root: this.env.attachmentDirectory, signal, log: this.env.log,
           authorize: () => this.authorizeAttachments(record) && record.createdAt > this.env.now() - ATTACHMENT_RETENTION_MS })
         return { ok: result.attachments.length > 0, request_id: record.requestId, ...result,
           ...(result.attachments.length ? {} : { code: 'unavailable' as const, message: '附件均未下载成功，请查看 failed 中的逐项原因' }) }

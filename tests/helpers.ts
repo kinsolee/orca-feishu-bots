@@ -1,6 +1,11 @@
 import type { JsonValue } from 'orca/host'
 import type { SecretStore } from '../src/core/bot-manager'
+import type { CallerIdentity } from '../src/core/caller-identity'
 import type { KeyValueStorage } from '../src/core/store'
+
+const testBotId = async (name: string | null) => name && `id:${name.trim().toLowerCase()}`
+/** Treats the session id as the caller's bot name. Ids never equal names, so a comparison by name fails. */
+export const TEST_IDENTITY: CallerIdentity = { botOf: testBotId, idOf: testBotId, settle: async () => null }
 
 export function findUndefined(value: unknown, path = '$'): string | null {
   if (value === undefined) return path

@@ -1,11 +1,62 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { chmod, lstat, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { createHash, createHmac } from 'node:crypto'
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { ATTACHMENT_DOWNLOAD_TIMEOUT_MS, ATTACHMENT_RETENTION_MS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, sanitizeAttachmentName, type AttachmentRef, type DownloadedAttachment, type FailedAttachment } from '../feishu/attachments'
 import type { FeishuClient } from '../feishu/types'
+import { createKeyedSerialQueue } from './utils'
 
-export const attachmentRoot = (): string => join(homedir(), '.orca-feishu-bots', 'attachments')
+// Headless checks and tests must never touch the live directory.
+export const attachmentRoot = (): string => process.env.ORCA_FEISHU_BOTS_RUNTIME === 'none'
+  ? join(tmpdir(), `orca-feishu-bots-headless-${process.pid}`, 'attachments')
+  : join(homedir(), '.orca-feishu-bots', 'attachments')
+
+// Write + traverse, no read: the plugin can create entries and full paths open, but `ls` and globs on the root fail.
+const ROOT_MODE = 0o300
+const OWN_REQUEST_DIRECTORY = /^req_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+const BOT_DIRECTORY = /^bot_[0-9a-f]{32}$/
+const withRootLock = createKeyedSerialQueue()
+const hasCode = (error: unknown, ...codes: string[]): boolean => codes.includes((error as { code?: string }).code ?? '')
+
+/** Opaque per-bot directory name; not derivable from the stable bot id without the locally stored key. */
+export const botDirectory = (key: string, botId: string): string =>
+  `bot_${createHmac('sha256', key).update(botId).digest('hex').slice(0, 32)}`
+
+/** The display name of an attachment and the only two file names its download ever creates. */
+function cacheNames(ref: AttachmentRef): { name: string; file: string; temporary: string } {
+  const name = ref.type === 'audio' ? `${sanitizeAttachmentName(ref.name || 'audio').replace(/\.[^.]*$/, '')}.opus` : sanitizeAttachmentName(ref.name || `${ref.type}.${ref.type === 'image' ? 'jpg' : ref.type === 'media' ? 'mp4' : 'bin'}`)
+  const identity = createHash('sha256').update(JSON.stringify([ref.messageId, ref.key, ref.resourceType, ref.type])).digest('hex')
+  return { name, file: `${identity}-${name}`, temporary: `${identity}.part` }
+}
+const fileNames = (refs: AttachmentRef[]): string[] => refs.map(cacheNames).flatMap(({ file, temporary }) => [file, temporary])
+/** Lists the names registered for a request next to its directory, because the request record may be gone before the files expire. */
+const registerOf = (directory: string): string => `${directory}.json`
+
+const isRealDirectory = async (path: string): Promise<boolean> => {
+  try { return (await lstat(path)).isDirectory() } catch (error) { if (hasCode(error, 'ENOENT', 'ENOTDIR')) return false; throw error }
+}
+
+// Resolve the parent only: some runtimes cannot realpath a directory that lacks read permission.
+const isRealRoot = async (root: string): Promise<boolean> =>
+  await isRealDirectory(root) && await realpath(dirname(resolve(root))) === dirname(resolve(root))
+
+/** Closes the root. Without `create`, only an existing one, such as a root left listable by a crash or an older version. */
+export async function sealRoot(root = attachmentRoot(), create = false): Promise<void> {
+  if (create) await mkdir(root, { recursive: true, mode: 0o700 })
+  if (await isRealRoot(root)) await withRootLock(root, () => chmod(root, ROOT_MODE))
+  else if (create) throw new Error('附件目录必须是本机真实目录')
+}
+
+/** Lists the root inside a brief, serialized permission window. */
+async function listRoot(root: string): Promise<string[]> {
+  if (!await isRealRoot(root)) return []
+  return withRootLock(root, async () => {
+    try {
+      await chmod(root, 0o700)
+      return (await readdir(root, { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+    } finally { await chmod(root, ROOT_MODE) }
+  })
+}
 
 async function privateDirectory(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 })
@@ -14,27 +65,48 @@ async function privateDirectory(path: string): Promise<void> {
   await chmod(path, 0o700)
 }
 
-export async function cleanupAttachments(root = attachmentRoot(), now = Date.now()): Promise<void> {
-  try {
-    const info = await lstat(root)
-    if (!info.isDirectory() || info.isSymbolicLink() || await realpath(root) !== resolve(root)) return
-  } catch (error) { if ((error as { code?: string }).code === 'ENOENT') return; throw error }
-  for (const entry of await readdir(root, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.isSymbolicLink() || !/^req_[A-Za-z0-9_-]+$/.test(entry.name)) continue
-    const path = join(root, entry.name), info = await lstat(path)
-    if (info.isDirectory() && !info.isSymbolicLink() && info.mtimeMs <= now - ATTACHMENT_RETENTION_MS) await rm(path, { recursive: true, force: true })
+/** Removes one expired request directory. Anything in it that was not registered for this request keeps the whole directory. */
+async function expireDirectory(path: string, now: number, refs: AttachmentRef[], register?: string): Promise<void> {
+  if (!await isRealDirectory(path) || (await lstat(path)).mtimeMs > now - ATTACHMENT_RETENTION_MS) return
+  const entries = await readdir(path, { withFileTypes: true })
+  const listed: unknown = register && await readFile(register, 'utf8').then(JSON.parse).catch(() => null)
+  const registered = new Set<unknown>([...fileNames(refs), ...(Array.isArray(listed) ? listed : [])])
+  if (!entries.every((entry) => entry.isFile() && registered.has(entry.name))) return
+  for (const entry of entries) await rm(join(path, entry.name), { force: true })
+  await rmdir(path)
+  if (register) await rm(register, { force: true })
+}
+
+/**
+ * `guard` must call `expire` only while it holds the request's attachment lock, and only if the request cannot need its files.
+ * It passes the attachments of the request record, if there still is one.
+ * Returns when each directory left in the old layout (directly below the root, owner unknown) expires.
+ */
+export async function cleanupAttachments(root = attachmentRoot(), now: number, guard: (requestId: string, expire: (refs?: AttachmentRef[]) => Promise<void>) => Promise<void>): Promise<number[]> {
+  const oldLayout: number[] = []
+  for (const name of await listRoot(root)) {
+    const path = join(root, name)
+    if (BOT_DIRECTORY.test(name)) {
+      for (const child of await readdir(path)) if (OWN_REQUEST_DIRECTORY.test(child)) await guard(child, (refs = []) => expireDirectory(join(path, child), now, refs, registerOf(join(path, child))))
+    } else if (OWN_REQUEST_DIRECTORY.test(name)) {
+      await guard(name, (refs = []) => expireDirectory(path, now, refs))
+      if (await isRealDirectory(path)) oldLayout.push((await lstat(path)).mtimeMs + ATTACHMENT_RETENTION_MS)
+    }
   }
+  return oldLayout
 }
 
 const ATTACHMENT_DOWNLOAD_CONCURRENCY = 4
 
 export async function downloadAttachments(input: {
-  requestId: string; refs: AttachmentRef[]; client: FeishuClient; root?: string; authorize?: () => boolean; signal?: AbortSignal; log?: (message: string) => void
+  /** Opaque per-bot directory name from `botDirectory`. */
+  directory: string; requestId: string; refs: AttachmentRef[]; client: FeishuClient; root?: string; authorize?: () => boolean; signal?: AbortSignal; log?: (message: string) => void
 }): Promise<{ attachments: DownloadedAttachment[]; failed: FailedAttachment[] }> {
+  if (!BOT_DIRECTORY.test(input.directory)) throw new Error('无效的附件目录标识')
   if (!/^req_[A-Za-z0-9_-]{1,150}$/.test(input.requestId)) throw new Error('无效的附件请求标识')
   if (input.refs.length > MAX_ATTACHMENTS) throw new Error('每个请求最多 20 个附件')
   if (!input.client.downloadAttachment) throw new Error('附件下载不可用')
-  const root = input.root ?? attachmentRoot(), directory = join(root, input.requestId)
+  const root = input.root ?? attachmentRoot(), directory = join(root, input.directory, input.requestId)
   const outerSignal = input.signal ?? AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS)
   const batchAbort = new AbortController()
   const signal = AbortSignal.any([outerSignal, batchAbort.signal])
@@ -42,8 +114,10 @@ export async function downloadAttachments(input: {
     if (input.authorize && !input.authorize()) throw new Error('附件请求授权已失效')
   }
   ensureAuthorized()
-  await privateDirectory(root)
+  await sealRoot(root, true)
+  await privateDirectory(join(root, input.directory))
   await privateDirectory(directory)
+  await writeFile(registerOf(directory), JSON.stringify(fileNames(input.refs)), { mode: 0o600 })
   const paths: string[] = []
   type SlotResult = { attachment?: DownloadedAttachment; failed?: FailedAttachment }
   const slots = new Array<SlotResult | undefined>(input.refs.length)
@@ -67,10 +141,7 @@ export async function downloadAttachments(input: {
         }
         return
       }
-      const name = ref.type === 'audio' ? `${sanitizeAttachmentName(ref.name || 'audio').replace(/\.[^.]*$/, '')}.opus` : sanitizeAttachmentName(ref.name || `${ref.type}.${ref.type === 'image' ? 'jpg' : ref.type === 'media' ? 'mp4' : 'bin'}`)
-      const identity = createHash('sha256').update(JSON.stringify([ref.messageId, ref.key, ref.resourceType, ref.type])).digest('hex')
-      const path = join(directory, `${identity}-${name}`)
-      const temporary = join(directory, `${randomUUID()}.part`)
+      const names = cacheNames(ref), { name } = names, path = join(directory, names.file), temporary = join(directory, names.temporary)
       try {
         if (ref.size !== undefined && ref.size > MAX_ATTACHMENT_BYTES) throw new Error('附件超过 100MB 上限')
         try {
@@ -88,6 +159,7 @@ export async function downloadAttachments(input: {
         if (!bytes.byteLength) throw new Error('附件下载无内容')
         ensureAuthorized()
         signal.throwIfAborted()
+        await rm(temporary, { force: true }) // Left by a crash.
         await writeFile(temporary, bytes, { mode: 0o600, flag: 'wx' })
         ensureAuthorized()
         signal.throwIfAborted()

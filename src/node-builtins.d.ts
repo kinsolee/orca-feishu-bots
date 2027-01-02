@@ -6,6 +6,7 @@ declare const process: {
   readonly platform?: string
   readonly argv: string[]
   readonly env: Record<string, string | undefined>
+  readonly versions?: Record<string, string | undefined>
   readonly stdin: unknown
   readonly stdout: { write(chunk: string): boolean }
   readonly stderr: { write(chunk: string): boolean }
@@ -30,6 +31,7 @@ declare module 'node:crypto' {
     digest(encoding: 'hex' | 'base64'): string
   }
   export function createHash(algorithm: 'sha256' | 'sha1'): Hash
+  export function createHmac(algorithm: 'sha256', key: string): Hash
   export function randomBytes(size: number): Uint8Array & { toString(encoding: 'hex' | 'base64'): string }
   export function randomInt(min: number, max: number): number
   export function randomUUID(): string
@@ -98,6 +100,7 @@ declare module 'node:fs/promises' {
     isSymbolicLink(): boolean
     isDirectory(): boolean
     isFile(): boolean
+    readonly ino: number
     readonly size: number
     readonly mtimeMs: number
   }
@@ -119,6 +122,7 @@ declare module 'node:fs/promises' {
   export function symlink(target: string, path: string): Promise<void>
   export function access(path: string): Promise<void>
   export function mkdtemp(prefix: string): Promise<string>
+  export function rmdir(path: string): Promise<void>
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
   export function utimes(path: string, atime: Date | number, mtime: Date | number): Promise<void>
 }

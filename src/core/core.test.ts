@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
-import { MemorySecrets, MemoryStorage } from '../../tests/helpers'
+import { MemorySecrets, MemoryStorage, TEST_IDENTITY } from '../../tests/helpers'
 import type {
   FeishuBotInfo,
   FeishuClient,
@@ -13,6 +14,8 @@ import type {
   FeishuStatusHandler
 } from '../feishu/types'
 import { DEFAULT_GLOBAL_SETTINGS, secretKeyForBot, type BotConnectionSnapshot } from '../types'
+import { orcaFixture } from '../../tests/orca-fixture'
+import { UNKNOWN_CALLERS } from './caller-identity'
 import { BotManager, type SecretStore } from './bot-manager'
 import { PAIRING_MAX_ATTEMPTS, PAIRING_TTL_MS } from './guard'
 import { makeTokenCounts, PRICING_TABLE_VERSION } from './pricing'
@@ -164,7 +167,7 @@ function makeMsg(overrides: Partial<FeishuIncomingMessage> = {}): FeishuIncoming
   }
 }
 
-async function setupOutbound(attachmentDirectory?: string) {
+async function setupOutbound(attachmentDirectory?: string, identity = TEST_IDENTITY) {
   let clock = 1_000_000
   const storage = new MemoryStorage()
   const secrets = new MemorySecrets()
@@ -177,12 +180,12 @@ async function setupOutbound(attachmentDirectory?: string) {
     store, secrets,
     dispatcher: { dispatch: async (payload, options) => { payloads.push(payload); urls.push(options?.webhookUrl); return { accepted: true, statusCode: 200 } } },
     getSettings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, requestTimeoutSec: 30 }),
-    clientFactory: () => client, now: () => clock, attachmentDirectory, log: (line) => logs.push(line)
+    clientFactory: () => client, now: () => clock, attachmentDirectory, identity, log: (line) => logs.push(line)
   })
   const bot = await manager.createBot({ name: 'Outbound', appId: 'cli_out', appSecret: 'sec_out', targetBot: 'Bot', webhookUrl: 'https://hooks.local/out', allowedChatIds: 'oc_group' })
   const { code } = await manager.createPairingCode(bot.id)
   await manager.handleIncomingMessage(bot.id, makeMsg({ text: `/pair ${code}` }))
-  return { manager, store, storage, secrets, client, bot, payloads, urls, logs, advance: () => { clock += 31_000 } }
+  return { manager, store, storage, secrets, client, bot, payloads, urls, logs, advance: (ms = 31_000) => { clock += ms } }
 }
 
 describe('Attachment request integration', () => {
@@ -243,25 +246,400 @@ describe('Attachment request integration', () => {
       const disabled = await manager.handleIncomingMessage(bot.id, ownerMessage())
       assert.equal(client.attachmentQueries.length, 0)
       assert.equal(client.attachmentDownloads, 0)
-      assert.equal((await manager.handleBotAttachments({ requestId: disabled.requestId! })).code, 'forbidden')
+      assert.equal((await manager.handleBotAttachments({ requestId: disabled.requestId!, session: 'Bot' })).code, 'forbidden')
       await manager.updateBot({ botId: bot.id, enableAttachments: true })
       const enabled = await manager.handleIncomingMessage(bot.id, ownerMessage())
       assert.equal(client.attachmentDownloads, 0)
       assert.equal(store.getRequest(enabled.requestId!)?.attachments?.length, 1)
       assert.ok(payloads.at(-1)!.text.includes(`feishu(op="att", id="${enabled.requestId}")`))
       assert.ok(payloads.at(-1)!.text.includes('合同.pdf'))
-      const downloaded = await manager.handleBotAttachments({ requestId: enabled.requestId! })
+      const downloaded = await manager.handleBotAttachments({ requestId: enabled.requestId!, session: 'Bot' })
       assert.equal(downloaded.ok, true)
       assert.equal(client.attachmentDownloads, 1)
-      assert.ok(downloaded.attachments![0].path.startsWith(join(root, enabled.requestId!) + '/'))
+      assert.match(downloaded.attachments![0].path.slice(root.length), new RegExp(`^/bot_[0-9a-f]{32}/${enabled.requestId}/`))
       assert.deepEqual(Array.from(await readFile(downloaded.attachments![0].path)), [79, 103, 103, 83])
-      const repeated = await manager.handleBotAttachments({ requestId: enabled.requestId! })
+      const repeated = await manager.handleBotAttachments({ requestId: enabled.requestId!, session: 'Bot' })
       assert.deepEqual(repeated.attachments, downloaded.attachments)
       assert.equal(client.attachmentDownloads, 1)
       await manager.updateBot({ botId: bot.id, enableAttachments: false })
-      assert.equal((await manager.handleBotAttachments({ requestId: enabled.requestId! })).code, 'forbidden')
+      assert.equal((await manager.handleBotAttachments({ requestId: enabled.requestId!, session: 'Bot' })).code, 'forbidden')
       assert.equal(client.attachmentDownloads, 1)
-    } finally { await manager.dispose(); await rm(root, { recursive: true, force: true }) }
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('a bare forward with attachments stays with the bot that owns them', async () => {
+    for (const withFile of [false, true]) {
+      const { manager, bot, client, urls } = await setupOutbound()
+      try {
+        await manager.updateBot({ botId: bot.id, enableAttachments: true, fastWebhookUrl: 'https://fast.hooks.local/flash' })
+        if (withFile) client.attachmentHistory = [fileMessage('om_dm_file', 999_000, 'ou_owner_1')]
+        await manager.handleIncomingMessage(bot.id, makeMsg({ messageType: 'merge_forward', rawContent: '{}', text: '[合并转发聊天记录]', createTimeMs: 1_000_000 }))
+        assert.equal(urls.at(-1) === 'https://fast.hooks.local/flash', !withFile)
+      } finally { await manager.dispose() }
+    }
+  })
+
+  test('separates two bots: each reads its own attachment and learns nothing about the other request', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, store, bot, client, payloads, secrets, logs } = await setupOutbound(root)
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true, botRoutes: 'Other=https://hooks.local/other' })
+      client.attachmentHistory = [fileMessage('om_file', 999_000)]
+      // One Feishu connection, two executing bots: ownership follows the route, not the connection.
+      const mine = (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
+      const other = (await manager.handleIncomingMessage(bot.id, ownerMessage({ text: '@bot /Other 处理文件' }))).requestId!
+      await manager.handleBotNotify({ conversationKey: payloads[0].conversation_key, text: '通知' })
+      const notify = store.peekAllRequests().find((r) => r.kind === 'notify')!.requestId
+      for (const [requestId, session] of [[mine, 'Other'], [other, 'Bot']]) {
+        for (const read of [manager.handleBotAttachments, manager.handleBotContext]) {
+          const denied = await read({ requestId, session })
+          assert.deepEqual(denied, { ok: false, code: 'not_found', error: 'request_unavailable', message: '请求不可用。如是升级前的旧请求，或创建时未能确认归属，请让用户重新发送附件或引用内容' })
+          for (const hidden of ['req_absent', notify]) assert.deepEqual(denied, await read({ requestId: hidden, session }))
+          const unknown = await read({ requestId, session: null })
+          assert.equal(unknown.error, 'caller_unverified')
+          for (const hidden of ['req_absent', notify]) assert.deepEqual(unknown, await read({ requestId: hidden, session: null }))
+        }
+      }
+      assert.equal(client.attachmentDownloads, 0)
+      const paths: string[] = []
+      for (const [requestId, session] of [[mine, 'Bot'], [other, 'Other'], [mine, ' bot ']]) {
+        const result = await manager.handleBotAttachments({ requestId, session })
+        assert.equal(result.ok, true)
+        paths.push(result.attachments![0].path)
+        assert.equal((await readFile(paths.at(-1)!)).length, 4)
+      }
+      assert.equal(paths[0], paths[2])
+      const [a, b] = paths.map((path) => path.slice(root.length + 1).split('/')[0])
+      assert.ok(a !== b)
+      assert.equal((await lstat(root)).mode & 0o777, 0o300)
+      await assert.rejects(() => readdir(root))
+      assert.equal([...secrets.map.keys()].filter((key) => key.includes('attachment')).length, 1)
+      assert.ok(!logs.join('').includes(a) && !logs.join('').includes(b))
+      // A returned path can be sent back with msg. Bun cannot resolve an unreadable root; the worker runs on Node.
+      for (const allowed of process.versions?.bun ? [join(root, a)] : [root, join(root, a)]) {
+        await manager.updateBot({ botId: bot.id, enableOutboundMessages: true, allowedFileRoots: [allowed] })
+        assert.equal((await manager.handleBotMessage({ requestId: mine, type: 'file', file: paths[0] })).ok, true)
+      }
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('identifies nobody by default', async () => {
+    const { manager, bot } = await setupOutbound(undefined, UNKNOWN_CALLERS)
+    try {
+      const { requestId } = await manager.handleIncomingMessage(bot.id, ownerMessage())
+      assert.equal((await manager.handleBotAttachments({ requestId: requestId!, session: 'Bot' })).error, 'caller_unverified')
+    } finally { await manager.dispose() }
+  })
+
+  test('a failed key read neither replaces the key nor exposes an unkeyed directory', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, bot, client, secrets } = await setupOutbound(root)
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.attachmentHistory = [fileMessage('om_file', 999_000)]
+      const requestId = (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
+      const before = new Map(secrets.map)
+      secrets.onGet = async () => { throw new Error('locked') }
+      assert.equal((await manager.handleBotAttachments({ requestId, session: 'Bot' })).code, 'unavailable')
+      assert.deepEqual(secrets.map, before)
+      assert.deepEqual(await readdir(root), [])
+      secrets.onGet = undefined
+      assert.equal((await manager.handleBotAttachments({ requestId, session: 'Bot' })).ok, true)
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  const DAY = 24 * 60 * 60 * 1000
+  const settleCleanup = (manager: BotManager) => Promise.all(manager['engine']['backgroundTasks'])
+  const sweep = async (manager: BotManager) => { await manager.initialize(); await settleCleanup(manager) }
+  const exists = (path: string) => lstat(path).then(() => true, () => false)
+
+  test('ownership follows the stable bot id through renames, name takeover and restarts', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-'))), orca = await orcaFixture()
+    const { manager, store, storage, bot, client } = await setupOutbound(root, orca.identity)
+    try {
+      await orca.addBot('alpha', 'Bot')
+      await orca.addBot('beta', 'Other')
+      for (const dir of ['alpha', 'beta']) orca.addSession(dir, join(orca.botsDir, dir))
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.attachmentHistory = [fileMessage('om_file', 999_000)]
+      const requestId = (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
+      const read = (session: string) => manager.handleBotAttachments({ requestId, session })
+      const first = await read('alpha')
+      assert.equal(first.ok, true)
+      for (const names of [['Renamed', 'Other'], ['Renamed', 'Bot'], ['Other', 'Bot']]) {
+        await orca.addBot('alpha', names[0])
+        await orca.addBot('beta', names[1])
+        assert.deepEqual((await read('alpha')).attachments, first.attachments)
+        assert.equal((await read('beta')).error, 'request_unavailable')
+        assert.equal((await manager.handleBotContext({ requestId, session: 'beta' })).error, 'request_unavailable')
+        assert.equal((await manager.handleBotContext({ requestId, session: 'alpha' })).error, 'context_not_found')
+      }
+      await store.flush()
+      const reopened = new BridgeStore(storage)
+      await reopened.load()
+      assert.equal(reopened.getRequest(requestId)?.targetBotId, 'id-alpha')
+    } finally { await manager.dispose(); await orca.close(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('a request whose bot cannot be identified still runs, but nobody reads its attachments', async () => {
+    const orca = await orcaFixture()
+    const { manager, bot, client, payloads } = await setupOutbound(undefined, orca.identity)
+    try {
+      orca.addSession('alpha', join(orca.botsDir, 'alpha'))
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.attachmentHistory = [fileMessage('om_file', 999_000)]
+      const requestId = (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
+      assert.equal(payloads.length, 1)
+      // Taking the configured name later does not claim the request.
+      await orca.addBot('alpha', 'Bot')
+      assert.equal((await manager.handleBotAttachments({ requestId, session: 'alpha' })).error, 'request_unavailable')
+      assert.equal(client.attachmentDownloads, 0)
+    } finally { await manager.dispose(); await orca.close() }
+  })
+
+  test('a request created while an unrelated bot config is unreadable gets its owner back once that config recovers', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-'))), orca = await orcaFixture()
+    const { manager, store, bot, client, payloads } = await setupOutbound(root, orca.identity)
+    const config = join(orca.botsDir, 'gamma', 'bot.json')
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.attachmentHistory = [fileMessage('om_file', 999_000)]
+      for (const dir of ['alpha', 'beta']) orca.addSession(dir, join(orca.botsDir, dir))
+      const create = async () => {
+        await orca.addBot('alpha', 'Bot')
+        await orca.addBot('beta', 'Other')
+        await orca.addBot('gamma', 'Third')
+        await chmod(config, 0)
+        return (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
+      }
+      const read = (requestId: string, session: string) => manager.handleBotAttachments({ requestId, session })
+
+      const plain = await create()
+      assert.equal(payloads.length, 1)
+      assert.equal((await read(plain, 'alpha')).error, 'caller_unverified')
+      await chmod(config, 0o600)
+      assert.equal((await read(plain, 'beta')).error, 'request_unavailable')
+      assert.equal((await read(plain, 'alpha')).ok, true)
+      assert.equal(store.getRequest(plain)?.targetBotId, 'id-alpha')
+
+      // Renamed, and the old name taken over, before the config recovers.
+      const renamed = await create()
+      await orca.addBot('alpha', 'Renamed')
+      await orca.addBot('beta', 'Bot')
+      await chmod(config, 0o600)
+      assert.equal((await read(renamed, 'beta')).error, 'request_unavailable')
+      assert.equal((await read(renamed, 'alpha')).ok, true)
+
+      // A rewritten config no longer proves which name it held when the request was created.
+      const rewritten = await create()
+      await chmod(config, 0o600)
+      await orca.addBot('gamma', 'Third again')
+      for (const session of ['alpha', 'beta']) {
+        const denied = await read(rewritten, session)
+        assert.equal(denied.error, 'request_unavailable')
+        assert.ok(denied.message!.includes('未能确认归属') && denied.message!.includes('重新发送'))
+      }
+
+      // The unreadable config held the same name all along.
+      const duplicate = await create()
+      await chmod(config, 0o600)
+      await orca.addBot('gamma', 'Bot')
+      await chmod(config, 0)
+      const ambiguous = (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
+      await chmod(config, 0o600)
+      await orca.addBot('alpha', 'Unique')
+      for (const id of [duplicate, ambiguous]) for (const session of ['alpha', 'beta']) assert.equal((await read(id, session)).error, 'request_unavailable')
+    } finally { await manager.dispose(); await orca.close(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('a config that is empty for a moment while being saved does not affect a new request', async () => {
+    const orca = await orcaFixture()
+    const { manager, store, bot } = await setupOutbound(undefined, orca.identity)
+    try {
+      await orca.addBot('alpha', 'Bot')
+      await writeFile(join(orca.botsDir, 'beta', 'bot.json'), '')
+      const pending = manager.handleIncomingMessage(bot.id, ownerMessage())
+      await new Promise((done) => setTimeout(done, 20))
+      await orca.addBot('beta', 'Other')
+      assert.equal(store.getRequest((await pending).requestId!)?.targetBotId, 'id-alpha')
+    } finally { await manager.dispose(); await orca.close() }
+  })
+
+  test('requests without a recorded bot id belong to nobody, whatever their prompt or route was', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, store, bot, client } = await setupOutbound(root)
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.attachmentHistory = [fileMessage('om_file', 999_000, 'ou_owner_1')]
+      for (const message of [ownerMessage(), makeMsg({ text: '你好', createTimeMs: 1_000_000 }),
+        makeMsg({ messageType: 'merge_forward', rawContent: '', text: '[合并转发聊天记录]', createTimeMs: 1_000_000 })]) {
+        const requestId = (await manager.handleIncomingMessage(bot.id, message)).requestId!
+        // As stored by the previous version, including a forward whose raw content was empty.
+        await store.updateRequest(requestId, ({ targetBotId: _, ...row }) => row)
+        manager['engine']['storeLazyContext'](requestId, '引用原文')
+        const old = join(root, requestId), file = join(old, `${'a'.repeat(64)}-old.pdf`)
+        await mkdir(old)
+        await writeFile(file, 'old!')
+        for (const session of ['Bot', 'Fast']) for (const read of [manager.handleBotAttachments, manager.handleBotContext]) {
+          assert.deepEqual(await read({ requestId, session }), await read({ requestId: 'req_absent', session }))
+        }
+        assert.equal(await readFile(file, 'utf8'), 'old!')
+      }
+      assert.equal(client.attachmentDownloads, 0)
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('a request sent to the fast route is not readable by the main bot', async () => {
+    const { manager, store, bot, urls } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, fastWebhookUrl: 'https://fast.hooks.local/flash' })
+      const requestId = (await manager.handleIncomingMessage(bot.id, makeMsg({ text: '你好' }))).requestId!
+      assert.equal(urls.at(-1), 'https://fast.hooks.local/flash')
+      assert.equal(store.getRequest(requestId)?.targetBotId, null)
+      assert.equal((await manager.handleBotContext({ requestId, session: 'Bot' })).error, 'request_unavailable')
+    } finally { await manager.dispose() }
+  })
+
+  test('the main bot runs a fast-route request whose ownership change cannot be saved', async () => {
+    const { manager, store, storage, bot, urls } = await setupOutbound()
+    try {
+      await manager.updateBot({ botId: bot.id, fastWebhookUrl: 'https://fast.hooks.local/flash' })
+      storage.onSet = (_, value) => { if (JSON.stringify(value).includes('"targetBotId":null')) throw new Error('disk full') }
+      const requestId = (await manager.handleIncomingMessage(bot.id, makeMsg({ text: '你好' }))).requestId!
+      assert.equal(urls.at(-1), 'https://hooks.local/out')
+      assert.equal(store.getRequest(requestId)?.targetBotId, 'id:bot')
+    } finally { storage.onSet = undefined; await manager.dispose() }
+  })
+
+  test('cleanup keeps attachments while a request is running or may still deliver, then expires both layouts', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, store, bot, client, advance, secrets } = await setupOutbound(root)
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.attachmentHistory = [fileMessage('om_file', 999_000)]
+      const ids: string[] = []
+      for (let i = 0; i < 3; i++) ids.push((await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!)
+      const [running, late, done] = ids, dirs: Record<string, string[]> = {}
+      for (const id of ids) {
+        const path = (await manager.handleBotAttachments({ requestId: id, session: 'Bot' })).attachments![0].path
+        await mkdir(join(root, id))
+        await writeFile(join(root, id, path.split('/').at(-1)!), 'old!')
+        dirs[id] = [resolve(path, '..'), join(root, id)]
+        for (const dir of dirs[id]) await utimes(dir, 1000, 1000)
+      }
+      const present = async (id: string) => (await Promise.all(dirs[id].map(exists))).join()
+      await manager.handleBotComplete({ requestId: done, answer: 'ok' })
+      advance(8 * DAY)
+      await store.updateRequest(running, (row) => ({ ...row, deadlineAt: 1_000_000 + 30 * DAY }))
+      const keys = secrets.map.size
+      await sweep(manager)
+      assert.equal(store.getRequest(running)?.outcome, undefined)
+      assert.equal(store.getRequest(late)?.outcome, 'timeout')
+      assert.equal(await present(running), 'true,true')
+      assert.equal(await present(late), 'true,true')
+      assert.equal(await present(done), 'false,false')
+      assert.equal((await manager.handleBotComplete({ requestId: late, answer: 'late' })).ok, true)
+      await sweep(manager)
+      assert.equal(await present(late), 'true,true') // Runs at start and once a day, not on every initialize().
+      await manager['engine']['cleanupAttachments']()
+      assert.equal(await present(late), 'false,false')
+      assert.equal(await present(running), 'true,true')
+      assert.deepEqual(manager.oldAttachments(), { scannedAt: 1_000_000 + 8 * DAY, expiresAt: [1_000_000 + 7 * DAY] })
+      assert.equal(secrets.map.size, keys)
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('cleanup deletes nothing when the request history cannot be read', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, advance } = await setupOutbound(root)
+    try {
+      const path = join(root, `req_${randomUUID()}`)
+      await mkdir(path)
+      await utimes(path, 1000, 1000)
+      advance(8 * DAY)
+      const engine = manager['engine'], load = engine.reliable.ledger.load
+      engine.reliable.ledger.load = async () => { throw new Error('unreadable') }
+      await engine['cleanupAttachments']()
+      assert.equal(await exists(path), true)
+      engine.reliable.ledger.load = load
+      await engine['cleanupAttachments']()
+      assert.equal(await exists(path), false)
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('cleanup keeps a directory holding a file derived from an attachment, and needs no request history for the rest', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, store, bot, client, advance } = await setupOutbound(root)
+    try {
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      client.attachmentHistory = [fileMessage('om_file', 999_000)]
+      const dirs: string[] = []
+      for (const derived of ['.txt', '.part', '']) {
+        const requestId = (await manager.handleIncomingMessage(bot.id, ownerMessage())).requestId!
+        const path = (await manager.handleBotAttachments({ requestId, session: 'Bot' })).attachments![0].path
+        const old = join(root, requestId)
+        await mkdir(old)
+        await writeFile(join(old, path.split('/').at(-1)!), 'old!')
+        dirs.push(resolve(path, '..'), old)
+        if (derived) for (const dir of dirs.slice(-2)) await writeFile(join(dir, path.split('/').at(-1)! + derived), 'x')
+        for (const dir of dirs.slice(-2)) await utimes(dir, 1000, 1000)
+        await manager.handleBotComplete({ requestId, answer: 'ok' })
+      }
+      advance(8 * DAY)
+      await manager['engine']['cleanupAttachments']()
+      assert.deepEqual(await Promise.all(dirs.map(exists)), [true, true, true, true, false, false])
+      for (const dir of dirs.slice(0, 4)) assert.equal((await readdir(dir)).length, 2)
+
+      const at = 1_000_000 + 8 * DAY
+      client.attachmentHistory = [fileMessage('om_new', at - 1000)]
+      const requestId = (await manager.handleIncomingMessage(bot.id, ownerMessage({ createTimeMs: at }))).requestId!
+      const dir = resolve((await manager.handleBotAttachments({ requestId, session: 'Bot' })).attachments![0].path, '..')
+      await store.clearHistoryAndStats()
+      advance(8 * DAY)
+      await utimes(dir, 1000, 1000)
+      await manager['engine']['cleanupAttachments']()
+      assert.equal(await exists(dir), false)
+      assert.ok(!(await readdir(resolve(dir, '..'))).some((name) => name.startsWith(requestId)))
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('cleanup waits for a running download of the same request', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, bot, client, advance } = await setupOutbound(root)
+    try {
+      advance(8 * DAY)
+      await manager.updateBot({ botId: bot.id, enableAttachments: true })
+      const at = 1_000_000 + 8 * DAY
+      client.attachmentHistory = [fileMessage('om_file', at - 1000)]
+      const requestId = (await manager.handleIncomingMessage(bot.id, ownerMessage({ createTimeMs: at }))).requestId!
+      await manager.handleBotComplete({ requestId, answer: 'ok' })
+      let started!: () => void, release!: () => void
+      const running = new Promise<void>((done) => { started = done }), gate = new Promise<void>((done) => { release = done })
+      client.downloadAttachment = async () => { started(); await gate; return new Uint8Array(4) }
+      const pending = manager.handleBotAttachments({ requestId, session: 'Bot' })
+      await running
+      await chmod(root, 0o700)
+      const [owner] = await readdir(root)
+      await utimes(join(root, owner, requestId), 1000, 1000)
+      await manager.initialize()
+      await new Promise((done) => setTimeout(done, 50))
+      assert.equal(await exists(join(root, owner, requestId)), true)
+      release()
+      const result = await pending
+      await settleCleanup(manager)
+      assert.equal(result.ok, true)
+      assert.equal((await readFile(result.attachments![0].path)).length, 4)
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('initialisation closes a root left listable before anything else can fail', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'feishu-integration-')))
+    const { manager, store } = await setupOutbound(root)
+    try {
+      store.load = async () => { throw new Error('storage down') }
+      await assert.rejects(() => manager.initialize())
+      assert.equal((await lstat(root)).mode & 0o777, 0o300)
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
   })
 
   test('keeps dispatching file-related requests and adds missing or incomplete hints to the prompt', async () => {
@@ -298,8 +676,8 @@ describe('Attachment request integration', () => {
       }
       const accepted = await manager.handleIncomingMessage(bot.id, ownerMessage())
       const [first, repeated] = await Promise.all([
-        manager.handleBotAttachments({ requestId: accepted.requestId! }),
-        manager.handleBotAttachments({ requestId: accepted.requestId! })
+        manager.handleBotAttachments({ requestId: accepted.requestId!, session: 'Bot' }),
+        manager.handleBotAttachments({ requestId: accepted.requestId!, session: 'Bot' })
       ])
       assert.equal(first.ok, true)
       assert.equal(first.attachments?.length, 1)
@@ -310,11 +688,11 @@ describe('Attachment request integration', () => {
       assert.ok(!logs.join('').includes('secret-token'))
       client.attachmentHistory = [fileMessage('om_bad', 999_000)]
       const failed = await manager.handleIncomingMessage(bot.id, ownerMessage())
-      const result = await manager.handleBotAttachments({ requestId: failed.requestId! })
+      const result = await manager.handleBotAttachments({ requestId: failed.requestId!, session: 'Bot' })
       assert.equal(result.ok, false)
       assert.deepEqual(result.attachments, [])
       assert.equal(result.failed?.[0].code, 'forbidden')
-    } finally { await manager.dispose(); await rm(root, { recursive: true, force: true }) }
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
   })
 
   test('dispatches permission-denied history with a reply-to-file hint and one degradation log', async () => {
@@ -373,7 +751,7 @@ describe('Attachment request integration', () => {
       const accepted = await manager.handleIncomingMessage(bot.id, ownerMessage({ senderOpenId: 'ou_member', senderUnionId: undefined }))
       assert.deepEqual(store.getRequest(accepted.requestId!)?.attachments?.map((ref) => ref.key), ['om_member'])
       await manager.updateBot({ botId: bot.id, groupAccess: {} })
-      assert.equal((await manager.handleBotAttachments({ requestId: accepted.requestId! })).code, 'forbidden')
+      assert.equal((await manager.handleBotAttachments({ requestId: accepted.requestId!, session: 'Bot' })).code, 'forbidden')
       assert.equal(client.attachmentDownloads, 0)
     } finally { await manager.dispose() }
   })
@@ -678,7 +1056,7 @@ describe('Outbound messages', () => {
         assert.equal(client.outbound[client.outbound.length - 1].msgType, msgType)
         assert.deepEqual(JSON.parse(client.outbound[client.outbound.length - 1].content), { file_key: 'file_uploaded' })
       }
-    } finally { await manager.dispose(); await rm(root, { recursive: true, force: true }) }
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
   })
 
   test('done text completes by direct message when its reply anchor was revoked', async () => {
@@ -724,7 +1102,7 @@ describe('Outbound messages', () => {
       assert.equal((await manager.handleBotMessage({ conversationKey, type: 'text', text: '禁止' })).code, 'forbidden')
       assert.equal((await manager.handleBotMessage({ requestId, type: 'text', text: '禁止' })).code, 'forbidden')
       assert.equal(client.outbound.length, 3)
-    } finally { await manager.dispose(); await rm(root, { recursive: true, force: true }) }
+    } finally { await manager.dispose(); await chmod(root, 0o700); await rm(root, { recursive: true, force: true }) }
   })
 
   test('failed and timed-out requests reject msg, timeout late done text is delivered only once', async () => {
@@ -1873,7 +2251,7 @@ describe('Phase 3: lazy context loading, zero-token slash commands, and tiered f
     }>>()
 
     const manager = new BotManager({
-      store,
+      identity: TEST_IDENTITY, store,
       secrets,
       dispatcher: {
         dispatch: async (payload, opts) => {
@@ -1911,7 +2289,7 @@ describe('Phase 3: lazy context loading, zero-token slash commands, and tiered f
     assert.equal(shortRes.reason, 'dispatched')
     assert.ok(dispatched[0].payload.text.includes('简短引用内容'))
     assert.ok(!dispatched[0].payload.text.includes('[RefContext:'))
-    const shortCtx = await manager.handleBotContext({ requestId: shortRes.requestId! })
+    const shortCtx = await manager.handleBotContext({ requestId: shortRes.requestId!, session: 'CoderBot' })
     assert.equal(shortCtx.ok, false)
     assert.equal(shortCtx.error, 'context_not_found')
 
@@ -1936,7 +2314,7 @@ describe('Phase 3: lazy context loading, zero-token slash commands, and tiered f
     assert.ok(!JSON.stringify(Array.from(storage.data.values())).includes('详细背景材料记录'))
 
     // Fetching op="ctx" returns I-6 neutralized & anonymized text.
-    const fetched = await manager.handleBotContext({ requestId: longRes.requestId! })
+    const fetched = await manager.handleBotContext({ requestId: longRes.requestId!, session: 'CoderBot' })
     assert.equal(fetched.ok, true)
     assert.ok(fetched.context?.includes('详细背景材料记录'))
     assert.ok(!fetched.context?.includes('ou_colleague_raw_id'))
@@ -1946,13 +2324,13 @@ describe('Phase 3: lazy context loading, zero-token slash commands, and tiered f
     assert.ok(!/\[owner request\]/i.test(inner))
 
     // Cross-request isolation: short request ID & unknown ID cannot read longRes's context.
-    assert.equal((await manager.handleBotContext({ requestId: shortRes.requestId! })).error, 'context_not_found')
-    assert.equal((await manager.handleBotContext({ requestId: 'req_nonexistent' })).error, 'context_not_found')
+    assert.equal((await manager.handleBotContext({ requestId: shortRes.requestId!, session: 'CoderBot' })).error, 'context_not_found')
+    assert.equal((await manager.handleBotContext({ requestId: 'req_nonexistent', session: 'CoderBot' })).error, 'request_unavailable')
 
     // Settling the request automatically releases its lazy context from memory.
     await manager.handleBotComplete({ requestId: longRes.requestId!, answer: '不需要改动' })
     assert.equal(manager.hasLazyContext(longRes.requestId!), false)
-    assert.equal((await manager.handleBotContext({ requestId: longRes.requestId! })).error, 'context_not_found')
+    assert.equal((await manager.handleBotContext({ requestId: longRes.requestId!, session: 'CoderBot' })).error, 'context_not_found')
 
     // 3. Bare merge_forward (> 300 runes) without user question -> directly inlined!
     messageDb.set('om_bare_fwd', [
