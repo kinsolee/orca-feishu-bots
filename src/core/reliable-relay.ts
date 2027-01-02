@@ -5,7 +5,7 @@ import { topicPrompt } from './topic-sessions'
 import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome, RelayCallbackResult } from '../bridge/callback-server'
 import { CARD_TEXT_LIMITS, truncateRunes } from '../feishu/cards'
-import type { BotProfile, BridgeRequestRecord as Row, RelayChange } from '../types'
+import { RELIABLE_RELAY_DIRECTION_MAX, RELIABLE_RELAY_TOPIC_DAILY_MAX, type BotProfile, type BridgeRequestRecord as Row, type RelayChange } from '../types'
 import { needsAttachment, type RelayDelivery } from './active-delivery'
 import { activeRef } from './active-scope'
 import { attachGroupRelayPromptContext, buildRelayHandoffPrompt, validateGroupRelayRequest, type RelayBotLookupEnv } from './group-relay'
@@ -407,8 +407,8 @@ export class ReliableRelay {
     }
     if (job.reason) {
       if (!limitCodes.includes(job.reason)) return this.stop(e, '交接授权已失效')
-      const reason = job.reason === 'relay_direction_limit' ? '本链同方向已达 3 次。' :
-        job.reason === 'relay_topic_limit' ? '话题滚动 24 小时已达 40 次。' : `本链已达 ${this.ledger.limit(bot, source.chatId)} 次。`
+      const reason = job.reason === 'relay_direction_limit' ? `本链同方向已达 ${RELIABLE_RELAY_DIRECTION_MAX} 次。` :
+        job.reason === 'relay_topic_limit' ? `话题滚动 24 小时已达 ${RELIABLE_RELAY_TOPIC_DAILY_MAX} 次。` : `本链已达 ${this.ledger.limit(bot, source.chatId)} 次。`
       return this.notice(e, bot, reason)
     }
     const client = this.env.getClient(target.id)

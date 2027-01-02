@@ -5,7 +5,8 @@ import { UNTRUSTED_CONTEXT_CLOSE, UNTRUSTED_CONTEXT_OPEN } from '../feishu/conte
 import { FeishuOpenApiClient } from '../feishu/openapi'
 import { MessageNotStarted, type FeishuClient, type FeishuIncomingMessage } from '../feishu/types'
 import type { QuestionAction } from '../feishu/needs-you'
-import { DEFAULT_GLOBAL_SETTINGS } from '../types'
+import { DEFAULT_GLOBAL_SETTINGS, DEFAULT_GROUP_RELAY_MAX_ROUNDS, HARD_MAX_GROUP_RELAY_ROUNDS, RELIABLE_RELAY_DIRECTION_MAX,
+  RELIABLE_RELAY_MAX, RELIABLE_RELAY_TOPIC_DAILY_MAX } from '../types'
 import { CARD_KEY, NeedsYou } from './needs-you'
 import { digest, type Detail, type ItemReader } from './needs-you-items'
 import { DAY, JOURNAL, MAX_IDLE_TOPICS, TOPIC_WINDOW } from './relay-ledger'
@@ -258,8 +259,9 @@ describe('Reliable relay', () => {
   })
 
   for (const [path, rounds, target, code] of [
-    ['ARARARA', 8, 'R', 'relay_direction_limit'], ['ARVDARVDA', 8, 'R', 'relay_max_rounds'],
-    ['ARVDARVDARVDA', 12, 'R', 'relay_max_rounds']
+    ['AR'.repeat(RELIABLE_RELAY_DIRECTION_MAX) + 'A', RELIABLE_RELAY_MAX, 'R', 'relay_direction_limit'],
+    ['ARVDARVDA', 8, 'R', 'relay_max_rounds'],
+    ['ARVD'.repeat(RELIABLE_RELAY_MAX / 4) + 'A', RELIABLE_RELAY_MAX, 'R', 'relay_max_rounds']
   ] as const) test('refuses step ' + path.length + ' and mentions owner in original topic', async () => {
     const f = await fixture(rounds)
     try {
@@ -267,7 +269,7 @@ describe('Reliable relay', () => {
       const last = f.calls.at(-1)!
       assert.equal(last.relay?.available_peers.includes(target), false)
       assert.equal(last.relay?.max_rounds, rounds)
-      if (rounds === 8 && path.length === 7) assert.ok(last.relay?.available_peers.includes('D'))
+      if (code === 'relay_direction_limit') assert.ok(last.relay?.available_peers.includes('D'))
       else {
         assert.equal(last.relay?.can_relay, false)
         assert.ok(last.text.includes('仍可传 to') && !last.text.includes('DO NOT RELAY'))
@@ -277,17 +279,55 @@ describe('Reliable relay', () => {
       assert.equal(notice.messageId, 'root')
       assert.equal(notice.replyInThread, true)
       assert.ok(notice.content.includes('owner-A') && notice.content.includes([...path].join(' → ')))
-      assert.ok(notice.content.includes('停在 A') && notice.content.includes('已达'))
+      assert.ok(notice.content.includes('停在 A'))
+      assert.ok(notice.content.includes(code === 'relay_direction_limit'
+        ? `本链同方向已达 ${RELIABLE_RELAY_DIRECTION_MAX} 次。` : `本链已达 ${rounds} 次。`))
       assert.equal(f.calls.length, path.length)
       assert.equal((await f.done(id, target)).code, 'already_settled')
       assert.equal(f.replies.filter(p => p.msgType === 'text').length, 1)
     } finally { await f.close() }
   })
 
-  test('shared rolling 40 survives clear and restart, serializes last slot, expires at 24 hours', async () => {
+  test('ten review round trips pass in one chain without an owner message', async () => {
+    const f = await fixture(21)
+    try {
+      const path = 'AR'.repeat(11)
+      const id = await f.walk(path)
+      assert.equal(f.store.getRequest(id)?.relayDepth, 21)
+      assert.deepEqual(f.store.getRequest(id)?.relayChain, [...path])
+      assert.equal(f.calls.length, 22)
+      assert.equal((await f.done(id)).ok, true)
+      assert.equal(f.replies.filter(p => p.msgType === 'text').length, 0)
+    } finally { await f.close() }
+  })
+
+  test('group limit accepts the maximum and rejects one more', async () => {
+    const f = await fixture(RELIABLE_RELAY_MAX)
+    try {
+      assert.equal(f.control().groups[0].rounds, RELIABLE_RELAY_MAX)
+      await assert.rejects(() => f.engine.reliable.change({ group: f.group, rounds: RELIABLE_RELAY_MAX + 1 }))
+      assert.equal(f.control().groups[0].rounds, RELIABLE_RELAY_MAX)
+    } finally { await f.close() }
+  })
+
+  for (const [code, path, rounds] of [
+    ['relay_direction_limit', 'AR'.repeat(RELIABLE_RELAY_DIRECTION_MAX) + 'A', RELIABLE_RELAY_MAX],
+    ['relay_max_rounds', 'ARVDARVDA', 8]
+  ] as const) test('a new owner message resets a chain stopped by ' + code, async () => {
+    const f = await fixture(rounds)
+    try {
+      assert.equal((await f.done(await f.walk(path), 'R')).relay?.code, code)
+      const fresh = await f.done(await f.start(), 'R')
+      assert.equal(fresh.relay?.ok, true)
+      assert.equal(fresh.relay?.relay_depth, 1)
+      assert.deepEqual(f.store.getRequest(fresh.relay!.request_id!)?.relayPath, ['app-A', 'app-R'])
+    } finally { await f.close() }
+  })
+
+  test('shared rolling topic quota survives clear and restart, serializes last slot, expires at 24 hours', async () => {
     const f = await fixture()
     try {
-      for (let i = 0; i < 39; i++) {
+      for (let i = 0; i < RELIABLE_RELAY_TOPIC_DAILY_MAX - 1; i++) {
         const id = await f.start(i % 2 ? 'A' : 'V', i % 2 ? { threadId: undefined } : { rootId: undefined })
         assert.equal((await f.done(id, 'R')).relay?.ok, true)
       }
@@ -297,7 +337,9 @@ describe('Reliable relay', () => {
       const results = await Promise.all([f.done(a, 'R'), f.done(b, 'V')])
       assert.equal(results.filter(x => x.relay?.ok).length, 1)
       assert.equal(results.filter(x => x.relay?.code === 'relay_topic_limit').length, 1)
-      assert.ok(f.replies.at(-1)?.content.includes('40') || f.replies.some(p => p.msgType === 'text' && p.content.includes('40')))
+      const notices = f.replies.filter(p => p.msgType === 'text')
+      assert.equal(notices.length, 1)
+      assert.ok(notices[0].content.includes(`话题滚动 24 小时已达 ${RELIABLE_RELAY_TOPIC_DAILY_MAX} 次。`))
       const other = await f.start('A', { rootId: 'other', threadId: 'other' })
       assert.equal((await f.done(other, 'R')).relay?.ok, true)
       f.advance(DAY)
@@ -305,13 +347,13 @@ describe('Reliable relay', () => {
     } finally { await f.close() }
   })
 
-  test('restart at five retains path, next depth is six', async () => {
-    const f = await fixture()
+  test('restart one hop before the direction limit retains the path', async () => {
+    const f = await fixture(RELIABLE_RELAY_MAX)
     try {
-      const id = await f.walk('ARARAR')
+      const id = await f.walk('AR'.repeat(RELIABLE_RELAY_DIRECTION_MAX))
       await f.restart()
       const result = await f.done(id, 'A')
-      assert.equal(result.relay?.relay_depth, 6)
+      assert.equal(result.relay?.relay_depth, RELIABLE_RELAY_DIRECTION_MAX * 2)
       assert.equal((await f.done(result.relay!.request_id!, 'R')).relay?.code, 'relay_direction_limit')
     } finally { await f.close() }
   })
@@ -410,6 +452,28 @@ describe('Reliable relay', () => {
       await f.restart()
       assert.equal(f.calls.length, 2)
       assert.deepEqual(f.control().pending, [])
+    } finally { await f.close() }
+  })
+
+  test('an approved card resets a chain at its direction limit', async () => {
+    const f = await fixture(RELIABLE_RELAY_MAX)
+    try {
+      const id = await f.walk('AR'.repeat(RELIABLE_RELAY_DIRECTION_MAX) + 'A')
+      assert.equal(f.calls.at(-1)?.relay?.available_peers.includes('R'), false)
+      f.detail.events[0].data.ask!.context = 'Feishu-Request: ' + id
+      await f.questions.poll()
+      f.behavior.dispatch = async p => {
+        if (p.chat_type === 'p2p') f.confirm(p)
+        return { accepted: true, statusCode: 200 }
+      }
+      assert.equal(f.click(), 'info')
+      await f.questions.poll()
+      const resume = f.calls.at(-1)!
+      assert.notEqual(resume.request_id, id)
+      assert.equal(resume.relay?.relay_depth, 0)
+      const next = await f.done(resume.request_id, 'R')
+      assert.equal(next.relay?.ok, true)
+      assert.equal(next.relay?.relay_depth, 1)
     } finally { await f.close() }
   })
 
@@ -780,7 +844,7 @@ describe('Orca owner continuation', () => {
   test('depth zero still shares the original rolling topic quota', async () => {
     const { f } = await linked()
     try {
-      for (let i = 0; i < 40; i++) assert.equal((await f.done(await f.start('V'), 'D')).relay?.ok, true)
+      for (let i = 0; i < RELIABLE_RELAY_TOPIC_DAILY_MAX; i++) assert.equal((await f.done(await f.start('V'), 'D')).relay?.ok, true)
       f.answerInOrca()
       await f.questions.poll()
       const resume = f.calls.at(-1)!
@@ -1026,10 +1090,20 @@ describe('Durable handoff boundaries', () => {
     } finally { await f.close() }
   })
 
+  test('groups without reliable relay keep the global default and hard cap', async () => {
+    const f = await fixture(0)
+    try {
+      assert.equal(DEFAULT_GROUP_RELAY_MAX_ROUNDS, 3)
+      assert.equal(HARD_MAX_GROUP_RELAY_ROUNDS, 5)
+      f.settings.groupRelayMaxRounds = RELIABLE_RELAY_MAX
+      assert.equal((await f.done(await f.walk('ARVDAR'), 'V')).relay?.code, 'relay_max_rounds')
+    } finally { await f.close() }
+  })
+
   test('legacy group stays at three, disabled and invalid settings cannot lift limits', async () => {
     const f = await fixture(0)
     try {
-      await assert.rejects(() => f.engine.reliable.change({ group: f.group, rounds: 13 }))
+      await assert.rejects(() => f.engine.reliable.change({ group: f.group, rounds: RELIABLE_RELAY_MAX + 1 }))
       const id = await f.walk('ARVD')
       assert.equal((await f.done(id, 'A')).relay?.code, 'relay_max_rounds')
       assert.equal(f.replies.length, 0)
@@ -1093,12 +1167,12 @@ describe('Recovery with changing state', () => {
     try {
       f.offline.add('D')
       await f.done(await f.start(), 'D')
-      for (let i = 0; i < 40; i++) assert.equal((await f.done(await f.start(), 'R')).relay?.ok, true)
+      for (let i = 0; i < RELIABLE_RELAY_TOPIC_DAILY_MAX; i++) assert.equal((await f.done(await f.start(), 'R')).relay?.ok, true)
       await f.restart()
       f.offline.clear()
       await f.engine.flushPendingDeliveries()
       assert.ok(!f.calls.some(p => p.target_bot === 'D'))
-      assert.ok(f.replies.at(-1)?.content.includes('40'))
+      assert.ok(f.replies.at(-1)?.content.includes(`话题滚动 24 小时已达 ${RELIABLE_RELAY_TOPIC_DAILY_MAX} 次。`))
       assert.deepEqual(f.control().pending, [])
     } finally { await f.close() }
   })
@@ -1262,7 +1336,7 @@ describe('Reliable relay recovery regressions', () => {
     const f = await fixture()
     try {
       for (let window = 1; window <= 2; window++) {
-        for (let i = 0; i < 40; i++) assert.equal((await f.done(await f.start(), 'R')).relay?.ok, true)
+        for (let i = 0; i < RELIABLE_RELAY_TOPIC_DAILY_MAX; i++) assert.equal((await f.done(await f.start(), 'R')).relay?.ok, true)
         for (const bot of ['A', 'D']) assert.equal((await f.done(await f.start(bot))).relay, undefined)
         assert.equal(f.replies.filter(p => p.msgType === 'text').length, window - 1)
         assert.equal((await f.done(await f.start(), 'R')).relay?.code, 'relay_topic_limit')
@@ -1349,7 +1423,7 @@ describe('Reliable relay recovery regressions', () => {
     try {
       await f.done(await f.start(), 'R')
       f.advance(DAY / 2)
-      for (let i = 0; i < 39; i++) assert.equal((await f.done(await f.start('V', { rootId: undefined }), 'D')).relay?.ok, true)
+      for (let i = 0; i < RELIABLE_RELAY_TOPIC_DAILY_MAX - 1; i++) assert.equal((await f.done(await f.start('V', { rootId: undefined }), 'D')).relay?.ok, true)
       f.advance(DAY / 2 + 1)
       await f.done(await f.start('D', { rootId: 'another', threadId: 'another' }), 'A')
       await f.restart()

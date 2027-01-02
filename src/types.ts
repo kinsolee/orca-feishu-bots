@@ -18,7 +18,12 @@ export const DEFAULT_GROUP_RELAY_MAX_ROUNDS = 3
 export const MIN_GROUP_RELAY_MAX_ROUNDS = 1
 export const HARD_MAX_GROUP_RELAY_ROUNDS = 5
 
-export const RELIABLE_RELAY_MAX = 12
+/** Highest configurable hop count for one reliable relay chain. */
+export const RELIABLE_RELAY_MAX = 48
+/** Maximum hops in the same direction (A to B) within one reliable relay chain. */
+export const RELIABLE_RELAY_DIRECTION_MAX = 12
+/** Reliable relay hops shared by all bots in one topic over a rolling 24 hours. */
+export const RELIABLE_RELAY_TOPIC_DAILY_MAX = 120
 export interface RelayControl {
   groups: { key: string; label: string; rounds: number; topicSessions?: boolean; topicDecisions?: boolean }[]
   timeouts: Record<string, number>

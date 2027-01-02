@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { FeishuIncomingMessage } from '../feishu/types'
-import { RELIABLE_RELAY_MAX, maskFeishuId, type BotProfile, type BridgeRequestRecord as RecordRow,
+import { RELIABLE_RELAY_MAX, RELIABLE_RELAY_TOPIC_DAILY_MAX, maskFeishuId, type BotProfile, type BridgeRequestRecord as RecordRow,
   type RelayControl, type RelayChange } from '../types'
 import { parseAllowedChatIds } from './guard'
 import { digest } from './needs-you-items'
@@ -367,7 +367,7 @@ export class RelayLedger {
     const max = this.limit(bot, r.chatId)
     if (!max && !r.relayBinding) return
     const aliases = this.aliases(topics(r, bot))
-    let remaining = 40
+    let remaining = RELIABLE_RELAY_TOPIC_DAILY_MAX
     for (const e of this.entries.values()) {
       if (e.id !== except && e.charged && (e.stage !== 'done' || e.at > this.now() - DAY) &&
           e.topics.some(t => aliases.has(t))) remaining--
